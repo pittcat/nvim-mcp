@@ -1,0 +1,8 @@
+describe("plenary fixture", function()
+    it("passes one", function()
+        eq(1 + 1, 2)
+    end)
+    it("fails one", function()
+        eq(1 + 1, 3)
+    end)
+end)

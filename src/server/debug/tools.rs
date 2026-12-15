@@ -310,6 +310,22 @@ pub struct SandboxRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunTestsRequest {
+    pub experiment_id: String,
+    /// Test runner: `auto` (default), `plenary`, `mini` or `lua`
+    #[serde(default)]
+    pub runner: super::tests::TestRunner,
+    /// Test file inside the experiment's private working directory or a plugin directory
+    pub file: String,
+    /// Test budget in milliseconds (default 120000, maximum 600000)
+    pub timeout_ms: Option<u64>,
+    /// Position in the failure list; use `page.next_cursor`
+    pub cursor: Option<usize>,
+    /// Failures per page (default 50, maximum 200)
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReproduceRequest {
     pub experiment_id: String,
     pub steps: Vec<Step>,
@@ -1468,6 +1484,78 @@ impl NeovimMcpServer {
                 }
             }
         }
+    }
+
+    #[tool(
+        name = "debug_run_tests",
+        description = "Runs configuration: run a plenary/busted, mini.test or bare Lua test file in a separate nvim --headless child process using the experiment's XDG environment and runtimepath. Returns structured counts, failed case names with output snippets, the exit code and a report path; budget defaults to 120000 ms (maximum 600000 ms), output is paged with page.cursor/returned/total/next_cursor, and a missing runner is reported as runner_missing rather than zero passing",
+        annotations(title = "Debug: run tests", read_only_hint = false)
+    )]
+    #[instrument(skip_all)]
+    pub async fn debug_run_tests(
+        &self,
+        Parameters(RunTestsRequest {
+            experiment_id,
+            runner,
+            file,
+            timeout_ms,
+            cursor,
+            limit,
+        }): Parameters<RunTestsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        self.debug_session.reap_idle().await;
+        let handle = self
+            .debug_session
+            .sandbox(&experiment_id)
+            .ok_or_else(|| invalid(format!("unknown experiment: {experiment_id}")))?;
+        handle.touch(self.debug_session.now_ms());
+        let mut inner = handle.inner.lock().await;
+        if inner.sandbox.is_none() {
+            return Err(invalid(format!("experiment {experiment_id} is closed")));
+        }
+        inner.status = SandboxStatus::Running;
+        let (target, result) = {
+            let sandbox = inner.sandbox.as_ref().expect("checked above");
+            let target = sandbox.target_value();
+            let result = super::tests::run_tests(sandbox, runner, &file, timeout_ms).await;
+            (target, result)
+        };
+        handle.touch(self.debug_session.now_ms());
+        inner.status = SandboxStatus::Ready;
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(McpError::invalid_request(
+                    error.message(),
+                    Some(json!({
+                        "error_type": error.kind(),
+                        "experiment_id": experiment_id,
+                        "runner": runner.as_str(),
+                    })),
+                ));
+            }
+        };
+        let records = report.failure_records();
+        let mut warnings = Vec::new();
+        if report.timed_out {
+            warnings.push(format!(
+                "test run timed out after {} ms; completed cases were kept",
+                report.timeout_ms
+            ));
+        }
+        if !report.parsed {
+            warnings.push("test output could not be parsed; raw tails are included".to_string());
+        }
+        let extra = report.summary_json();
+        tool_result(super::paged_envelope(
+            target,
+            "failures",
+            &records,
+            cursor.unwrap_or(0),
+            limit.unwrap_or(super::DEFAULT_PAGE_SIZE),
+            warnings,
+            extra,
+        ))
     }
 
     #[tool(

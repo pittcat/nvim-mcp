@@ -12,6 +12,7 @@ pub mod replay;
 pub mod sandbox;
 pub mod session;
 pub mod snapshot;
+pub mod tests;
 pub mod tools;
 
 #[cfg(all(test, unix))]
@@ -423,7 +424,7 @@ pub fn tool_result(envelope: Value) -> Result<CallToolResult, McpError> {
 }
 
 #[cfg(test)]
-mod tests {
+mod envelope_tests {
     use super::*;
 
     #[test]

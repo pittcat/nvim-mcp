@@ -1,0 +1,10 @@
+describe("plenary timeout fixture", function()
+    it("completes first", function()
+        eq(2 + 2, 4)
+    end)
+    it("hangs after the first case", function()
+        vim.wait(5000, function()
+            return false
+        end)
+    end)
+end)

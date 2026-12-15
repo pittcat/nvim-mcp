@@ -2197,3 +2197,293 @@ async fn test_reload_reports_errors_clears_modules_and_replays_setup() -> TestRe
     Ok(())
 }
 
+
+// =============================================================================
+// U3: test runner and output budget
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_run_tests_plenary_mini_and_step_tests() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/test-fixture")],
+            "files": [
+                fixture("debug/tests/plenary_basic_spec.lua"),
+                fixture("debug/tests/mini_basic_spec.lua")
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let plenary = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "plenary_basic_spec.lua" }),
+    )
+    .await?;
+    let data = &plenary["data"];
+    assert_eq!(data["runner"], json!("plenary"), "{plenary}");
+    assert_eq!(data["counts"]["pass"], json!(1), "{plenary}");
+    assert_eq!(data["counts"]["fail"], json!(1));
+    assert_eq!(data["counts"]["error"], json!(0));
+    assert_eq!(data["status"], json!("failed"));
+    assert_eq!(data["parsed"], json!(true));
+    let failures = array(&data["failures"]);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["name"], json!("fails one"));
+    assert!(
+        failures[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("eq did not hold"),
+        "{failures:?}"
+    );
+    let report_path = data["report_path"].as_str().expect("report path");
+    assert!(std::path::Path::new(report_path).is_file());
+    assert_eq!(data["failure_names"], json!(["fails one"]));
+
+    let mini = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "mini_basic_spec.lua" }),
+    )
+    .await?;
+    assert_eq!(mini["data"]["runner"], json!("mini"), "{mini}");
+    assert_eq!(mini["data"]["counts"]["pass"], json!(1));
+    assert_eq!(mini["data"]["counts"]["fail"], json!(1));
+    let failures = array(&mini["data"]["failures"]);
+    assert_eq!(failures[0]["name"], json!("mini fails"));
+    assert!(
+        failures[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("mini assertion failed")
+    );
+
+    // The same runner is available as a step inside a step sequence.
+    let stepped = run(
+        &service,
+        &id,
+        json!([
+            { "type": "tests", "runner": "plenary", "file": "plenary_basic_spec.lua" }
+        ]),
+    )
+    .await?;
+    let report = &stepped["data"]["run"];
+    assert_eq!(step_status(report, 0), "failed", "{stepped}");
+    assert_eq!(report["steps"][0]["result"]["counts"]["fail"], json!(1));
+    assert_eq!(
+        report["steps"][0]["result"]["failure_names"],
+        json!(["fails one"])
+    );
+    assert!(report["steps"][0]["result"]["page"].is_object());
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_run_tests_lua_runner_conflict_missing_runner_and_env() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let scripts = token_dir("lua-tests");
+    let large = scripts.path().join("large_output.lua");
+    std::fs::write(
+        &large,
+        r#"
+local big = string.rep("x", 40000)
+print(vim.json.encode({
+    pass = 1,
+    fail = 2,
+    failures = {
+        { name = "large failure one", output = big },
+        { name = "large failure two", output = big },
+    },
+}))
+"#,
+    )?;
+    let conflict = scripts.path().join("exit_conflict.lua");
+    std::fs::write(
+        &conflict,
+        r#"
+print(vim.json.encode({ pass = 1, fail = 0 }))
+vim.cmd("cquit 3")
+"#,
+    )?;
+    let env_script = scripts.path().join("env_check.lua");
+    std::fs::write(
+        &env_script,
+        r#"
+local config = vim.fn.stdpath("config")
+local rtp = vim.o.runtimepath
+local plugin_ok = #vim.api.nvim_get_runtime_file("lua/plenary/busted.lua", false) > 0
+local ok = config:find("nvim-mcp-dbg-", 1, true) ~= nil
+    and rtp:find("nvim-mcp-dbg-", 1, true) ~= nil
+    and plugin_ok
+if ok then
+    print(vim.json.encode({ pass = 1, fail = 0 }))
+else
+    print(vim.json.encode({
+        pass = 0,
+        fail = 1,
+        failures = { { name = "sandbox env", output = "config=" .. config .. " rtp=" .. rtp } },
+    }))
+end
+"#,
+    )?;
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/test-fixture")],
+            "files": [large, conflict, env_script, fixture("debug/tests/plenary_timeout_spec.lua")],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Large output: names stay on the first page, full report is on disk.
+    let first = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "lua",
+            "file": "large_output.lua",
+            "limit": 1
+        }),
+    )
+    .await?;
+    assert_eq!(first["data"]["counts"]["fail"], json!(2));
+    assert_eq!(first["page"]["returned"], json!(1));
+    assert_eq!(first["page"]["total"], json!(2));
+    assert_eq!(first["page"]["next_cursor"], json!(1));
+    assert_eq!(
+        array(&first["data"]["failures"])[0]["name"],
+        json!("large failure one")
+    );
+    assert!(serde_json::to_string(&first)?.len() <= 64 * 1024);
+    let second = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "lua",
+            "file": "large_output.lua",
+            "cursor": 1,
+            "limit": 1
+        }),
+    )
+    .await?;
+    assert_eq!(
+        array(&second["data"]["failures"])[0]["name"],
+        json!("large failure two")
+    );
+    assert_eq!(second["page"]["next_cursor"], Value::Null);
+    let report_path = first["data"]["report_path"].as_str().unwrap();
+    let saved = std::fs::read_to_string(report_path)?;
+    assert!(saved.len() > 64 * 1024, "full report should exceed 64 KiB");
+    assert!(saved.contains("large failure two"));
+
+    // Non-zero exit with parseable output: parsed result prevails with the
+    // exit code recorded; the conflict is conservatively marked failed.
+    let conflict_answer = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "runner": "lua", "file": "exit_conflict.lua" }),
+    )
+    .await?;
+    assert_eq!(conflict_answer["data"]["exit_code"], json!(3));
+    assert_eq!(conflict_answer["data"]["parsed"], json!(true));
+    assert_eq!(conflict_answer["data"]["counts"]["error"], json!(1));
+    assert!(
+        array(&conflict_answer["data"]["failures"])
+            .iter()
+            .any(|f| f["name"] == json!("process_exit"))
+    );
+    assert_eq!(conflict_answer["data"]["status"], json!("failed"));
+
+    // Timeout keeps completed cases and the report path.
+    let timed_out = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "plenary",
+            "file": "plenary_timeout_spec.lua",
+            "timeout_ms": 400
+        }),
+    )
+    .await?;
+    assert_eq!(timed_out["data"]["timed_out"], json!(true));
+    assert_eq!(timed_out["data"]["status"], json!("timeout"));
+    assert!(
+        timed_out["data"]["counts"]["pass"].as_u64().unwrap() >= 1,
+        "completed cases must be kept: {timed_out}"
+    );
+    assert!(timed_out["data"]["report_path"].as_str().is_some());
+
+    // The test subprocess uses the sandbox XDG environment and runtimepath.
+    let env_answer = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "runner": "lua", "file": "env_check.lua" }),
+    )
+    .await?;
+    assert_eq!(
+        env_answer["data"]["counts"]["pass"],
+        json!(1),
+        "{env_answer}"
+    );
+    assert_eq!(env_answer["data"]["counts"]["fail"], json!(0));
+
+    destroy(&service, &id).await?;
+
+    // A runner that is not installed is reported as runner_missing, never as
+    // zero passing tests.
+    let minimal = create(
+        &service,
+        json!({
+            "mode": "minimal",
+            "files": [env_script]
+        }),
+    )
+    .await?;
+    let minimal_id = minimal["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let missing = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": minimal_id, "runner": "plenary", "file": "env_check.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        missing.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("runner_missing")),
+        "{missing}"
+    );
+    assert!(missing.message.contains("runner_missing"));
+    destroy(&service, &minimal_id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+

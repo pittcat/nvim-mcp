@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::sandbox::{Sandbox, SandboxError, SandboxSpec};
-use super::{LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RELOAD, LUA_RUNTIME, now_rfc3339};
+use super::tests::{TestRunner, run_tests};
+use super::{
+    LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RELOAD, LUA_RUNTIME,
+    bound_records, now_rfc3339, page_size,
+};
 
 /// Default deadline for one step.
 pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,6 +81,18 @@ pub enum Step {
         module_prefixes: Vec<String>,
         #[serde(default)]
         setup: Option<ReloadSetup>,
+    },
+    /// Run a test suite in a separate child process (R10-R12).
+    Tests {
+        #[serde(default)]
+        runner: TestRunner,
+        file: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        cursor: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// Compare a probe result or a Lua expression with an expected value.
     Assert {
@@ -224,6 +240,7 @@ fn step_kind(step: &Step) -> &'static str {
         Step::Wait { .. } => "wait",
         Step::Query { .. } => "query",
         Step::Reload { .. } => "reload",
+        Step::Tests { .. } => "tests",
         Step::Assert { .. } => "assert",
     }
 }
@@ -631,6 +648,54 @@ async fn execute_step(
                 Err(message) => Err((StepStatus::Error, message)),
             }
         }
+        Step::Tests {
+            runner,
+            file,
+            timeout_ms: tests_timeout_ms,
+            cursor,
+            limit,
+        } => match run_tests(sandbox, *runner, file, *tests_timeout_ms).await {
+            Ok(report) => {
+                let records = report.failure_records();
+                let cursor = cursor.unwrap_or(0);
+                let limit = page_size(*limit);
+                let page = bound_records(&records, cursor, limit);
+                let mut data = report.summary_json();
+                if let Some(object) = data.as_object_mut() {
+                    object.insert("failures".to_string(), Value::Array(page.records.clone()));
+                    object.insert(
+                        "page".to_string(),
+                        page.page_info(cursor, limit, records.len()),
+                    );
+                }
+                outcome.result = Some(data.clone());
+                if report.timed_out {
+                    Err((
+                        StepStatus::Timeout,
+                        format!(
+                            "test run timed out after {} ms; completed cases were kept in result",
+                            report.timeout_ms
+                        ),
+                    ))
+                } else if !report.parsed {
+                    Err((
+                        StepStatus::Error,
+                        "test output could not be parsed; raw output is in result".to_string(),
+                    ))
+                } else if report.status() == "failed" {
+                    Err((
+                        StepStatus::Failed,
+                        format!(
+                            "tests failed: {} failed, {} errors; see result.failures",
+                            report.counts.fail, report.counts.error
+                        ),
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            Err(error) => Err((StepStatus::Error, error.message())),
+        },
         Step::Assert {
             query,
             lua,
