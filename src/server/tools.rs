@@ -543,16 +543,47 @@ impl NeovimMcpServer {
         let context_id = connection_context_id(&connection_id, "disconnect");
         // Verify connection exists first and pin its generation so a
         // concurrent reconnect cannot have its record removed by this call.
-        let (client, target, generation) = {
-            let client = self.get_connection(&connection_id)?;
-            let target = client.target().unwrap_or_else(|| "Unknown".to_string());
-            let generation = self.connection_generation(&connection_id).ok_or_else(|| {
-                McpError::invalid_request(
-                    format!("No Neovim connection found for ID: {connection_id}"),
-                    None,
-                )
-            })?;
-            (client, target, generation)
+        let (client, target, generation) = match self.get_connection(&connection_id) {
+            Ok(client) => {
+                let target = client.target().unwrap_or_else(|| "Unknown".to_string());
+                let generation = self.connection_generation(&connection_id).ok_or_else(|| {
+                    McpError::invalid_request(
+                        format!("No Neovim connection found for ID: {connection_id}"),
+                        Some(serde_json::json!({
+                            "connection_id": connection_id,
+                            "error_type": "unknown_connection"
+                        })),
+                    )
+                })?;
+                (client, target, generation)
+            }
+            Err(error)
+                if error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("error_type"))
+                    .and_then(|value| value.as_str())
+                    == Some("stale_connection") =>
+            {
+                // Explicit cleanup of an already-removed stale binding clears
+                // the hint instead of leaving it recoverable forever.
+                let stale = self.clear_stale_connection(&connection_id);
+                self.clear_recovery_state(&connection_id);
+                let target = stale
+                    .as_ref()
+                    .and_then(|info| info.target.clone())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                return Ok(CallToolResult::success(vec![Content::json(
+                    serde_json::json!({
+                        "connection_id": connection_id,
+                        "target": target,
+                        "generation": stale.map(|info| info.generation),
+                        "status": "disconnected",
+                        "stale": true
+                    }),
+                )?]));
+            }
+            Err(error) => return Err(error),
         };
         tracing::debug!(context_id = %context_id, "Disconnecting from: {}", preview_text(&target, 120));
 
@@ -766,6 +797,7 @@ mod tests {
             "error_type",
             "suggested_action",
             "stale_connection",
+            "unknown_connection",
             "reconnect",
             "source",
             "observed",

@@ -155,6 +155,21 @@ const AUTO_RECOVERY_BASE: Duration = Duration::from_secs(5);
 const AUTO_RECOVERY_CAP: Duration = Duration::from_secs(60);
 /// Auto mode gives up on a dead binding after this many failed recoveries.
 const AUTO_RECOVERY_MAX_ATTEMPTS: u32 = 5;
+/// How long a removed dead connection ID is remembered as stale, so a later
+/// query can still distinguish it from an ID that was never connected.
+pub const STALE_CONNECTION_TTL_MS: u64 = 5 * 60 * 1000;
+/// Upper bound on remembered stale connection IDs per registry/session.
+pub const MAX_STALE_CONNECTIONS: usize = 64;
+
+/// Short-lived record of a connection ID whose dead binding was removed.
+/// Scoped to one server registry (one HTTP session), never process-global.
+#[derive(Debug, Clone)]
+struct StaleConnection {
+    target: Option<String>,
+    generation: u64,
+    identity: Option<InstanceIdentity>,
+    stale_at_ms: u64,
+}
 
 /// Auto-mode recovery bookkeeping for one connection ID.
 #[derive(Debug, Clone, Copy)]
@@ -224,6 +239,13 @@ impl From<NeovimError> for McpError {
     }
 }
 
+/// Public view of a cleared stale connection record.
+#[derive(Debug, Clone)]
+pub struct StaleConnectionInfo {
+    pub target: Option<String>,
+    pub generation: u64,
+}
+
 #[derive(Clone)]
 pub struct NeovimMcpServer {
     pub nvim_clients: Arc<DashMap<String, ConnectionRecord>>,
@@ -240,6 +262,8 @@ pub struct NeovimMcpServer {
     startup: Option<Arc<SessionStartup>>,
     /// Auto-mode refresh and bounded recovery state for this session.
     auto_recovery: Arc<AutoRecovery>,
+    /// Recently removed dead connection IDs, scoped to this registry.
+    stale_connections: Arc<DashMap<String, StaleConnection>>,
 }
 
 impl NeovimMcpServer {
@@ -264,7 +288,106 @@ impl NeovimMcpServer {
                 last_round_ms: AtomicU64::new(0),
                 attempts: DashMap::new(),
             }),
+            stale_connections: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Remove expired stale records. Newest entries survive capacity eviction.
+    fn prune_stale_connections_at(&self, now_ms: u64) {
+        let expired: Vec<String> = self
+            .stale_connections
+            .iter()
+            .filter(|entry| {
+                now_ms.saturating_sub(entry.value().stale_at_ms) >= STALE_CONNECTION_TTL_MS
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        for connection_id in expired {
+            self.stale_connections.remove(&connection_id);
+        }
+    }
+
+    /// Remember a removed dead connection ID with a short TTL and bounded
+    /// capacity. The generation is kept so a new binding for the same ID
+    /// starts above it and old callbacks cannot match the new record.
+    fn record_stale_connection_at(&self, connection_id: &str, record: &ConnectionRecord, now_ms: u64) {
+        self.prune_stale_connections_at(now_ms);
+        if !self.stale_connections.contains_key(connection_id)
+            && self.stale_connections.len() >= MAX_STALE_CONNECTIONS
+            && let Some(oldest) = self
+                .stale_connections
+                .iter()
+                .min_by_key(|entry| entry.value().stale_at_ms)
+                .map(|entry| entry.key().clone())
+        {
+            self.stale_connections.remove(&oldest);
+        }
+        let target = record
+            .target
+            .clone()
+            .or_else(|| record.client.target());
+        self.stale_connections.insert(
+            connection_id.to_string(),
+            StaleConnection {
+                target,
+                generation: record.generation,
+                identity: record.identity.clone(),
+                stale_at_ms: now_ms,
+            },
+        );
+    }
+
+    fn record_stale_connection(&self, connection_id: &str, record: &ConnectionRecord) {
+        self.record_stale_connection_at(connection_id, record, now_millis());
+    }
+
+    fn stale_connection_snapshot(&self, connection_id: &str, now_ms: u64) -> Option<StaleConnection> {
+        self.prune_stale_connections_at(now_ms);
+        self.stale_connections
+            .get(connection_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    fn stale_connection_error(
+        &self,
+        connection_id: &str,
+        target: Option<String>,
+        generation: u64,
+        identity: Option<InstanceIdentity>,
+        stale_at_ms: u64,
+    ) -> McpError {
+        let shown_target = target
+            .as_deref()
+            .map(|target| preview_text(target, 80))
+            .unwrap_or_else(|| "Unknown".to_string());
+        McpError::invalid_request(
+            format!(
+                "Neovim connection for ID '{}' is no longer active (target: {}). Please reconnect using the reconnect tool or connect again.",
+                connection_id, shown_target
+            ),
+            Some(serde_json::json!({
+                "connection_id": connection_id,
+                "target": shown_target,
+                "generation": generation,
+                "identity": identity,
+                "stale": true,
+                "stale_since_ms": stale_at_ms,
+                "error_type": "stale_connection",
+                "suggested_action": "reconnect",
+                "auto_retry": false,
+                "recovery_note": "Reconnect re-binds the verified identity; do not automatically replay execution requests."
+            })),
+        )
+    }
+
+    fn unknown_connection_error(&self, connection_id: &str) -> McpError {
+        McpError::invalid_request(
+            format!("No Neovim connection found for ID: {connection_id}"),
+            Some(serde_json::json!({
+                "connection_id": connection_id,
+                "error_type": "unknown_connection"
+            })),
+        )
     }
 
     /// Current generation of a connection ID, or `None` when the ID is unknown.
@@ -302,13 +425,17 @@ impl NeovimMcpServer {
         client: SharedNeovimClient,
         identity: Option<InstanceIdentity>,
     ) -> u64 {
+        let stale_generation = self
+            .stale_connections
+            .get(connection_id)
+            .map(|entry| entry.value().generation);
         let mut entry = self
             .nvim_clients
             .entry(connection_id.to_string())
             .or_insert_with(|| ConnectionRecord {
                 client: Arc::clone(&client),
                 target: None,
-                generation: 0,
+                generation: stale_generation.unwrap_or(0),
                 identity: None,
                 state: ConnectionState::Active,
                 last_probe_ms: None,
@@ -323,6 +450,8 @@ impl NeovimMcpServer {
             state: ConnectionState::Active,
             last_probe_ms: Some(now_millis()),
         };
+        // A successful install/reconnect clears any stale hint for this ID.
+        self.stale_connections.remove(connection_id);
         generation
     }
 
@@ -452,10 +581,10 @@ impl NeovimMcpServer {
                         context_id = snap.connection_id,
                         "Connection confirmed dead during liveness refresh: {e}"
                     );
-                    if self
+                    if let Some(removed) = self
                         .remove_connection_if(&snap.connection_id, snap.generation)
-                        .is_some()
                     {
+                        self.record_stale_connection(&snap.connection_id, &removed);
                         self.detach_traces(&snap.connection_id);
                     }
                 }
@@ -550,11 +679,22 @@ impl NeovimMcpServer {
                 .get(connection_id)
                 .map(|entry| entry.value().clone())
             else {
+                let now = now_millis();
+                if let Some(stale) = self.stale_connection_snapshot(connection_id, now) {
+                    warn!(
+                        context_id = connection_id,
+                        "Connection is known stale: {connection_id}"
+                    );
+                    return Err(self.stale_connection_error(
+                        connection_id,
+                        stale.target,
+                        stale.generation,
+                        stale.identity,
+                        stale.stale_at_ms,
+                    ));
+                }
                 warn!(context_id = connection_id, "Connection not found");
-                return Err(McpError::invalid_request(
-                    format!("No Neovim connection found for ID: {connection_id}"),
-                    None,
-                ));
+                return Err(self.unknown_connection_error(connection_id));
             };
             if record.client.is_alive() {
                 debug!(
@@ -571,30 +711,21 @@ impl NeovimMcpServer {
                 context_id = connection_id,
                 "Stale connection detected, removing"
             );
-            let target = record
-                .target
-                .clone()
-                .or_else(|| record.client.target())
-                .map(|t| preview_text(&t, 80))
-                .unwrap_or_else(|| "Unknown".to_string());
             // Remove only the record we just inspected; a concurrent
             // reconnect may already have installed a newer generation.
-            if self
-                .remove_connection_if(connection_id, record.generation)
-                .is_some()
-            {
+            if let Some(removed) = self.remove_connection_if(connection_id, record.generation) {
+                let now = now_millis();
+                self.record_stale_connection_at(connection_id, &removed, now);
                 self.detach_traces(connection_id);
-                return Err(McpError::invalid_request(
-                    format!(
-                        "Neovim connection for ID '{}' is no longer active (target: {}). Please reconnect using the connect tool.",
-                        connection_id, target
-                    ),
-                    Some(serde_json::json!({
-                        "connection_id": connection_id,
-                        "target": target,
-                        "error_type": "stale_connection",
-                        "suggested_action": "reconnect"
-                    })),
+                return Err(self.stale_connection_error(
+                    connection_id,
+                    removed
+                        .target
+                        .clone()
+                        .or_else(|| removed.client.target()),
+                    removed.generation,
+                    removed.identity.clone(),
+                    now,
                 ));
             }
         }
@@ -605,7 +736,8 @@ impl NeovimMcpServer {
             Some(serde_json::json!({
                 "connection_id": connection_id,
                 "error_type": "stale_connection",
-                "suggested_action": "reconnect"
+                "suggested_action": "reconnect",
+                "auto_retry": false
             })),
         ))
     }
@@ -812,6 +944,28 @@ impl NeovimMcpServer {
     /// Forget any pending auto-recovery state for a connection ID.
     pub fn clear_recovery_state(&self, connection_id: &str) {
         self.auto_recovery.attempts.remove(connection_id);
+        self.stale_connections.remove(connection_id);
+    }
+
+    /// Clear a stale hint explicitly (for example an explicit disconnect).
+    pub fn clear_stale_connection(&self, connection_id: &str) -> Option<StaleConnectionInfo> {
+        self.stale_connections
+            .remove(connection_id)
+            .map(|(_, stale)| StaleConnectionInfo {
+                target: stale.target,
+                generation: stale.generation,
+            })
+    }
+
+    /// Whether the binding is still in the same stale state: no live record
+    /// and no newer stale generation. Guards recovery against a concurrent
+    /// install or reconnect of the same ID.
+    fn stale_generation_current(&self, connection_id: &str, stale_generation: u64) -> bool {
+        if self.connection_generation(connection_id).is_some() {
+            return false;
+        }
+        self.stale_connection_snapshot(connection_id, now_millis())
+            .is_some_and(|stale| stale.generation == stale_generation)
     }
 
     fn recovery_ready(&self, connection_id: &str, now: u64) -> bool {
@@ -960,6 +1114,108 @@ impl NeovimMcpServer {
         })
     }
 
+    /// Recover a connection ID whose dead record was already removed and kept
+    /// in the short-lived stale registry. Uses the stored verified identity and
+    /// refuses to overwrite a newer generation installed concurrently.
+    async fn recover_stale_connection(
+        &self,
+        connection_id: &str,
+        stale: &StaleConnection,
+    ) -> Result<ConnectionSnapshot, McpError> {
+        let Some(expected) = stale.identity.clone() else {
+            return Err(McpError::invalid_request(
+                "Cannot recover this binding: its identity was never verified",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "unknown_identity",
+                })),
+            ));
+        };
+
+        if !self.stale_generation_current(connection_id, stale.generation) {
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+
+        let report = discover_instances(&DiscoveryOptions {
+            all_projects: true,
+            ..Default::default()
+        })
+        .await;
+        let Some(target) = pick_recovery_target(&expected, &report.instances) else {
+            return Err(McpError::invalid_request(
+                "No instance with the original identity is currently visible",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "no_matching_instance",
+                    "warnings": report.warnings,
+                })),
+            ));
+        };
+
+        let connect_lock = self.connect_lock(&target);
+        let _guard = connect_lock.lock().await;
+
+        if !self.stale_generation_current(connection_id, stale.generation) {
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+
+        let client = connect_target(&target).await?;
+        let identity = match crate::neovim::probe_identity(
+            client.as_ref(),
+            identity_scope_for(&target),
+            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(identity) => identity,
+            Err(e) => {
+                let _ = client.disconnect().await;
+                return Err(e.into());
+            }
+        };
+
+        if !self.stale_generation_current(connection_id, stale.generation) {
+            let _ = client.disconnect().await;
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+        if !startup_identity_matches(&expected, &identity) {
+            let _ = client.disconnect().await;
+            return Err(McpError::invalid_request(
+                "The recovered target no longer matches the original identity",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "identity_mismatch",
+                })),
+            ));
+        }
+
+        self.install_client_with_identity(connection_id, client, Some(identity));
+        self.connection_snapshot(connection_id).ok_or_else(|| {
+            McpError::internal_error(
+                "The recovered binding disappeared immediately after install",
+                Some(serde_json::json!({ "connection_id": connection_id })),
+            )
+        })
+    }
+
     /// Explicit recovery for the `reconnect` tool: probe the current channel
     /// first, and only replace it once it is confirmed dead.
     pub async fn reconnect_connection(
@@ -967,10 +1223,18 @@ impl NeovimMcpServer {
         connection_id: &str,
     ) -> Result<serde_json::Value, McpError> {
         let Some(snapshot) = self.connection_snapshot(connection_id) else {
-            return Err(McpError::invalid_request(
-                format!("No Neovim connection found for ID: {connection_id}"),
-                None,
-            ));
+            let Some(stale) = self.stale_connection_snapshot(connection_id, now_millis())
+            else {
+                return Err(self.unknown_connection_error(connection_id));
+            };
+            let recovered = self.recover_stale_connection(connection_id, &stale).await?;
+            return Ok(serde_json::json!({
+                "connection_id": connection_id,
+                "status": "reconnected",
+                "target": recovered.target,
+                "generation": recovered.generation,
+                "identity": recovered.identity,
+            }));
         };
         let scope = snapshot
             .target
@@ -1069,10 +1333,10 @@ impl NeovimMcpServer {
                     );
                     if snap.identity.is_none() {
                         // No verified identity means no safe recovery evidence.
-                        if self
+                        if let Some(removed) = self
                             .remove_connection_if(&snap.connection_id, snap.generation)
-                            .is_some()
                         {
+                            self.record_stale_connection(&snap.connection_id, &removed);
                             self.detach_traces(&snap.connection_id);
                         }
                         self.auto_recovery.attempts.remove(&snap.connection_id);
@@ -1093,10 +1357,10 @@ impl NeovimMcpServer {
                             if self.record_failed_attempt(&snap.connection_id, now) {
                                 // Budget spent: stop recovery and drop the dead
                                 // binding instead of leaving a ghost record.
-                                if self
+                                if let Some(removed) = self
                                     .remove_connection_if(&snap.connection_id, snap.generation)
-                                    .is_some()
                                 {
+                                    self.record_stale_connection(&snap.connection_id, &removed);
                                     self.detach_traces(&snap.connection_id);
                                 }
                                 self.auto_recovery.attempts.remove(&snap.connection_id);
@@ -2701,5 +2965,225 @@ mod tests {
             .expect("new binding kept");
         assert_eq!(snap.generation, 2);
         assert_eq!(snap.target.as_deref(), Some("/tmp/new.sock"));
+    }
+
+    fn stale_record_fixture(target: &str, generation: u64) -> ConnectionRecord {
+        ConnectionRecord {
+            client: Arc::new(DeadStubClient {
+                target: target.to_string(),
+            }),
+            target: Some(target.to_string()),
+            generation,
+            identity: Some(test_identity(4242, "/project")),
+            state: ConnectionState::Active,
+            last_probe_ms: None,
+        }
+    }
+
+    #[test]
+    fn test_removed_stale_connection_is_remembered_for_repeat_and_unknown_is_distinct() {
+        let server = NeovimMcpServer::new();
+        server.install_client(
+            "dead-conn",
+            Arc::new(DeadStubClient {
+                target: "/tmp/dead.sock".to_string(),
+            }),
+        );
+
+        let first = match server.get_connection("dead-conn") {
+            Err(error) => error,
+            Ok(_) => panic!("stale first access must fail"),
+        };
+        let first_data = first.data.as_ref().expect("stale error data");
+        assert_eq!(first_data["error_type"], "stale_connection");
+        assert_eq!(first_data["suggested_action"], "reconnect");
+        assert_eq!(first_data["auto_retry"], false);
+        assert_eq!(first_data["target"], "/tmp/dead.sock");
+        assert_eq!(first_data["generation"], 1);
+        assert!(server.nvim_clients.get("dead-conn").is_none());
+
+        // A repeated lookup still reports the stale connection, not unknown.
+        let second = match server.get_connection("dead-conn") {
+            Err(error) => error,
+            Ok(_) => panic!("stale repeat access must fail"),
+        };
+        let second_data = second.data.as_ref().expect("repeat stale error data");
+        assert_eq!(second_data["error_type"], "stale_connection");
+        assert_eq!(second_data["suggested_action"], "reconnect");
+        assert_eq!(second_data["target"], "/tmp/dead.sock");
+        assert!(second_data["stale_since_ms"].as_u64().is_some());
+        assert!(second.to_string().contains("no longer active"));
+
+        // An ID that was never connected is a different condition.
+        let unknown = match server.get_connection("never-connected") {
+            Err(error) => error,
+            Ok(_) => panic!("unknown id must fail"),
+        };
+        assert!(unknown.to_string().contains("No Neovim connection found"));
+        let unknown_data = unknown.data.as_ref().expect("unknown error data");
+        assert_eq!(unknown_data["error_type"], "unknown_connection");
+        assert!(unknown_data.get("suggested_action").is_none());
+
+        // Explicit cleanup clears the hint.
+        server.clear_recovery_state("dead-conn");
+        let cleared = match server.get_connection("dead-conn") {
+            Err(error) => error,
+            Ok(_) => panic!("cleared stale id must fail"),
+        };
+        assert_eq!(
+            cleared.data.as_ref().unwrap()["error_type"],
+            "unknown_connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_liveness_refresh_records_stale_before_repeat_access() {
+        let server = NeovimMcpServer::new();
+        server.install_client(
+            "dead-conn",
+            Arc::new(LivenessClient::new("/tmp/dead.sock", ProbeOutcome::Dead)),
+        );
+
+        let statuses = server.refresh_connection_liveness().await;
+        assert!(statuses.is_empty());
+        assert!(server.connection_snapshot("dead-conn").is_none());
+
+        let error = match server.get_connection("dead-conn") {
+            Err(error) => error,
+            Ok(_) => panic!("stale after liveness cleanup must fail"),
+        };
+        let data = error.data.as_ref().expect("stale data from liveness cleanup");
+        assert_eq!(data["error_type"], "stale_connection");
+        assert_eq!(data["suggested_action"], "reconnect");
+        assert_eq!(data["target"], "/tmp/dead.sock");
+    }
+
+    #[test]
+    fn test_stale_records_expire_and_are_bounded() {
+        let server = NeovimMcpServer::new();
+        let base = 1_000_000u64;
+        server.record_stale_connection_at(
+            "old",
+            &stale_record_fixture("/tmp/old.sock", 1),
+            base,
+        );
+        assert!(
+            server
+                .stale_connection_snapshot("old", base + STALE_CONNECTION_TTL_MS - 1)
+                .is_some()
+        );
+        assert!(
+            server
+                .stale_connection_snapshot("old", base + STALE_CONNECTION_TTL_MS)
+                .is_none(),
+            "expired stale record must be reclaimed"
+        );
+        assert!(!server.stale_connections.contains_key("old"));
+
+        for index in 0..MAX_STALE_CONNECTIONS {
+            let target = format!("/tmp/stale-{index}.sock");
+            server.record_stale_connection_at(
+                &format!("id-{index}"),
+                &stale_record_fixture(&target, 1),
+                base + 100 + index as u64,
+            );
+        }
+        assert_eq!(server.stale_connections.len(), MAX_STALE_CONNECTIONS);
+        server.record_stale_connection_at(
+            "newest",
+            &stale_record_fixture("/tmp/newest.sock", 1),
+            base + 100 + MAX_STALE_CONNECTIONS as u64,
+        );
+        assert_eq!(server.stale_connections.len(), MAX_STALE_CONNECTIONS);
+        assert!(
+            !server.stale_connections.contains_key("id-0"),
+            "oldest stale record should be evicted at capacity"
+        );
+        assert!(server.stale_connections.contains_key("newest"));
+    }
+
+    #[test]
+    fn test_stale_generation_prevents_old_callbacks_overwriting_new_binding() {
+        let server = NeovimMcpServer::new();
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(DeadStubClient {
+                target: "/tmp/old.sock".to_string(),
+            }),
+            Some(test_identity(1, "/old")),
+        );
+        assert!(server.get_connection("conn").is_err());
+        assert!(server.stale_connection_snapshot("conn", now_millis()).is_some());
+
+        // A fresh binding for the same ID starts above the stale generation
+        // and clears the stale hint.
+        let generation = server.install_client_with_identity(
+            "conn",
+            Arc::new(StubClient {
+                target: "/tmp/new.sock".to_string(),
+            }),
+            Some(test_identity(2, "/new")),
+        );
+        assert_eq!(generation, 2);
+        assert!(server.stale_connection_snapshot("conn", now_millis()).is_none());
+
+        // Old-generation callbacks must not mutate the new record.
+        server.update_identity_if("conn", 1, test_identity(99, "/stale"));
+        server.mark_unresponsive("conn", 1);
+        server.mark_probed_if("conn", 1, 123);
+        assert!(server.remove_connection_if("conn", 1).is_none());
+        let snapshot = server.connection_snapshot("conn").expect("new binding kept");
+        assert_eq!(snapshot.generation, 2);
+        assert_eq!(snapshot.state, ConnectionState::Active);
+        assert_eq!(snapshot.target.as_deref(), Some("/tmp/new.sock"));
+        assert_eq!(snapshot.identity.unwrap().pid, Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_recover_stale_refuses_a_newer_generation() {
+        let server = NeovimMcpServer::new();
+        let now = now_millis();
+        server.record_stale_connection_at(
+            "conn",
+            &stale_record_fixture("/tmp/old.sock", 1),
+            now,
+        );
+        let stale = server
+            .stale_connection_snapshot("conn", now)
+            .expect("stale record");
+
+        // A same-ID reconnect installed generation 2 before recovery ran.
+        server.install_client(
+            "conn",
+            Arc::new(StubClient {
+                target: "/tmp/new.sock".to_string(),
+            }),
+        );
+        assert_eq!(server.connection_generation("conn"), Some(2));
+
+        let error = match server.recover_stale_connection("conn", &stale).await {
+            Err(error) => error,
+            Ok(_) => panic!("stale recovery must not overwrite a newer binding"),
+        };
+        assert_eq!(
+            error.data.as_ref().unwrap()["error_type"],
+            "binding_changed"
+        );
+        let snapshot = server.connection_snapshot("conn").expect("new binding kept");
+        assert_eq!(snapshot.generation, 2);
+        assert_eq!(snapshot.target.as_deref(), Some("/tmp/new.sock"));
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_stale_without_identity_is_rejected() {
+        let server = NeovimMcpServer::new();
+        let mut record = stale_record_fixture("/tmp/old.sock", 1);
+        record.identity = None;
+        server.record_stale_connection_at("conn", &record, now_millis());
+        let error = match server.reconnect_connection("conn").await {
+            Err(error) => error,
+            Ok(_) => panic!("no identity means no safe stale recovery"),
+        };
+        assert_eq!(error.data.as_ref().unwrap()["error_type"], "unknown_identity");
     }
 }

@@ -2427,6 +2427,93 @@ async fn test_same_path_new_pid_routes_to_new_instance() -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// Stale connection hints live in the session's shared registry view: tool
+/// calls and the nvim-connections resource see the same pruned state across
+/// HTTP requests, and another session starts without inheriting it.
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_http_stale_connection_hint_is_visible_across_requests()
+-> Result<(), Box<dyn std::error::Error>> {
+    let port = PORT_BASE + 210;
+    let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+    let (_server_handle, nvim_guard, connection_id) = setup_http_server_with_nvim(port).await?;
+    let client = reqwest::Client::new();
+    let session_a = http_initialize_session(&client, &mcp_url).await?;
+
+    // First use reconnects the captured startup target into this session.
+    let alive = http_call_tool(
+        &client,
+        &mcp_url,
+        &session_a,
+        10,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "return 1",
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(alive["result"], 1, "{alive}");
+
+    // Kill the editor; the next call prunes the binding and records stale.
+    drop(nvim_guard);
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+    let stale_request = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "exec_lua",
+                "arguments": {
+                    "connection_id": connection_id,
+                    "code": "return 1",
+                    "format": "json"
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let response = http_session_rpc(&client, &mcp_url, Some(&session_a), stale_request(11)).await?;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await?;
+    let value = http_response_json(&text).expect("stale JSON-RPC error");
+    assert_eq!(value["error"]["data"]["error_type"], "stale_connection", "{value}");
+    assert_eq!(value["error"]["data"]["suggested_action"], "reconnect", "{value}");
+    assert_eq!(value["error"]["data"]["auto_retry"], false, "{value}");
+    assert!(
+        value["error"]["data"]["target"]
+            .as_str()
+            .is_some_and(|target| !target.is_empty()),
+        "{value}"
+    );
+
+    // The connections resource shares the same pruned view.
+    let connections = http_read_connections(&client, &mcp_url, &session_a, 12).await?;
+    assert_eq!(connections.as_array().map(Vec::len), Some(0), "{connections}");
+
+    // Repeating the call still reports stale, not unknown.
+    let response = http_session_rpc(&client, &mcp_url, Some(&session_a), stale_request(13)).await?;
+    let text = response.text().await?;
+    let value = http_response_json(&text).expect("repeat stale JSON-RPC error");
+    assert_eq!(value["error"]["data"]["error_type"], "stale_connection", "{value}");
+    assert_eq!(value["error"]["data"]["suggested_action"], "reconnect", "{value}");
+
+    // A different session has its own registry and must not inherit the hint.
+    let session_b = http_initialize_session(&client, &mcp_url).await?;
+    let response = http_session_rpc(&client, &mcp_url, Some(&session_b), stale_request(14)).await?;
+    let text = response.text().await?;
+    let value = http_response_json(&text).expect("session B JSON-RPC error");
+    assert_eq!(value["error"]["data"]["error_type"], "unknown_connection", "{value}");
+    assert!(value["error"]["data"].get("suggested_action").is_none(), "{value}");
+
+    Ok(())
+}
+
 // ---- Discovery queries (U5) ----
 
 #[cfg(unix)]
@@ -2442,9 +2529,9 @@ mod discovery_queries {
         transport::TokioChildProcess,
     };
 
-    use crate::test_utils::get_compiled_binary;
+    use crate::test_utils::{generate_random_id, get_compiled_binary};
 
-    use super::{ReadResourceRequestParams, call_tool_req};
+    use super::{ReadResourceRequestParams, call_tool_req, read_connections_json};
 
     type Mcp = RunningService<RoleClient, ()>;
 
@@ -2593,6 +2680,24 @@ mod discovery_queries {
                     .map_err(|e| format!("{name} returned invalid JSON: {e}: {text}"))
             }
             Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn call_error(
+        service: &Mcp,
+        name: &str,
+        arguments: Value,
+    ) -> Result<rmcp::model::ErrorData, String> {
+        let mut map = Map::new();
+        if let Some(object) = arguments.as_object() {
+            for (key, value) in object {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        match service.call_tool(call_tool_req(name, Some(map))).await {
+            Err(rmcp::ServiceError::McpError(error)) => Ok(error),
+            Err(other) => Err(other.to_string()),
+            Ok(result) => Err(format!("expected an MCP error, got {result:?}")),
         }
     }
 
@@ -2913,5 +3018,243 @@ mod discovery_queries {
             .find(|entry| entry["connection_id"] == connection_id)
             .and_then(|entry| entry["generation"].as_u64())
             .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn get_targets_lists_live_candidates_across_projects_and_preserves_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::net::UnixListener;
+
+        let sandbox = Sandbox::new();
+        let other = sandbox.other_project();
+        let first = sandbox
+            .start_nvim("first.sock", Some(&sandbox.project), None)
+            .await;
+        let second = sandbox.start_nvim("second.sock", Some(&other), None).await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let regular = sandbox.runtime.join("nvim.regular-file");
+        std::fs::write(&regular, "not a socket")?;
+        let symlink = sandbox.runtime.join("nvim.symlink");
+        std::os::unix::fs::symlink(first.socket(), &symlink)?;
+        let stale = sandbox.runtime.join("nvim.stale-socket");
+        let stale_listener = UnixListener::bind(&stale)?;
+        drop(stale_listener);
+
+        let targets = call_json(&service, "get_targets", json!({}))
+            .await
+            .expect("get_targets");
+        let paths: Vec<&str> = targets
+            .as_array()
+            .expect("targets array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let first_socket = first.socket();
+        let second_socket = second.socket();
+        assert!(
+            paths.contains(&first_socket.as_str()),
+            "current project socket missing: {paths:?}"
+        );
+        assert!(
+            paths.contains(&second_socket.as_str()),
+            "other project socket missing from global enumeration: {paths:?}"
+        );
+        assert!(!paths.contains(&regular.to_string_lossy().as_ref()));
+        assert!(!paths.contains(&symlink.to_string_lossy().as_ref()));
+        assert!(!paths.contains(&stale.to_string_lossy().as_ref()));
+        for path in [&regular, &symlink, &stale] {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "discovery must not delete {}",
+                path.display()
+            );
+        }
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_connection_repeat_reconnect_race_and_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let nvim = sandbox.start_nvim("native.sock", Some(&sandbox.project), None).await;
+        let service = sandbox.service(&sandbox.project).await;
+        let target = nvim.socket();
+        let connected = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": nvim.pid()}}),
+        )
+        .await
+        .expect("connect");
+        let connection_id = connected["connection_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // First dial failure must not look like a stale connection.
+        let missing_target = format!("/tmp/nvim-mcp-missing-{}.sock", generate_random_id());
+        let dial_error = call_error(
+            &service,
+            "connect",
+            json!({"target": missing_target}),
+        )
+        .await
+        .expect("missing target errors");
+        assert_ne!(
+            dial_error.data.as_ref().unwrap()["error_type"],
+            json!("stale_connection"),
+            "{dial_error:?}"
+        );
+
+        let nvim_pid = nvim.pid();
+        let mut nvim = nvim;
+        let _ = nvim.child.kill();
+        let _ = nvim.child.wait();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // First access removes the dead record and reports stale with data.
+        let first = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("stale error");
+        let data = first.data.as_ref().expect("stale error data");
+        assert_eq!(data["error_type"], "stale_connection", "{first:?}");
+        assert_eq!(data["suggested_action"], "reconnect");
+        assert_eq!(data["auto_retry"], false);
+        assert_eq!(data["target"], target);
+        assert_eq!(data["generation"], 1);
+
+        // Repeated access keeps the stale hint instead of dropping to empty data.
+        let second = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("repeat stale error");
+        let repeat_data = second.data.as_ref().expect("repeat stale data");
+        assert_eq!(repeat_data["error_type"], "stale_connection", "{second:?}");
+        assert_eq!(repeat_data["suggested_action"], "reconnect");
+        assert!(repeat_data["stale_since_ms"].as_u64().is_some());
+
+        // An unknown ID is distinct from a stale one.
+        let unknown = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": "missing", "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("unknown id error");
+        assert_eq!(
+            unknown.data.as_ref().unwrap()["error_type"],
+            "unknown_connection"
+        );
+        assert!(unknown.data.as_ref().unwrap().get("suggested_action").is_none());
+
+        // Reconnect on the stale ID looks for the original identity and does
+        // not bind a different process or lose the stale hint.
+        let reconnect_error = call_error(
+            &service,
+            "reconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("stale reconnect error");
+        assert_eq!(
+            reconnect_error.data.as_ref().unwrap()["error_type"],
+            "no_matching_instance",
+            "{reconnect_error:?}"
+        );
+        let still_stale = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("still stale");
+        assert_eq!(
+            still_stale.data.as_ref().unwrap()["error_type"],
+            "stale_connection"
+        );
+
+        // A new process at the same path gets the same ID with a generation
+        // above the stale one, and clears the stale hint.
+        let _ = std::fs::remove_file(&target);
+        let replacement = sandbox.start_nvim("native.sock", Some(&sandbox.project), None).await;
+        let replacement_pid = replacement.pid();
+        assert_ne!(replacement_pid, nvim_pid);
+        let reconnected = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": replacement_pid}}),
+        )
+        .await
+        .expect("connect replacement");
+        assert_eq!(reconnected["connection_id"], connection_id);
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        let entry = &status["connections"][0];
+        assert_eq!(entry["generation"], 2, "{status}");
+        assert_eq!(entry["identity"]["pid"], replacement_pid, "{status}");
+
+        // Kill the replacement: the connections resource prunes first and
+        // records stale; later tool calls and repeat calls see that hint.
+        drop(replacement);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let connections = read_connections_json(&service).await?;
+        assert_eq!(connections.as_array().map(Vec::len), Some(0), "{connections}");
+        let after_resource = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("stale after resource cleanup");
+        let data = after_resource.data.as_ref().unwrap();
+        assert_eq!(data["error_type"], "stale_connection", "{after_resource:?}");
+        assert_eq!(data["suggested_action"], "reconnect");
+        let repeated = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("repeat stale");
+        assert_eq!(
+            repeated.data.as_ref().unwrap()["error_type"],
+            "stale_connection"
+        );
+
+        // Explicit disconnect clears the stale hint.
+        let disconnected = call_json(
+            &service,
+            "disconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("disconnect stale binding");
+        assert_eq!(disconnected["status"], "disconnected");
+        assert_eq!(disconnected["stale"], true);
+        let cleared = call_error(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect("cleared id error");
+        assert_eq!(
+            cleared.data.as_ref().unwrap()["error_type"],
+            "unknown_connection"
+        );
+
+        service.cancel().await?;
+        Ok(())
     }
 }

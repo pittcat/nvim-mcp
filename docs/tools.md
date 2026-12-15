@@ -6,8 +6,13 @@ from Neovim Lua are described under [Dynamic tools](#dynamic-tools).
 ## Connection Management
 
 - **`get_targets`**: Discover available Neovim targets
-  - Returns list of discoverable Neovim socket paths created by the plugin
+  - Returns a path array of live plugin and native runtime sockets across all
+    projects; it does not verify identity or filter by project and returns an
+    empty success result when none are live
   - No parameters required
+  - Notes: treat paths as candidates; verify project and identity with
+    `list_instances`/`inspect_instance` and bind with `connect` plus
+    `expected`, and stop automatic selection when several candidates match
 
 - **`connect`**: Connect via Unix socket/named pipe
   - Parameters: `target` (string) - Socket path from get_targets
@@ -28,6 +33,11 @@ from Neovim Lua are described under [Dynamic tools](#dynamic-tools).
     `unresponsive` without replacing the binding
   - A dead binding is restored only when a discovered instance matches the
     original identity, under the same `connection_id` with a new `generation`
+  - Removed dead IDs are kept as stale hints briefly (5 minutes, at most 64
+    per session registry), so repeated access and reconnect still distinguish
+    them from unknown IDs and first dial failures. Hints never auto-replay
+    execution requests, and a new binding takes a generation above the stale
+    one
 
 ## Instance Discovery
 

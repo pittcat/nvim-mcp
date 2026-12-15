@@ -84,12 +84,28 @@ connection ID for the same target but only re-binds the original identity; a
 new process at the same address is a different instance and must be selected
 again. Re-check the pid and working directory before reporting success.
 
+A removed dead ID stays in a short-lived stale record for the session
+registry (5 minutes, at most 64 IDs). Repeated access to the same ID still
+returns `stale_connection` with `suggested_action: "reconnect"`; a genuinely
+unknown ID returns `unknown_connection`, and a first dial failure is a
+connection error rather than a stale hint. Calling `disconnect` on a stale
+binding clears the hint. Reconnect success clears the hint and installs a new
+generation above the stale one, so older callbacks cannot overwrite it.
+
 In auto mode the session may recover a dead binding on its own with bounded
 backoff. Confirm the recovered generation before continuing. Manual mode never
 recovers on its own; use `reconnect` or `disconnect` and connect again.
 
-Never replay a timed-out `exec_lua` automatically. The code may still be
-running in the instance.
+Candidate scope for `get_targets`: it lists live plugin and native runtime
+socket paths across all projects without verifying identity. Verify the
+project root and pid with `list_instances`, `resolve_instance` or
+`inspect_instance`, and stop automatic selection when more than one candidate
+matches instead of picking the first one.
+
+A recovery hint never authorizes automatic replay of execution requests: after
+reconnecting, re-check the generation, target and state, and let the caller
+decide whether to re-run an operation (for timed-out `exec_lua`, re-read state
+first; the code may still be running).
 
 ## Sessions
 
