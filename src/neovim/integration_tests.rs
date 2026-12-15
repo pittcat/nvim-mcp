@@ -526,3 +526,193 @@ async fn test_discovery_excludes_processes_with_disable_env() {
         "a process that advertises {DISABLE_ENV} is a sandbox: {report:?}"
     );
 }
+
+// ---- Document expectations (U7) ----
+
+async fn open_scratch_file<C: NeovimClientTrait>(client: &C, path: &std::path::Path) {
+    let lua_path = serde_json::to_string(&path.to_string_lossy()).unwrap();
+    client
+        .execute_lua(&format!("vim.cmd.edit(vim.fn.fnameescape({lua_path}))"))
+        .await
+        .unwrap();
+}
+
+async fn current_buffer<C: NeovimClientTrait>(client: &C) -> u64 {
+    client
+        .execute_lua("return vim.api.nvim_get_current_buf()")
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap() as u64
+}
+
+async fn current_tick<C: NeovimClientTrait>(client: &C) -> i64 {
+    client
+        .execute_lua("return vim.api.nvim_buf_get_changedtick(vim.api.nvim_get_current_buf())")
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_navigate_checked_refuses_changed_context() {
+    use crate::neovim::{DocumentExpectation, DocumentIdentifier, Position};
+
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("nav.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+
+    let buffer = current_buffer(&client).await;
+    let tick = current_tick(&client).await;
+    let position = Position {
+        line: 1,
+        character: 0,
+    };
+
+    // The exact context the caller observed is accepted.
+    client
+        .navigate_checked(
+            DocumentIdentifier::BufferId(buffer),
+            position.clone(),
+            Some(DocumentExpectation {
+                buffer_id: Some(buffer),
+                path: Some(path.to_string_lossy().into_owned()),
+                changedtick: Some(tick),
+            }),
+        )
+        .await
+        .expect("unchanged context navigates");
+
+    // A buffer edit invalidates the observed tick.
+    client
+        .execute_lua("vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'changed' })")
+        .await
+        .unwrap();
+    let error = client
+        .navigate_checked(
+            DocumentIdentifier::BufferId(buffer),
+            position.clone(),
+            Some(DocumentExpectation {
+                buffer_id: Some(buffer),
+                path: None,
+                changedtick: Some(tick),
+            }),
+        )
+        .await
+        .expect_err("changedtick drift is refused");
+    assert!(
+        matches!(&error, crate::neovim::NeovimError::Api(message) if message.starts_with("context_changed:")),
+        "{error:?}"
+    );
+
+    // Plain navigate keeps working without an expectation.
+    client
+        .navigate(
+            DocumentIdentifier::BufferId(buffer),
+            Position {
+                line: 0,
+                character: 0,
+            },
+        )
+        .await
+        .expect("navigate without expectation still works");
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_read_document_checked_refuses_changed_context() {
+    use crate::neovim::{DocumentExpectation, DocumentIdentifier};
+
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("read.txt");
+    std::fs::write(&path, "alpha\nbeta\n").unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+
+    let buffer = current_buffer(&client).await;
+    let tick = current_tick(&client).await;
+    let expected = DocumentExpectation {
+        buffer_id: Some(buffer),
+        path: Some(path.to_string_lossy().into_owned()),
+        changedtick: Some(tick),
+    };
+
+    let content = client
+        .read_document_checked(
+            DocumentIdentifier::BufferId(buffer),
+            0,
+            -1,
+            Some(expected.clone()),
+        )
+        .await
+        .expect("unchanged context reads");
+    assert_eq!(content, "alpha\nbeta");
+
+    // Reading absolute-path documents resolves the same loaded buffer.
+    let by_path = client
+        .read_document_checked(
+            DocumentIdentifier::AbsolutePath(path.clone()),
+            0,
+            -1,
+            Some(expected.clone()),
+        )
+        .await
+        .expect("path document resolves to the verified buffer");
+    assert_eq!(by_path, "alpha\nbeta");
+
+    // A different buffer id than the document is a drift, not a redirect.
+    client.execute_lua("vim.cmd.enew()").await.unwrap();
+    let other = current_buffer(&client).await;
+    let error = client
+        .read_document_checked(
+            DocumentIdentifier::BufferId(buffer),
+            0,
+            -1,
+            Some(DocumentExpectation {
+                buffer_id: Some(other),
+                path: None,
+                changedtick: None,
+            }),
+        )
+        .await
+        .expect_err("document and expectation must name the same buffer");
+    assert!(
+        matches!(&error, crate::neovim::NeovimError::Api(message) if message.starts_with("context_changed:")),
+        "{error:?}"
+    );
+
+    // An edit invalidates the observed tick.
+    client
+        .execute_lua(&format!(
+            "vim.api.nvim_buf_set_lines({buffer}, 0, -1, false, {{ 'edited' }})"
+        ))
+        .await
+        .unwrap();
+    let error = client
+        .read_document_checked(
+            DocumentIdentifier::BufferId(buffer),
+            0,
+            -1,
+            Some(DocumentExpectation {
+                buffer_id: Some(buffer),
+                path: None,
+                changedtick: Some(tick),
+            }),
+        )
+        .await
+        .expect_err("changedtick drift is refused");
+    assert!(
+        matches!(&error, crate::neovim::NeovimError::Api(message) if message.starts_with("context_changed:")),
+        "{error:?}"
+    );
+}

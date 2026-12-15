@@ -16,7 +16,7 @@ use super::lua_tools;
 use crate::{
     logging::{connection_context_id, preview_text, request_context_id},
     neovim::{
-        DocumentIdentifier, NeovimClient, Position,
+        DocumentExpectation, DocumentIdentifier, NeovimClient, Position,
         selection::{self, SelectionCriteria},
         string_or_struct,
     },
@@ -153,6 +153,11 @@ pub struct NavigateParams {
     /// Symbol position (zero-based)
     #[serde(flatten)]
     pub position: Position,
+    /// Optional context the caller observed earlier; the target verifies it in
+    /// the same call before moving, and refuses with `context_changed` when it
+    /// no longer holds.
+    #[serde(default)]
+    pub expected: Option<DocumentExpectation>,
 }
 
 fn default_read_end() -> i64 {
@@ -173,6 +178,11 @@ pub struct ReadDocumentRequest {
     /// End line index (0-based, exclusive). -1 means to the end of the document.
     #[serde(default = "default_read_end")]
     pub end: i64,
+    /// Optional context the caller observed earlier; the target verifies it in
+    /// the same call before reading, and refuses with `context_changed` when it
+    /// no longer holds.
+    #[serde(default)]
+    pub expected: Option<DocumentExpectation>,
 }
 
 macro_rules! include_files {
@@ -183,6 +193,24 @@ macro_rules! include_files {
         )*
         map
     }};
+}
+
+/// Map a target-side `context_changed` refusal to a re-selectable MCP error.
+fn context_changed_error(error: crate::neovim::NeovimError) -> McpError {
+    if let crate::neovim::NeovimError::Api(message) = &error
+        && message.starts_with("context_changed:")
+    {
+        return McpError::invalid_request(
+            format!(
+                "The selected document changed before the operation ran ({message}); re-read it and choose again"
+            ),
+            Some(serde_json::json!({
+                "error_type": "context_changed",
+                "suggested_action": "re-read"
+            })),
+        );
+    }
+    error.into()
 }
 
 fn summarize_document(document: &DocumentIdentifier) -> String {
@@ -560,7 +588,7 @@ impl NeovimMcpServer {
         Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "list_buffers");
-        let client = self.get_connection(&connection_id)?;
+        let client = self.get_connection_pinned(&connection_id)?.client;
         let buffers = client.get_buffers().await?;
         tracing::debug!(context_id = %context_id, "Listed {} buffers", buffers.len());
         Ok(CallToolResult::success(vec![Content::json(buffers)?]))
@@ -578,11 +606,15 @@ impl NeovimMcpServer {
             document,
             start,
             end,
+            expected,
         }): Parameters<ReadDocumentRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "read");
-        let client = self.get_connection(&connection_id)?;
-        let content = client.read_document(document, start, end).await?;
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let content = client
+            .read_document_checked(document, start, end, expected)
+            .await
+            .map_err(context_changed_error)?;
         tracing::debug!(context_id = %context_id, "Read document: {} bytes", content.len());
         Ok(CallToolResult::success(vec![Content::text(content)]))
     }
@@ -606,7 +638,7 @@ impl NeovimMcpServer {
                 None,
             ));
         }
-        let client = self.get_connection(&connection_id)?;
+        let client = self.get_connection_pinned(&connection_id)?.client;
         let result = match timeout_ms {
             Some(ms) => {
                 client
@@ -637,7 +669,7 @@ impl NeovimMcpServer {
         Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "cursor_position");
-        let client = self.get_connection(&connection_id)?;
+        let client = self.get_connection_pinned(&connection_id)?.client;
         let lua_code = include_str!("./lua/cursor_position.lua");
         let result = client.execute_lua(lua_code).await?;
 
@@ -663,13 +695,17 @@ impl NeovimMcpServer {
             connection_id,
             document,
             position,
+            expected,
         }): Parameters<NavigateParams>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "navigate");
         tracing::debug!(context_id = %context_id, "Navigating to {} at line {}, char {}",
             summarize_document(&document), position.line, position.character);
-        let client = self.get_connection(&connection_id)?;
-        let result = client.navigate(document, position).await?;
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let result = client
+            .navigate_checked(document, position, expected)
+            .await
+            .map_err(context_changed_error)?;
         tracing::debug!(context_id = %context_id, "Navigation complete: {}", preview_text(&result.path, 120));
         Ok(CallToolResult::success(vec![Content::json(result)?]))
     }

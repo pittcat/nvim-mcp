@@ -302,50 +302,10 @@ impl HybridToolRouter {
         debug!(context_id = %context_id, "Routing tool: {}", tool_name);
 
         // 1. Try dynamic tools first (higher priority)
-        if let Some(tools_for_name) = self.dynamic_tools.get(tool_name) {
-            debug!(
-                context_id = %context_id,
-                "Dynamic tool {} has {} variants",
-                tool_name,
-                tools_for_name.len()
-            );
-
-            // Extract connection_id from arguments to route to the correct tool instance
-            let connection_id = arguments
-                .get("connection_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    McpError::invalid_params(
-                        format!(
-                            "Dynamic tool '{}' requires connection_id parameter",
-                            tool_name
-                        ),
-                        None,
-                    )
-                })?;
-
-            let client = server.get_connection(connection_id)?;
-
-            if let Some(dynamic_tool) = tools_for_name.get(connection_id) {
-                debug!(
-                    context_id = %context_id,
-                    "Executing dynamic tool: {} for connection: {}",
-                    tool_name, connection_id
-                );
-
-                // Validate input arguments before execution
-                dynamic_tool.validate_input(&arguments)?;
-
-                return dynamic_tool.call(client, arguments).await;
-            } else {
-                return Err(McpError::invalid_request(
-                    format!(
-                        "Dynamic tool '{}' not available for connection '{}'",
-                        tool_name, connection_id
-                    ),
-                    None,
-                ));
-            }
+        if self.dynamic_tools.contains_key(tool_name) {
+            return self
+                .dispatch_dynamic_tool(server, tool_name, arguments, &context_id)
+                .await;
         }
 
         // 2. Fallback to static tools
@@ -365,6 +325,65 @@ impl HybridToolRouter {
         };
         let tool_context = ToolCallContext::new(server, request_param, _context);
         self.static_router.call(tool_context).await
+    }
+
+    /// Dispatch a dynamic tool call for the connection named in `arguments`.
+    ///
+    /// `connection_id` is server-side routing metadata: it selects the
+    /// per-connection variant but is not part of the plugin tool schema, so it
+    /// is stripped before validation and execution. The client and the
+    /// generation are pinned together so the looked-up tool can never run on a
+    /// replacement channel.
+    async fn dispatch_dynamic_tool(
+        &self,
+        server: &NeovimMcpServer,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        context_id: &str,
+    ) -> Result<CallToolResult, McpError> {
+        let connection_id = arguments
+            .get("connection_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    format!("Dynamic tool '{tool_name}' requires connection_id parameter"),
+                    None,
+                )
+            })?
+            .to_string();
+
+        let pinned = server.get_connection_pinned(&connection_id)?;
+        let tools_for_name = self.dynamic_tools.get(tool_name).ok_or_else(|| {
+            McpError::invalid_request(
+                format!("Dynamic tool '{tool_name}' is no longer registered"),
+                None,
+            )
+        })?;
+        let dynamic_tool = tools_for_name.get(&connection_id).ok_or_else(|| {
+            McpError::invalid_request(
+                format!(
+                    "Dynamic tool '{tool_name}' not available for connection '{connection_id}'"
+                ),
+                None,
+            )
+        })?;
+
+        debug!(
+            context_id = %context_id,
+            "Executing dynamic tool: {} for connection: {}",
+            tool_name, connection_id
+        );
+
+        let mut business_arguments = arguments;
+        if let Some(object) = business_arguments.as_object_mut() {
+            object.remove("connection_id");
+        }
+
+        dynamic_tool.validate_input(&business_arguments)?;
+
+        verify_generation(server, &connection_id, pinned.generation)?;
+
+        dynamic_tool.call(pinned.client, business_arguments).await
     }
 
     /// Get count of dynamic tools for a connection
@@ -411,6 +430,28 @@ impl HybridToolRouter {
 
         tools_info
     }
+}
+
+/// Refuse to run a tool looked up under `pinned_generation` when the
+/// connection has since been replaced.
+fn verify_generation(
+    server: &NeovimMcpServer,
+    connection_id: &str,
+    pinned_generation: u64,
+) -> Result<(), McpError> {
+    if server.connection_generation(connection_id) == Some(pinned_generation) {
+        return Ok(());
+    }
+    Err(McpError::invalid_request(
+        format!(
+            "Connection '{connection_id}' was replaced while the tool call was being prepared; retry against the current instance"
+        ),
+        Some(serde_json::json!({
+            "connection_id": connection_id,
+            "error_type": "context_changed",
+            "suggested_action": "reselect"
+        })),
+    ))
 }
 
 #[cfg(test)]
@@ -613,5 +654,177 @@ mod tests {
         let required = schema.get("required").unwrap().as_array().unwrap();
         assert!(required.contains(&json!("connection_id")));
         assert!(required.contains(&json!("value")));
+    }
+
+    struct RouterStubClient;
+
+    #[async_trait::async_trait]
+    impl crate::neovim::NeovimClientTrait for RouterStubClient {
+        fn target(&self) -> Option<String> {
+            Some("stub".to_string())
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn disconnect(&self) -> Result<String, crate::neovim::NeovimError> {
+            Ok("disconnected".to_string())
+        }
+
+        async fn get_buffers(
+            &self,
+        ) -> Result<Vec<crate::neovim::client::BufferInfo>, crate::neovim::NeovimError> {
+            Ok(Vec::new())
+        }
+
+        async fn execute_lua(
+            &self,
+            _code: &str,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            Ok(rmpv::Value::Nil)
+        }
+
+        async fn execute_lua_with_args(
+            &self,
+            _code: &str,
+            _args: Vec<rmpv::Value>,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            Ok(rmpv::Value::Nil)
+        }
+
+        async fn execute_lua_bounded(
+            &self,
+            _code: &str,
+            _args: Vec<rmpv::Value>,
+            _timeout: std::time::Duration,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            Ok(rmpv::Value::Nil)
+        }
+
+        async fn wait_for_notification(
+            &self,
+            notification_name: &str,
+            _timeout_ms: u64,
+        ) -> Result<crate::neovim::client::Notification, crate::neovim::NeovimError> {
+            Ok(crate::neovim::client::Notification {
+                name: notification_name.to_string(),
+                args: Vec::new(),
+                timestamp: std::time::SystemTime::now(),
+            })
+        }
+
+        async fn navigate(
+            &self,
+            _document: crate::neovim::DocumentIdentifier,
+            _position: crate::neovim::Position,
+        ) -> Result<crate::neovim::client::NavigateResult, crate::neovim::NeovimError> {
+            Ok(crate::neovim::client::NavigateResult {
+                path: "stub".to_string(),
+                line: 0,
+                column: 0,
+            })
+        }
+
+        async fn read_document(
+            &self,
+            _document: crate::neovim::DocumentIdentifier,
+            _start: i64,
+            _end: i64,
+        ) -> Result<String, crate::neovim::NeovimError> {
+            Ok(String::new())
+        }
+    }
+
+    /// A tool with a strict schema that records the arguments it receives.
+    struct StrictEchoTool {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DynamicTool for StrictEchoTool {
+        fn name(&self) -> &str {
+            "strict_echo"
+        }
+
+        fn description(&self) -> &str {
+            "Echo one label; rejects unknown fields"
+        }
+
+        fn input_schema(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| {
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "label": { "type": "string" } },
+                    "required": ["label"]
+                })
+            })
+        }
+
+        fn validate_input(&self, arguments: &serde_json::Value) -> Result<(), McpError> {
+            if jsonschema::is_valid(self.input_schema(), arguments) {
+                Ok(())
+            } else {
+                Err(McpError::invalid_params(
+                    "strict schema rejected arguments",
+                    None,
+                ))
+            }
+        }
+
+        async fn call(
+            &self,
+            _client: crate::server::core::SharedNeovimClient,
+            arguments: serde_json::Value,
+        ) -> Result<CallToolResult, McpError> {
+            self.seen.lock().unwrap().push(arguments);
+            Ok(CallToolResult::success(vec![]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_tool_strips_connection_id_for_strict_schema() {
+        let server = NeovimMcpServer::new();
+        server.install_client("conn", Arc::new(RouterStubClient));
+        let router = HybridToolRouter::new(
+            crate::server::tools::build_tool_router(),
+            std::collections::HashMap::new(),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        router
+            .register_dynamic_tool("conn", Box::new(StrictEchoTool { seen: seen.clone() }))
+            .expect("register strict tool");
+
+        router
+            .dispatch_dynamic_tool(
+                &server,
+                "strict_echo",
+                json!({ "connection_id": "conn", "label": "ok" }),
+                "test",
+            )
+            .await
+            .expect("strict schema accepts arguments without routing metadata");
+
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[json!({ "label": "ok" })],
+            "the plugin sees only business arguments"
+        );
+    }
+
+    #[test]
+    fn test_dynamic_tool_refuses_replaced_generation() {
+        let server = NeovimMcpServer::new();
+        let generation = server.install_client("conn", Arc::new(RouterStubClient));
+        verify_generation(&server, "conn", generation).expect("same generation passes");
+
+        server.install_client("conn", Arc::new(RouterStubClient));
+        let error = verify_generation(&server, "conn", generation).unwrap_err();
+        assert_eq!(
+            error.data.as_ref().and_then(|data| data.get("error_type")),
+            Some(&json!("context_changed"))
+        );
     }
 }

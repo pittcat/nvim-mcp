@@ -59,6 +59,16 @@ pub struct ConnectionSnapshot {
     pub last_probe_ms: Option<u64>,
 }
 
+/// A connection pinned for one tool call: the client and the generation come
+/// from the same record, so a concurrent reconnect can be detected by
+/// re-checking the generation before the call is sent.
+#[derive(Clone)]
+pub struct PinnedConnection {
+    pub connection_id: String,
+    pub client: SharedNeovimClient,
+    pub generation: u64,
+}
+
 /// The result of a liveness probe for one connection, ready for listing.
 #[derive(Clone, serde::Serialize)]
 pub struct ConnectionStatus {
@@ -523,6 +533,16 @@ impl NeovimMcpServer {
 
     /// Get connection by ID with proper error handling and stale connection detection
     pub fn get_connection(&self, connection_id: &str) -> Result<SharedNeovimClient, McpError> {
+        self.get_connection_pinned(connection_id)
+            .map(|pinned| pinned.client)
+    }
+
+    /// Get a client together with the generation it was installed under.
+    ///
+    /// Callers that must not act on a different channel than the one they
+    /// validated use this and compare `generation` against
+    /// [`Self::connection_generation`] right before dispatching.
+    pub fn get_connection_pinned(&self, connection_id: &str) -> Result<PinnedConnection, McpError> {
         for _ in 0..2 {
             let Some(record) = self
                 .nvim_clients
@@ -540,7 +560,11 @@ impl NeovimMcpServer {
                     context_id = connection_id,
                     "Connection found: {}", connection_id
                 );
-                return Ok(record.client);
+                return Ok(PinnedConnection {
+                    connection_id: connection_id.to_string(),
+                    client: record.client,
+                    generation: record.generation,
+                });
             }
             warn!(
                 context_id = connection_id,

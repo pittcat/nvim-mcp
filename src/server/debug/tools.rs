@@ -791,12 +791,9 @@ impl NeovimMcpServer {
         self.debug_session.reap_idle().await;
 
         if action == TraceAction::Start {
-            let client = self.get_connection(&connection_id)?;
-            let generation = self.connection_generation(&connection_id).ok_or_else(|| {
-                invalid(format!(
-                    "no generation recorded for connection {connection_id}"
-                ))
-            })?;
+            let pinned = self.get_connection_pinned(&connection_id)?;
+            let generation = pinned.generation;
+            let client = pinned.client;
             let id = format!(
                 "{}-{}",
                 self.debug_session.id(),
@@ -1063,12 +1060,9 @@ impl NeovimMcpServer {
                 let connection_id = connection_id
                     .ok_or_else(|| invalid_params("connection_id is required for create"))?;
                 let sections = requested_sections(sections)?;
-                let client = self.get_connection(&connection_id)?;
-                let generation = self.connection_generation(&connection_id).ok_or_else(|| {
-                    invalid(format!(
-                        "no generation recorded for connection {connection_id}"
-                    ))
-                })?;
+                let pinned = self.get_connection_pinned(&connection_id)?;
+                let generation = pinned.generation;
+                let client = pinned.client;
                 let target = target_value(&connection_id, client.target().as_deref());
                 let collection_started_at = now_rfc3339();
                 let collected =

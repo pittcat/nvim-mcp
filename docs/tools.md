@@ -100,7 +100,13 @@ establishment phase:
 - **`navigate`**: Navigate to a specific position in the current buffer or open
   a file at a specific position
   - Parameters: `connection_id` (string), `document` (DocumentIdentifier),
-    `line` (number), `character` (number) (all positions are 0-indexed)
+    `line` (number), `character` (number) (all positions are 0-indexed),
+    `expected` (object, optional) - Context observed earlier
+  - `expected`: `buffer_id`, `path`, and/or `changedtick`. The target verifies
+    it in the same call before moving and refuses with
+    `error_type: "context_changed"` (`suggested_action: "re-read"`) when the
+    selected document drifted, so a stale selection can never move a different
+    buffer
   - Returns: Navigation result with `path` (string), `line` (number, 0-based),
     `column` (number, 0-based)
 
@@ -117,7 +123,12 @@ establishment phase:
   - Parameters: `connection_id` (string), `document` (DocumentIdentifier),
     `start` (number, optional, default: 0) - Start line index (0-based),
     `end` (number, optional, default: -1) - End line index, exclusive
-    (0-based, -1 for end of buffer)
+    (0-based, -1 for end of buffer),
+    `expected` (object, optional) - Context observed earlier
+  - `expected`: `buffer_id`, `path`, and/or `changedtick`. The target verifies
+    it in the same call before reading and refuses with
+    `error_type: "context_changed"` (`suggested_action: "re-read"`) when the
+    buffer, path, or revision no longer matches
   - Returns: Document content as text
   - Notes: Supports reading from buffer IDs, project-relative paths, and
     absolute file paths with optional line range specification

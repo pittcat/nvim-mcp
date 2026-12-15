@@ -41,6 +41,33 @@ end
 -- Set the cursor position
 local current_buf = vim.api.nvim_get_current_buf()
 
+-- Verify the caller's expectation in this same target-side call, so the
+-- client can never drift to another buffer between the check and the move.
+if params.expected ~= nil then
+    local function fail(msg, observed)
+        local suffix = ""
+        if observed ~= nil then
+            suffix = " (" .. vim.json.encode(observed) .. ")"
+        end
+        return vim.json.encode({ err_msg = "context_changed: " .. msg .. suffix })
+    end
+    if params.expected.buffer_id ~= nil and current_buf ~= params.expected.buffer_id then
+        return fail("target buffer changed", { buffer_id = current_buf })
+    end
+    if params.expected.path ~= nil then
+        local actual = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(current_buf), ":p")
+        if actual ~= vim.fn.fnamemodify(params.expected.path, ":p") then
+            return fail("document path changed", { path = actual })
+        end
+    end
+    if params.expected.changedtick ~= nil then
+        local tick = vim.api.nvim_buf_get_changedtick(current_buf)
+        if tick ~= params.expected.changedtick then
+            return fail("document changed since it was read", { changedtick = tick })
+        end
+    end
+end
+
 -- Set cursor position
 vim.api.nvim_win_set_cursor(0, { params.position.line, params.position.character })
 

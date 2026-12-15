@@ -85,6 +85,39 @@ pub trait NeovimClientTrait: Sync + Send {
         start: i64,
         end: i64,
     ) -> Result<String, NeovimError>;
+
+    /// Navigate after verifying a caller-supplied document expectation in the
+    /// same target-side call. Clients that cannot verify it must refuse.
+    async fn navigate_checked(
+        &self,
+        document: DocumentIdentifier,
+        position: Position,
+        expected: Option<DocumentExpectation>,
+    ) -> Result<NavigateResult, NeovimError> {
+        if expected.is_some_and(|expected| !expected.is_empty()) {
+            return Err(NeovimError::Api(
+                "this client cannot verify document expectations".to_string(),
+            ));
+        }
+        self.navigate(document, position).await
+    }
+
+    /// Read after verifying a caller-supplied document expectation in the same
+    /// target-side call. Clients that cannot verify it must refuse.
+    async fn read_document_checked(
+        &self,
+        document: DocumentIdentifier,
+        start: i64,
+        end: i64,
+        expected: Option<DocumentExpectation>,
+    ) -> Result<String, NeovimError> {
+        if expected.is_some_and(|expected| !expected.is_empty()) {
+            return Err(NeovimError::Api(
+                "this client cannot verify document expectations".to_string(),
+            ));
+        }
+        self.read_document(document, start, end).await
+    }
 }
 
 /// Notification tracking structure
@@ -435,6 +468,30 @@ pub struct NavigateResult {
     pub column: u64,
 }
 
+/// Context a caller expects to still hold before a document operation runs.
+///
+/// The check happens target-side in the same RPC call, so the client can never
+/// move to a different buffer between verification and execution.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct DocumentExpectation {
+    /// The document must be this buffer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_id: Option<u64>,
+    /// The resolved document path must equal this path
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The buffer must still have this `changedtick`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changedtick: Option<i64>,
+}
+
+impl DocumentExpectation {
+    pub fn is_empty(&self) -> bool {
+        self.buffer_id.is_none() && self.path.is_none() && self.changedtick.is_none()
+    }
+}
+
 /// Parameters for text document position requests
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -455,6 +512,8 @@ pub struct ReadDocumentParams {
     pub file_path: Option<String>,
     pub start_line: i64,
     pub end_line: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<DocumentExpectation>,
 }
 
 impl ReadDocumentParams {
@@ -464,6 +523,7 @@ impl ReadDocumentParams {
             file_path: None,
             start_line: start,
             end_line: end,
+            expected: None,
         }
     }
 
@@ -473,6 +533,7 @@ impl ReadDocumentParams {
             file_path: Some(path.as_ref().to_string_lossy().to_string()),
             start_line: start,
             end_line: end,
+            expected: None,
         }
     }
 }
@@ -1015,6 +1076,16 @@ where
         document: DocumentIdentifier,
         position: Position,
     ) -> Result<NavigateResult, NeovimError> {
+        self.navigate_checked(document, position, None).await
+    }
+
+    #[instrument(skip_all)]
+    async fn navigate_checked(
+        &self,
+        document: DocumentIdentifier,
+        position: Position,
+        expected: Option<DocumentExpectation>,
+    ) -> Result<NavigateResult, NeovimError> {
         let context_id = self
             .target()
             .map(|target| preview_text(&target, 48))
@@ -1024,16 +1095,21 @@ where
         let _target_line = position.line;
         let _target_character = position.character;
 
+        let mut params = serde_json::to_value(TextDocumentPositionParams {
+            text_document,
+            position,
+        })
+        .unwrap_or_default();
+        if let Some(expected) = expected
+            && !expected.is_empty()
+        {
+            params["expected"] = serde_json::to_value(expected).unwrap_or_default();
+        }
+
         let result = self
             .exec_lua_inner(
                 include_str!("lua/navigate.lua"),
-                vec![Value::from(
-                    serde_json::to_string(&TextDocumentPositionParams {
-                        text_document,
-                        position,
-                    })
-                    .unwrap(),
-                )],
+                vec![Value::from(params.to_string())],
                 None,
             )
             .await?;
@@ -1062,11 +1138,22 @@ where
         start: i64,
         end: i64,
     ) -> Result<String, NeovimError> {
+        self.read_document_checked(document, start, end, None).await
+    }
+
+    #[instrument(skip_all)]
+    async fn read_document_checked(
+        &self,
+        document: DocumentIdentifier,
+        start: i64,
+        end: i64,
+        expected: Option<DocumentExpectation>,
+    ) -> Result<String, NeovimError> {
         let context_id = self
             .target()
             .map(|target| preview_text(&target, 48))
             .unwrap_or_else(|| "nvim-client".to_string());
-        let params = match &document {
+        let mut params = match &document {
             DocumentIdentifier::BufferId(buffer_id) => {
                 ReadDocumentParams::buffer_id(*buffer_id, start, end)
             }
@@ -1080,6 +1167,7 @@ where
                 ReadDocumentParams::path(abs_path, start, end)
             }
         };
+        params.expected = expected.filter(|expected| !expected.is_empty());
         let result = self
             .exec_lua_inner(
                 include_str!("lua/read_document.lua"),
