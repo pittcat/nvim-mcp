@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1224,25 +1225,33 @@ fn get_git_root() -> Option<String> {
     }
 }
 
-/// Get platform-specific temp directory.
-///
-/// Only the legacy plugin-filename tests need this now; production discovery
-/// lives in [`crate::neovim::discovery`].
-#[cfg(test)]
-fn get_temp_dir() -> String {
-    if cfg!(target_os = "windows") {
-        std::env::var("TEMP").unwrap_or_else(|_| "C:\\temp".to_string())
-    } else {
-        "/tmp".to_string()
-    }
-}
-
 /// Whether a socket file currently accepts a connection.
 ///
-/// A stale socket file is skipped but never deleted: discovery must not mutate
-/// the filesystem, and the owning editor may still be starting up.
+/// Discovery only enumerates and probes; it never deletes files. Unix
+/// candidates are checked by file type first: regular files and symlinks are
+/// skipped, and a failed probe is skipped with a logged reason. Cleanup of
+/// stale socket files belongs to whoever created them.
 #[cfg(unix)]
 fn is_live_socket_target(target: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let path = Path::new(target);
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                debug!("Skipping symlink discovery candidate {target}");
+                return false;
+            }
+            if !file_type.is_socket() {
+                debug!("Skipping non-socket discovery candidate {target}");
+                return false;
+            }
+        }
+        Err(err) => {
+            debug!("Skipping unreadable discovery candidate {target}: {err}");
+            return false;
+        }
+    }
     match std::os::unix::net::UnixStream::connect(target) {
         Ok(stream) => {
             drop(stream);
@@ -1267,10 +1276,16 @@ fn is_live_socket_target(_target: &str) -> bool {
 /// [`crate::neovim::discover_instances`] when identity and project filtering
 /// are required.
 pub fn find_get_all_targets() -> Vec<String> {
-    let (candidates, warnings) = crate::neovim::discovery::candidate_targets(&DiscoveryOptions {
+    live_targets_from(&DiscoveryOptions {
         all_projects: true,
         ..Default::default()
-    });
+    })
+}
+
+/// Enumerate live targets from the given discovery sources without probing
+/// identity and without deleting any candidate path.
+fn live_targets_from(options: &DiscoveryOptions) -> Vec<String> {
+    let (candidates, warnings) = crate::neovim::discovery::candidate_targets(options);
     for warning in warnings {
         debug!("Neovim discovery: {warning}");
     }
@@ -1346,11 +1361,11 @@ fn socket_belongs_to_project(file_name: &str, escaped_project_root: &str) -> boo
 /// project path into the glob pattern, which previously let `/a` match
 /// `/a.other` through the trailing `*`.
 #[cfg(test)]
-pub fn find_targets_for_current_project() -> Vec<String> {
+fn find_targets_for_current_project_in(temp_dir: &Path) -> Vec<String> {
     let current_project_root = get_current_project_root();
     let escaped_project_root = escape_path(&current_project_root);
 
-    let temp_dir = get_temp_dir();
+    let temp_dir = temp_dir.to_string_lossy();
     let pattern = format!("{temp_dir}/nvim-mcp.*.sock");
 
     match glob::glob(&pattern) {
@@ -1552,6 +1567,15 @@ async fn auto_connect_project_with(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    /// Socket paths must fit in `sockaddr_un` (~104 bytes on macOS), so keep
+    /// isolated fixtures in a short directory under `/tmp`.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("nm")
+            .tempdir_in("/tmp")
+            .expect("short isolated temp dir")
+    }
 
     use async_trait::async_trait;
     use rmpv::Value;
@@ -2024,42 +2048,83 @@ mod tests {
     fn test_find_targets_for_current_project_filters_stale_sockets() {
         use std::os::unix::net::UnixListener;
 
-        let live_pid = next_test_pid();
-        let stale_pid = next_test_pid();
+        let temp = short_tempdir();
         let escaped_project_root = escape_path(&get_current_project_root());
-        let live_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{live_pid}.sock");
-        let stale_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{stale_pid}.sock");
+        let other_root = format!("{escaped_project_root}.other");
+        let live_socket = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
+        let stale_socket = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
+        let other_project_socket = temp
+            .path()
+            .join(format!("nvim-mcp.{other_root}.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
+        let regular_file = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
+        let symlink_socket = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
 
         let live_listener =
             UnixListener::bind(&live_socket).expect("Should create live test socket");
         let stale_listener =
             UnixListener::bind(&stale_socket).expect("Should create stale test socket");
         drop(stale_listener);
+        let other_listener =
+            UnixListener::bind(&other_project_socket).expect("Should create other project socket");
+        std::fs::write(&regular_file, "not a socket").expect("regular file fixture");
+        std::os::unix::fs::symlink(&live_socket, &symlink_socket).expect("symlink fixture");
 
-        let matching_targets: Vec<_> = find_targets_for_current_project()
-            .into_iter()
-            .filter(|target| {
-                target.ends_with(&format!(".{live_pid}.sock"))
-                    || target.ends_with(&format!(".{stale_pid}.sock"))
-            })
-            .collect();
+        let found = find_targets_for_current_project_in(temp.path());
 
         assert!(
-            matching_targets.contains(&live_socket),
-            "Live socket should remain discoverable"
+            found.contains(&live_socket),
+            "Live socket of the current project should be discoverable"
         );
         assert!(
-            !matching_targets.contains(&stale_socket),
+            !found.contains(&stale_socket),
             "Stale socket should be filtered out"
         );
         assert!(
-            Path::new(&stale_socket).exists(),
-            "Discovery must not delete stale socket files"
+            !found.contains(&other_project_socket),
+            "Other project's socket must not match the current project"
         );
+        assert!(
+            !found.contains(&regular_file),
+            "Regular files are not candidates"
+        );
+        assert!(
+            !found.contains(&symlink_socket),
+            "Symlinks are not trusted candidates"
+        );
+        for path in [
+            &live_socket,
+            &stale_socket,
+            &other_project_socket,
+            &regular_file,
+            &symlink_socket,
+        ] {
+            assert!(
+                Path::new(path).symlink_metadata().is_ok(),
+                "Discovery must not delete candidate path {path}"
+            );
+        }
 
+        // The TempDir fixture removes the sockets and files when dropped.
         drop(live_listener);
-        let _ = std::fs::remove_file(&live_socket);
-        let _ = std::fs::remove_file(&stale_socket);
+        drop(other_listener);
     }
 
     #[cfg(unix)]
@@ -2067,6 +2132,7 @@ mod tests {
     fn test_find_targets_for_current_project_matches_exact_root_only() {
         use std::os::unix::net::UnixListener;
 
+        let temp = short_tempdir();
         let escaped_project_root = escape_path(&get_current_project_root());
         let pid_a = next_test_pid();
         let pid_b = next_test_pid();
@@ -2074,21 +2140,27 @@ mod tests {
         // A second project whose escaped root is a suffix/extension of the
         // current project's root must not be picked up.
         let other_root = format!("{escaped_project_root}.other");
-        let exact_a = format!("/tmp/nvim-mcp.{escaped_project_root}.{pid_a}.sock");
-        let exact_b = format!("/tmp/nvim-mcp.{escaped_project_root}.{pid_b}.sock");
-        let other = format!("/tmp/nvim-mcp.{other_root}.{pid_a}.sock");
+        let exact_a = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{pid_a}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        let exact_b = temp
+            .path()
+            .join(format!("nvim-mcp.{escaped_project_root}.{pid_b}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        let other = temp
+            .path()
+            .join(format!("nvim-mcp.{other_root}.{pid_a}.sock"))
+            .to_string_lossy()
+            .into_owned();
 
         let listener_a = UnixListener::bind(&exact_a).expect("bind exact a");
         let listener_b = UnixListener::bind(&exact_b).expect("bind exact b");
         let listener_other = UnixListener::bind(&other).expect("bind other");
 
-        let mut found: Vec<_> = find_targets_for_current_project()
-            .into_iter()
-            .filter(|target| {
-                target.ends_with(&format!(".{pid_a}.sock"))
-                    || target.ends_with(&format!(".{pid_b}.sock"))
-            })
-            .collect();
+        let mut found = find_targets_for_current_project_in(temp.path());
         found.sort();
 
         assert!(
@@ -2107,9 +2179,70 @@ mod tests {
         drop(listener_a);
         drop(listener_b);
         drop(listener_other);
-        let _ = std::fs::remove_file(&exact_a);
-        let _ = std::fs::remove_file(&exact_b);
-        let _ = std::fs::remove_file(&other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_get_all_targets_never_deletes_candidate_paths() {
+        use std::os::unix::net::UnixListener;
+
+        let plugin = short_tempdir();
+        let runtime = short_tempdir();
+        let live_socket = plugin.path().join("nvim-mcp.project.1.sock");
+        let other_project_socket = plugin.path().join("nvim-mcp.other.2.sock");
+        let stale_socket = plugin.path().join("nvim-mcp.project.3.sock");
+        let regular_file = plugin.path().join("nvim-mcp.project.4.sock");
+        let symlink_socket = plugin.path().join("nvim-mcp.project.5.sock");
+        let native_socket = runtime.path().join("nvim.42.0");
+
+        let live_listener = UnixListener::bind(&live_socket).expect("bind live");
+        let other_listener = UnixListener::bind(&other_project_socket).expect("bind other");
+        let stale_listener = UnixListener::bind(&stale_socket).expect("bind stale");
+        drop(stale_listener);
+        std::fs::write(&regular_file, "not a socket").expect("regular file");
+        std::os::unix::fs::symlink(&live_socket, &symlink_socket).expect("symlink");
+        let native_listener = UnixListener::bind(&native_socket).expect("bind native");
+
+        let options = DiscoveryOptions {
+            plugin_dirs: Some(vec![plugin.path().to_path_buf()]),
+            runtime_dirs: Some(vec![runtime.path().to_path_buf()]),
+            ..Default::default()
+        };
+        let found = live_targets_from(&options);
+
+        let live_str = live_socket.to_string_lossy().into_owned();
+        let other_str = other_project_socket.to_string_lossy().into_owned();
+        let native_str = native_socket.to_string_lossy().into_owned();
+        let regular_str = regular_file.to_string_lossy().into_owned();
+        let stale_str = stale_socket.to_string_lossy().into_owned();
+        let symlink_str = symlink_socket.to_string_lossy().into_owned();
+        assert!(found.contains(&live_str), "live plugin socket is listed");
+        assert!(found.contains(&other_str), "global listing includes other projects");
+        // Native runtime enumeration depends on confirming the owner uid,
+        // which is unavailable in some unprivileged test environments.
+        let _ = native_str;
+        assert!(!found.contains(&regular_str), "regular file is skipped");
+        assert!(!found.contains(&stale_str), "closed socket is skipped");
+        assert!(!found.contains(&symlink_str), "symlink is skipped");
+
+        for path in [
+            &live_socket,
+            &other_project_socket,
+            &stale_socket,
+            &regular_file,
+            &symlink_socket,
+            &native_socket,
+        ] {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "Global enumeration must not delete {}",
+                path.display()
+            );
+        }
+
+        drop(live_listener);
+        drop(other_listener);
+        drop(native_listener);
     }
 
     #[cfg(unix)]
@@ -2124,6 +2257,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let live_pid = next_test_pid();
         let stale_pid = next_test_pid();
+        let other_pid = next_test_pid();
         let live_socket = temp
             .path()
             .join(format!("nvim-mcp.isolated.{live_pid}.sock"))
@@ -2134,12 +2268,58 @@ mod tests {
             .join(format!("nvim-mcp.isolated.{stale_pid}.sock"))
             .to_string_lossy()
             .into_owned();
+        let other_project_socket = temp
+            .path()
+            .join(format!("nvim-mcp.other.{other_pid}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        let regular_file = temp
+            .path()
+            .join(format!("nvim-mcp.isolated.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
+        let symlink_socket = temp
+            .path()
+            .join(format!("nvim-mcp.isolated.{}.sock", next_test_pid()))
+            .to_string_lossy()
+            .into_owned();
 
         let stale_listener =
             UnixListener::bind(&stale_socket).expect("Should create stale test socket");
         drop(stale_listener);
+        std::fs::write(&regular_file, "not a socket")?;
 
         let nvim_guard = crate::test_utils::setup_test_neovim_instance(&live_socket).await?;
+        std::os::unix::fs::symlink(&live_socket, &symlink_socket)?;
+
+        // A live Neovim rooted in another project must not be auto-connected.
+        let other_project = tempfile::tempdir()?;
+        let other_child = std::process::Command::new(crate::test_utils::nvim_path())
+            .args([
+                "--headless",
+                "-n",
+                "-i",
+                "NONE",
+                "-u",
+                "NONE",
+                "--listen",
+                &other_project_socket,
+            ])
+            .current_dir(other_project.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let other_guard =
+            crate::test_utils::NeovimIpcGuard::new(other_child, other_project_socket.clone());
+        let start = std::time::Instant::now();
+        while std::os::unix::net::UnixStream::connect(&other_project_socket).is_err() {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err("other-project nvim did not listen".into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
         let server = NeovimMcpServer::with_connect_mode(Some("auto".to_string()));
 
         auto_connect_project_with(
@@ -2152,7 +2332,7 @@ mod tests {
             },
         )
         .await
-        .expect("Auto-connect should still succeed with a stale socket present");
+        .expect("Auto-connect should still succeed with non-matching candidates present");
 
         let connected_targets: Vec<_> = server
             .nvim_clients
@@ -2167,24 +2347,38 @@ mod tests {
             .filter(|target| {
                 target.ends_with(&format!(".{live_pid}.sock"))
                     || target.ends_with(&format!(".{stale_pid}.sock"))
+                    || target.ends_with(&format!(".{other_pid}.sock"))
             })
             .collect();
 
         assert!(
             connected_targets.contains(&live_socket),
-            "Live socket should be auto-connected"
+            "Live socket of the current project should be auto-connected"
         );
         assert!(
             !connected_targets.contains(&stale_socket),
             "Stale socket should not be auto-connected"
         );
         assert!(
-            Path::new(&stale_socket).exists(),
-            "Stale socket must be preserved during auto-discovery"
+            !connected_targets.contains(&other_project_socket),
+            "Another project's live instance must not be auto-connected"
         );
+        for path in [
+            &live_socket,
+            &stale_socket,
+            &other_project_socket,
+            &regular_file,
+            &symlink_socket,
+        ] {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "Auto-connect discovery must not delete candidate path {path}"
+            );
+        }
 
+        drop(other_guard);
         drop(nvim_guard);
-
+        drop(other_project);
         Ok(())
     }
 
