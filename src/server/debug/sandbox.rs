@@ -39,7 +39,7 @@ pub const OFFLINE_PROXY: &str = "http://127.0.0.1:9";
 pub const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Environment variable that keeps the nvim-mcp plugin from starting its own
 /// RPC server inside an experiment.
-pub const DISABLE_PLUGIN_ENV: &str = "NVIM_MCP_DISABLE";
+pub const DISABLE_PLUGIN_ENV: &str = crate::neovim::discovery::DISABLE_ENV;
 const MAX_COPY_DEPTH: usize = 32;
 
 const MINIMAL_INIT: &str = r#"

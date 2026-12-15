@@ -338,3 +338,191 @@ async fn test_bounded_lua_timeout_does_not_leak_into_next_call() {
     let again = client_a.execute_lua("return 'again'").await.unwrap();
     assert_eq!(again.as_str(), Some("again"));
 }
+
+// ---- Discovery (U4) ----
+
+/// Spawn a headless Neovim at `socket` with extra environment variables.
+#[cfg(unix)]
+async fn spawn_nvim_with_env(socket: &std::path::Path, envs: &[(&str, &str)]) -> NeovimIpcGuard {
+    use std::time::{Duration, Instant};
+
+    let mut command = std::process::Command::new(nvim_path());
+    command
+        .args(["-n", "-i", "NONE", "-u", "NONE", "--headless", "--listen"])
+        .arg(socket);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("start nvim");
+
+    let started = Instant::now();
+    loop {
+        if tokio::net::UnixStream::connect(socket).await.is_ok() {
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("nvim did not listen on {}", socket.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    NeovimIpcGuard::new(child, socket.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn current_project_root() -> String {
+    let cwd = std::env::current_dir().expect("cwd");
+    crate::neovim::discovery::resolve_project_root(&cwd.to_string_lossy())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_discovery_finds_native_runtime_socket_without_plugin() {
+    use crate::neovim::discovery::{DiscoveryOptions, DiscoverySource, discover_instances};
+
+    let base = tempfile::tempdir().unwrap();
+    let runtime = base.path().join("runtime");
+    let plugin = base.path().join("plugin");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&plugin).unwrap();
+
+    let socket = runtime.join("nvim.4242.0");
+    let _guard = setup_test_neovim_instance(&socket.to_string_lossy())
+        .await
+        .expect("start nvim");
+
+    let options = DiscoveryOptions {
+        plugin_dirs: Some(vec![plugin]),
+        runtime_dirs: Some(vec![runtime]),
+        project_root: Some(current_project_root()),
+        ..Default::default()
+    };
+    let report = discover_instances(&options).await;
+    let found = report
+        .instances
+        .iter()
+        .find(|instance| instance.target == socket.to_string_lossy())
+        .unwrap_or_else(|| panic!("native socket not discovered: {report:?}"));
+
+    assert_eq!(found.source, DiscoverySource::Native);
+    assert!(found.identity.pid.is_some(), "local PID is trustworthy");
+    assert!(
+        found.identity.version.is_some(),
+        "the version string is captured for compatibility checks"
+    );
+
+    // A different workspace must not claim this instance.
+    let other = base.path().join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    let switched = discover_instances(&DiscoveryOptions {
+        project_root: Some(other.to_string_lossy().into_owned()),
+        ..options
+    })
+    .await;
+    assert!(
+        !switched
+            .instances
+            .iter()
+            .any(|instance| instance.target == socket.to_string_lossy()),
+        "an instance is attributed to its live working directory"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_discovery_deduplicates_plugin_and_native_addresses() {
+    use crate::neovim::discovery::{DiscoveryOptions, discover_instances};
+
+    let base = tempfile::tempdir().unwrap();
+    let runtime = base.path().join("runtime");
+    let plugin = base.path().join("plugin");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&plugin).unwrap();
+
+    let native = runtime.join("nvim.777.0");
+    let _guard = setup_test_neovim_instance(&native.to_string_lossy())
+        .await
+        .expect("start nvim");
+    // A second filesystem entry for the same socket inode: both addresses
+    // reach the same process, so discovery must collapse them.
+    let aliased = plugin.join("nvim-mcp.alias.777.sock");
+    std::fs::hard_link(&native, &aliased).expect("hard link a socket");
+
+    let report = discover_instances(&DiscoveryOptions {
+        plugin_dirs: Some(vec![plugin]),
+        runtime_dirs: Some(vec![runtime]),
+        project_root: Some(current_project_root()),
+        ..Default::default()
+    })
+    .await;
+
+    let matching: Vec<_> = report
+        .instances
+        .iter()
+        .filter(|instance| {
+            instance.target == native.to_string_lossy()
+                || instance.target == aliased.to_string_lossy()
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "one process behind two addresses is one instance: {report:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_discovery_excludes_sandbox_paths() {
+    use crate::neovim::discovery::{DiscoveryOptions, discover_instances};
+
+    let base = tempfile::tempdir().unwrap();
+    let sandbox = base.path().join("nvim-mcp-dbg-abc");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let socket = sandbox.join("rpc.sock");
+    let _guard = setup_test_neovim_instance(&socket.to_string_lossy())
+        .await
+        .expect("start nvim");
+
+    let report = discover_instances(&DiscoveryOptions {
+        explicit: vec![socket.to_string_lossy().into_owned()],
+        plugin_dirs: Some(Vec::new()),
+        runtime_dirs: Some(Vec::new()),
+        all_projects: true,
+        ..Default::default()
+    })
+    .await;
+
+    assert!(
+        report.instances.is_empty(),
+        "debug sandboxes are never reported: {report:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[traced_test]
+async fn test_discovery_excludes_processes_with_disable_env() {
+    use crate::neovim::discovery::{DISABLE_ENV, DiscoveryOptions, discover_instances};
+
+    let base = tempfile::tempdir().unwrap();
+    let socket = base.path().join("normal.sock");
+    let _guard = spawn_nvim_with_env(&socket, &[(DISABLE_ENV, "1")]).await;
+
+    let report = discover_instances(&DiscoveryOptions {
+        explicit: vec![socket.to_string_lossy().into_owned()],
+        plugin_dirs: Some(Vec::new()),
+        runtime_dirs: Some(Vec::new()),
+        all_projects: true,
+        ..Default::default()
+    })
+    .await;
+
+    assert!(
+        report.instances.is_empty(),
+        "a process that advertises {DISABLE_ENV} is a sandbox: {report:?}"
+    );
+}
