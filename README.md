@@ -127,6 +127,25 @@ Remove `--dry-run` to write. The [Offline setup guide](docs/skills/setup.md)
 covers the Neovim plugin, Codex and Claude Code registration, connection
 verification and troubleshooting.
 
+## Upgrade notes
+
+- **HTTP sessions are isolated.** A new session no longer inherits another
+  session's manual connections, tools or traces. A startup target captured at
+  launch is reconnected only after its identity is verified; an address reused
+  by a different process is refused.
+- **Discovery no longer deletes stale files.** A socket that fails its probe
+  is kept for inspection and only reported as unresponsive; a confirmed-dead
+  instance is removed from the result, not from disk. Explicit connections and
+  the plugin socket path keep working as before.
+- **Stale IDs require a new selection.** A connection ID from a previous
+  session, or from a replaced generation, returns `stale_connection` instead
+  of silently reconnecting.
+- **Avoiding discovery or recovery.** Run with `--connect manual` and connect
+  an explicit socket or TCP address to bypass auto-connect and automatic
+  recovery; recovery then requires an explicit `reconnect`. Native discovery
+  only runs when you call `list_instances`/`resolve_instance` or the
+  `instances` CLI.
+
 ## Documentation
 
 For detailed information, see:
