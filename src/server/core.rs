@@ -1,5 +1,6 @@
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::DashMap;
 use rmcp::{ErrorData as McpError, RoleServer, service::RequestContext};
@@ -71,6 +72,35 @@ pub fn identity_scope_for(target: &str) -> IdentityScope {
     }
 }
 
+/// A target captured from the startup connection set for a fresh HTTP session.
+///
+/// The session reconnects it on first use and verifies the captured identity,
+/// so a different process that has since reused the address is never inherited.
+#[derive(Clone, Debug)]
+pub struct StartupTarget {
+    pub target: String,
+    pub identity: Option<InstanceIdentity>,
+}
+
+/// Per-session startup reconnection state.
+struct SessionStartup {
+    targets: Vec<StartupTarget>,
+    /// Serializes the first-access reconnection so simultaneous requests do not
+    /// open duplicate channels.
+    gate: tokio::sync::Mutex<()>,
+    /// Whether the one-time startup attempt has run.
+    attempted: AtomicBool,
+}
+
+/// Whether a freshly probed identity still matches the captured startup target.
+fn startup_identity_matches(expected: &InstanceIdentity, actual: &InstanceIdentity) -> bool {
+    expected.is_same_instance(actual)
+        && match (expected.cwd.as_deref(), actual.cwd.as_deref()) {
+            (Some(a), Some(b)) => same_path_root(a, b),
+            _ => true,
+        }
+}
+
 /// How a connection target string should be dialed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
@@ -132,12 +162,12 @@ pub struct NeovimMcpServer {
     /// Debug records (traces, snapshots, sandboxes) private to this service
     /// session. Clones of the server share them; HTTP sessions get their own.
     pub debug_session: Arc<DebugSession>,
-    /// Weak references to every session's debug records, so a shared
-    /// connection disconnect can stop the traces of all sessions.
-    debug_sessions: Arc<std::sync::Mutex<Vec<std::sync::Weak<DebugSession>>>>,
     /// Per-target async locks serializing install/replacement, so a stale
     /// connect attempt can never overwrite a newer generation.
     connect_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Startup targets a fresh HTTP session must reconnect on first use. The
+    /// template carries descriptors only, never another session's live handles.
+    startup: Option<Arc<SessionStartup>>,
 }
 
 impl NeovimMcpServer {
@@ -150,28 +180,14 @@ impl NeovimMcpServer {
         let static_router = crate::server::tools::build_tool_router();
         let static_tool_descriptions = Self::tool_descriptions();
         let debug_session = DebugSession::new();
-        let debug_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
-        debug_sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Arc::downgrade(&debug_session));
         Self {
             nvim_clients: Arc::new(DashMap::new()),
             hybrid_router: HybridToolRouter::new(static_router, static_tool_descriptions),
             connect_mode,
             debug_session,
-            debug_sessions,
             connect_locks: Arc::new(DashMap::new()),
+            startup: None,
         }
-    }
-
-    fn register_debug_session(&self, session: &Arc<DebugSession>) {
-        let mut sessions = self
-            .debug_sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sessions.retain(|weak| weak.strong_count() > 0);
-        sessions.push(Arc::downgrade(session));
     }
 
     /// Current generation of a connection ID, or `None` when the ID is unknown.
@@ -334,7 +350,7 @@ impl NeovimMcpServer {
                         .remove_connection_if(&snap.connection_id, snap.generation)
                         .is_some()
                     {
-                        self.detach_traces_everywhere(&snap.connection_id);
+                        self.detach_traces(&snap.connection_id);
                     }
                 }
             }
@@ -353,27 +369,15 @@ impl NeovimMcpServer {
             .map(|(_, record)| record)
     }
 
-    /// Detach the traces of a connection in every live session. Trace IDs are
+    /// Detach the traces of a connection in this session. Trace IDs are
     /// session-scoped, so the returned IDs can be stopped on the target.
-    pub fn detach_traces_everywhere(&self, connection_id: &str) -> Vec<String> {
-        let sessions: Vec<Arc<DebugSession>> = {
-            let mut registry = self
-                .debug_sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            registry.retain(|weak| weak.strong_count() > 0);
-            registry.iter().filter_map(|weak| weak.upgrade()).collect()
-        };
-        let mut ids = Vec::new();
-        for session in sessions {
-            ids.extend(session.detach_traces(connection_id));
-        }
-        ids
+    pub fn detach_traces(&self, connection_id: &str) -> Vec<String> {
+        self.debug_session.detach_traces(connection_id)
     }
 
     /// Clear detached traces on a client that is about to be disconnected.
     pub async fn stop_traces_on_client(&self, connection_id: &str, client: &dyn NeovimClientTrait) {
-        for trace_id in self.detach_traces_everywhere(connection_id) {
+        for trace_id in self.detach_traces(connection_id) {
             if let Err(e) = client
                 .execute_lua_bounded(
                     crate::server::debug::LUA_TRACE,
@@ -459,7 +463,7 @@ impl NeovimMcpServer {
                 .remove_connection_if(connection_id, record.generation)
                 .is_some()
             {
-                self.detach_traces_everywhere(connection_id);
+                self.detach_traces(connection_id);
                 return Err(McpError::invalid_request(
                     format!(
                         "Neovim connection for ID '{}' is no longer active (target: {}). Please reconnect using the connect tool.",
@@ -562,13 +566,122 @@ impl NeovimMcpServer {
         Ok(())
     }
 
-    /// Server instance for a new HTTP session. Connections stay shared, while
-    /// debug records are private to the new session.
+    /// Snapshot the current connections as startup targets for later sessions.
+    fn startup_targets(&self) -> Vec<StartupTarget> {
+        self.connection_snapshots()
+            .into_iter()
+            .filter_map(|snap| {
+                let target = snap.target.or_else(|| snap.client.target())?;
+                Some(StartupTarget {
+                    target,
+                    identity: snap.identity,
+                })
+            })
+            .collect()
+    }
+
+    /// Server instance for a new HTTP session.
+    ///
+    /// Each session owns its connection registry, dynamic tools, and debug
+    /// records. It reconnects the captured startup targets on first use, so it
+    /// never inherits another session's live handles or manual bindings.
     pub fn server_for_http_session(&self) -> Self {
-        let mut server = self.clone();
-        server.debug_session = DebugSession::new();
-        self.register_debug_session(&server.debug_session);
+        let targets = self
+            .startup
+            .as_ref()
+            .map(|startup| startup.targets.clone())
+            .unwrap_or_else(|| self.startup_targets());
+        let mut server = NeovimMcpServer::with_connect_mode(self.connect_mode.clone());
+        if !targets.is_empty() {
+            server.startup = Some(Arc::new(SessionStartup {
+                targets,
+                gate: tokio::sync::Mutex::new(()),
+                attempted: AtomicBool::new(false),
+            }));
+        }
         server
+    }
+
+    /// Capture the current connections as startup targets, then close the
+    /// template's own channels so it holds no long-lived connections.
+    pub async fn capture_startup_targets_and_disconnect(&mut self) {
+        let targets = self.startup_targets();
+        if targets.is_empty() {
+            return;
+        }
+        self.startup = Some(Arc::new(SessionStartup {
+            targets,
+            gate: tokio::sync::Mutex::new(()),
+            attempted: AtomicBool::new(false),
+        }));
+        for snap in self.connection_snapshots() {
+            if self
+                .remove_connection_if(&snap.connection_id, snap.generation)
+                .is_some()
+            {
+                self.detach_traces(&snap.connection_id);
+            }
+            let _ = snap.client.disconnect().await;
+        }
+    }
+
+    /// Reconnect the captured startup targets on a session's first access.
+    ///
+    /// The captured identity is verified before installing the new channel, so
+    /// an address that has since been reused by a different process is refused
+    /// instead of being silently inherited.
+    pub async fn ensure_startup_connections(&self) {
+        let Some(startup) = self.startup.as_ref() else {
+            return;
+        };
+        let _guard = startup.gate.lock().await;
+        if startup.attempted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for target in &startup.targets {
+            let connection_id = self.generate_shorter_connection_id(&target.target);
+            if self.nvim_clients.contains_key(&connection_id) {
+                continue;
+            }
+            let client = match connect_target(&target.target).await {
+                Ok(client) => client,
+                Err(e) => {
+                    warn!(
+                        connection_target = %target.target,
+                        "HTTP session could not reconnect startup target: {e}"
+                    );
+                    continue;
+                }
+            };
+            let identity = match crate::neovim::probe_identity(
+                client.as_ref(),
+                identity_scope_for(&target.target),
+                crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(identity) => identity,
+                Err(e) => {
+                    warn!(
+                        connection_target = %target.target,
+                        "HTTP session startup target probe failed: {e}"
+                    );
+                    let _ = client.disconnect().await;
+                    continue;
+                }
+            };
+            if let Some(expected) = &target.identity
+                && !startup_identity_matches(expected, &identity)
+            {
+                warn!(
+                    connection_target = %target.target,
+                    "Refusing to inherit startup target: identity changed since service start"
+                );
+                let _ = client.disconnect().await;
+                continue;
+            }
+            self.install_client_with_identity(&connection_id, client, Some(identity));
+        }
     }
 
     pub(crate) async fn setup_new_client(
@@ -1345,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn test_http_session_server_preserves_existing_connections() {
+    fn test_http_session_starts_without_shared_connections() {
         let server = NeovimMcpServer::with_connect_mode(Some("auto".to_string()));
         server.install_client(
             "abc1234",
@@ -1357,8 +1470,17 @@ mod tests {
         let session_server = server.server_for_http_session();
 
         assert_eq!(session_server.connect_mode.as_deref(), Some("auto"));
-        assert_eq!(session_server.nvim_clients.len(), 1);
-        assert!(session_server.get_connection("abc1234").is_ok());
+        assert!(
+            session_server.nvim_clients.is_empty(),
+            "a session must not share the template's connection registry"
+        );
+        assert!(
+            session_server.get_connection("abc1234").is_err(),
+            "manual bindings must not leak into a new session"
+        );
+        let startup = session_server.startup.as_ref().expect("startup captured");
+        assert_eq!(startup.targets.len(), 1);
+        assert_eq!(startup.targets[0].target, "/tmp/project.sock");
     }
 
     #[test]
@@ -1679,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_disconnect_detaches_traces_in_every_live_session() {
+    fn test_disconnect_detaches_only_this_session_traces() {
         use crate::server::debug::session::{ConnectionRef, TraceHandle, TraceState};
 
         let server = NeovimMcpServer::new();
@@ -1702,17 +1824,15 @@ mod tests {
         };
         server.debug_session.insert_trace(make_trace("t1"));
         other.debug_session.insert_trace(make_trace("t2"));
-        let mut detached = server.detach_traces_everywhere("shared");
-        detached.sort();
-        assert_eq!(detached, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(server.detach_traces("shared"), vec!["t1".to_string()]);
         assert_eq!(
             server.debug_session.trace("t1").unwrap().state,
             TraceState::Detached
         );
         assert_eq!(
             other.debug_session.trace("t2").unwrap().state,
-            TraceState::Detached
+            TraceState::Active
         );
-        assert!(server.detach_traces_everywhere("shared").is_empty());
+        assert!(server.detach_traces("shared").is_empty());
     }
 }

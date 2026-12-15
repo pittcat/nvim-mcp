@@ -266,7 +266,7 @@ fn run_install(args: InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let connect = cli.connect.unwrap_or(ConnectBehavior::Manual);
-    let server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()));
+    let mut server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()));
 
     // Handle connection mode
     match connect {
@@ -319,6 +319,11 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sessions: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             session_config,
         };
+
+        // Keep the startup targets as descriptors only: each HTTP session
+        // reconnects and re-verifies them on first use, and the template itself
+        // holds no long-lived connections.
+        server.capture_startup_targets_and_disconnect().await;
 
         let service = TowerToHyperService::new(StreamableHttpService::new(
             move || Ok(server.server_for_http_session()),

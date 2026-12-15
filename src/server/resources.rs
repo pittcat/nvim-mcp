@@ -90,6 +90,7 @@ impl ServerHandler for NeovimMcpServer {
     ) -> Result<ReadResourceResult, McpError> {
         let context_id = request_context_id(&context, "read_resource");
         debug!(context_id = %context_id, "Reading resource: {}", uri);
+        self.ensure_startup_connections().await;
 
         match uri.as_str() {
             "nvim-connections://" => {
@@ -238,6 +239,7 @@ impl ServerHandler for NeovimMcpServer {
     ) -> Result<ListToolsResult, McpError> {
         let context_id = request_context_id(&context, "list_tools");
         debug!(context_id = %context_id, "Listing tools (static + dynamic)");
+        self.ensure_startup_connections().await;
 
         // Get tools from HybridToolRouter instead of static router
         let mut tools = self.hybrid_router.list_all_tools();
@@ -291,6 +293,7 @@ impl ServerHandler for NeovimMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let context_id = request_context_id(&context, name.as_ref());
         debug!(context_id = %context_id, "Calling tool: {}", name);
+        self.ensure_startup_connections().await;
 
         // Convert arguments to serde_json::Value
         let args = arguments.unwrap_or_default();

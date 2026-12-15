@@ -581,6 +581,137 @@ pub(crate) fn parse_sse_events(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// POST a JSON-RPC request, attaching the session ID when present.
+pub(crate) async fn http_session_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: Option<&str>,
+    body: String,
+) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    let mut request = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(sid) = session_id {
+        request = request.header("mcp-session-id", sid);
+    }
+    Ok(request.body(body).send().await?)
+}
+
+/// Initialize an HTTP MCP session and send the required initialized notification.
+pub(crate) async fn http_initialize_session(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"session-test","version":"1.0"}}}"#;
+    let response = http_session_rpc(client, url, None, init.to_string()).await?;
+    assert_eq!(response.status(), 200, "initialize should succeed");
+    let session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .expect("initialize should return a session ID");
+    let _ = response.text().await?;
+
+    let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let response =
+        http_session_rpc(client, url, Some(&session_id), initialized.to_string()).await?;
+    assert_eq!(
+        response.status(),
+        202,
+        "initialized notification should be accepted"
+    );
+    Ok(session_id)
+}
+
+/// Extract the JSON-RPC payload from either a plain JSON or SSE response body.
+pub(crate) fn http_response_json(body: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
+        return Some(value);
+    }
+    body.lines().rev().find_map(|line| {
+        let data = line.strip_prefix("data:")?.trim();
+        serde_json::from_str(data).ok()
+    })
+}
+
+/// Call one MCP tool over HTTP and return its parsed text payload.
+pub(crate) async fn http_call_tool(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    })
+    .to_string();
+    let response = http_session_rpc(client, url, Some(session_id), body).await?;
+    assert_eq!(response.status(), 200, "tools/call should succeed");
+    let text = response.text().await?;
+    let value = http_response_json(&text).ok_or("tools/call returned no JSON")?;
+    let content = value["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("tools/call returned no text content")?;
+    Ok(serde_json::from_str(content).unwrap_or_else(|_| Value::String(content.to_string())))
+}
+
+/// Read the `nvim-connections://` resource over HTTP as parsed JSON.
+pub(crate) async fn http_read_connections(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    id: u64,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "resources/read",
+        "params": { "uri": "nvim-connections://" },
+    })
+    .to_string();
+    let response = http_session_rpc(client, url, Some(session_id), body).await?;
+    assert_eq!(response.status(), 200, "resources/read should succeed");
+    let text = response.text().await?;
+    let value = http_response_json(&text).ok_or("resources/read returned no JSON")?;
+    let contents = value["result"]["contents"][0]["text"]
+        .as_str()
+        .ok_or("resources/read returned no text contents")?;
+    Ok(serde_json::from_str(contents)?)
+}
+
+/// Run `exec_lua { return vim.fn.getpid() }` over HTTP and return the PID.
+pub(crate) async fn http_exec_getpid(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    id: u64,
+    connection_id: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let value = http_call_tool(
+        client,
+        url,
+        session_id,
+        id,
+        "exec_lua",
+        serde_json::json!({
+            "connection_id": connection_id,
+            "code": "return vim.fn.getpid()",
+            "format": "json",
+        }),
+    )
+    .await?;
+    value["result"]
+        .as_u64()
+        .ok_or_else(|| format!("exec_lua did not return a pid: {value}").into())
+}
+
 /// Setup HTTP server with a test Neovim instance
 pub(crate) async fn setup_http_server_with_nvim(
     port: u16,
@@ -608,13 +739,28 @@ pub(crate) async fn setup_http_server_with_nvim(
     let nvim_guard = crate::test_utils::setup_test_neovim_instance(&ipc_path).await?;
 
     // Create the MCP server with manual connect mode
-    let server = crate::NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+    let mut server = crate::NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
 
-    // Connect to the Neovim instance
+    // Connect to the Neovim instance and record its identity so sessions can
+    // re-verify it before reconnecting on first use.
     let connection_id = server.generate_shorter_connection_id(&ipc_path);
     let mut client = crate::neovim::NeovimClient::default();
     client.connect_path(&ipc_path).await?;
-    server.install_client(&connection_id, std::sync::Arc::new(client));
+    let identity = crate::neovim::probe_identity(
+        &client,
+        crate::neovim::IdentityScope::Local,
+        crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+    )
+    .await?;
+    server.install_client_with_identity(
+        &connection_id,
+        std::sync::Arc::new(client),
+        Some(identity),
+    );
+    let template_connection_id = connection_id.clone();
+
+    // The template keeps descriptors only; sessions reconnect on first use.
+    server.capture_startup_targets_and_disconnect().await;
 
     // Start HTTP server with configured session manager for multi-client stability
     let addr = format!("127.0.0.1:{}", port);
@@ -667,7 +813,7 @@ pub(crate) async fn setup_http_server_with_nvim(
     // Give server time to start
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    Ok((handle, nvim_guard, connection_id))
+    Ok((handle, nvim_guard, template_connection_id))
 }
 
 #[tokio::test]
@@ -1069,6 +1215,155 @@ async fn test_http_multi_client_shared_connection_visibility()
     }
 
     info!("Shared connection visibility test completed successfully");
+
+    Ok(())
+}
+
+/// A manual connection made in one HTTP session must be invisible to another.
+#[tokio::test]
+#[traced_test]
+async fn test_http_sessions_isolate_manual_connections() -> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing HTTP session connection isolation");
+
+    let port = PORT_BASE + 103;
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", port);
+    let (_server_handle, _nvim_a, startup_id) = setup_http_server_with_nvim(port).await?;
+
+    let socket_b = generate_random_ipc_path();
+    let _nvim_b = setup_test_neovim_instance(&socket_b).await?;
+
+    let client = reqwest::Client::new();
+    let session_a = http_initialize_session(&client, &mcp_url).await?;
+    let session_b = http_initialize_session(&client, &mcp_url).await?;
+
+    // Session A binds the second instance; the binding is session-local.
+    let connected = http_call_tool(
+        &client,
+        &mcp_url,
+        &session_a,
+        2,
+        "connect",
+        serde_json::json!({ "target": socket_b }),
+    )
+    .await?;
+    let manual_id = connected["connection_id"]
+        .as_str()
+        .expect("connect should return a connection id")
+        .to_string();
+
+    let manual_pid = http_exec_getpid(&client, &mcp_url, &session_a, 3, &manual_id).await?;
+    let startup_pid = http_exec_getpid(&client, &mcp_url, &session_b, 3, &startup_id).await?;
+    assert_ne!(
+        manual_pid, startup_pid,
+        "the sessions must be talking to different instances"
+    );
+
+    let connections_b = http_read_connections(&client, &mcp_url, &session_b, 4).await?;
+    let ids_b: Vec<&str> = connections_b
+        .as_array()
+        .expect("connections should be an array")
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(
+        ids_b.contains(&startup_id.as_str()),
+        "B should keep its startup target: {ids_b:?}"
+    );
+    assert!(
+        !ids_b.contains(&manual_id.as_str()),
+        "B must not see A's manual binding: {ids_b:?}"
+    );
+
+    let connections_a = http_read_connections(&client, &mcp_url, &session_a, 4).await?;
+    let ids_a: Vec<&str> = connections_a
+        .as_array()
+        .expect("connections should be an array")
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(
+        ids_a.contains(&manual_id.as_str()),
+        "A should keep its own manual binding: {ids_a:?}"
+    );
+
+    Ok(())
+}
+
+/// Reconnecting in one session must not disturb another session's channel.
+#[tokio::test]
+#[traced_test]
+async fn test_http_session_reconnect_does_not_disturb_other_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing HTTP session reconnect isolation");
+
+    let port = PORT_BASE + 104;
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", port);
+    let (_server_handle, nvim_a, startup_id) = setup_http_server_with_nvim(port).await?;
+    let socket = nvim_a.ipc_path().to_string();
+
+    let client = reqwest::Client::new();
+    let session_a = http_initialize_session(&client, &mcp_url).await?;
+    let session_b = http_initialize_session(&client, &mcp_url).await?;
+
+    let pid_b_before = http_exec_getpid(&client, &mcp_url, &session_b, 2, &startup_id).await?;
+
+    let reconnected = http_call_tool(
+        &client,
+        &mcp_url,
+        &session_a,
+        2,
+        "connect",
+        serde_json::json!({ "target": socket }),
+    )
+    .await?;
+    assert_eq!(
+        reconnected["connection_id"].as_str(),
+        Some(startup_id.as_str()),
+        "reconnecting the same target should keep the same ID"
+    );
+
+    let pid_b_after = http_exec_getpid(&client, &mcp_url, &session_b, 3, &startup_id).await?;
+    assert_eq!(
+        pid_b_before, pid_b_after,
+        "B's channel should survive A's reconnect"
+    );
+
+    let pid_a = http_exec_getpid(&client, &mcp_url, &session_a, 3, &startup_id).await?;
+    assert_eq!(
+        pid_a, pid_b_before,
+        "both sessions should reach the same process"
+    );
+
+    Ok(())
+}
+
+/// An address reused by a different process after startup must not be inherited.
+#[tokio::test]
+#[traced_test]
+async fn test_http_new_session_rejects_reused_startup_address()
+-> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing HTTP session startup identity re-verification");
+
+    let port = PORT_BASE + 105;
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", port);
+    let (_server_handle, nvim_a, _startup_id) = setup_http_server_with_nvim(port).await?;
+    let socket = nvim_a.ipc_path().to_string();
+
+    // Replace the process at the same address after the service started.
+    drop(nvim_a);
+    let _nvim_new = setup_test_neovim_instance(&socket).await?;
+
+    let client = reqwest::Client::new();
+    let session = http_initialize_session(&client, &mcp_url).await?;
+
+    let connections = http_read_connections(&client, &mcp_url, &session, 2).await?;
+    assert!(
+        connections
+            .as_array()
+            .expect("connections should be an array")
+            .is_empty(),
+        "a new process at the captured address must not be inherited: {connections}"
+    );
 
     Ok(())
 }

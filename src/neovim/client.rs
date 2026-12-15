@@ -492,6 +492,24 @@ where
     disconnected: AtomicBool,
 }
 
+impl<T> Drop for ClientInner<T>
+where
+    T: AsyncWrite + Send + 'static,
+{
+    fn drop(&mut self) {
+        // Closing the last client handle must stop the msgpack-rpc task; a
+        // dropped JoinHandle would otherwise leave it running forever.
+        if let Some(connection) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            connection.io_handler.abort();
+        }
+    }
+}
+
 pub struct NeovimClient<T>
 where
     T: AsyncWrite + Send + 'static,
