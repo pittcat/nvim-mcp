@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verify that the published crate contains every skill resource and that the
-# built binary can list and install them offline in a clean directory.
+# built binary can list and install them with networking unavailable in a clean
+# directory. The same artifact checks run for the Cargo and Nix binaries.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,6 +45,63 @@ work="$(mktemp -d)"
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 
+# Run the list/install/conflict checks for one binary. Proxy variables point at
+# a closed port and Cargo is forced offline, so a check that secretly needs the
+# network fails instead of passing through the environment's proxy.
+check_binary() {
+  local source_bin="$1"
+  local label="$2"
+  local run_dir="$work/run-$label"
+
+  mkdir -p "$run_dir/bin" "$run_dir/home" "$run_dir/skills"
+  cp "$source_bin" "$run_dir/bin/nvim-mcp"
+
+  (
+    cd "$run_dir"
+    export HOME="$run_dir/home"
+    export XDG_CONFIG_HOME="$run_dir/home/config"
+    export XDG_DATA_HOME="$run_dir/home/data"
+    export CARGO_NET_OFFLINE=true
+    export HTTP_PROXY=http://127.0.0.1:9
+    export HTTPS_PROXY=http://127.0.0.1:9
+    export ALL_PROXY=http://127.0.0.1:9
+    export NO_PROXY=
+    unset http_proxy https_proxy all_proxy no_proxy
+    bin="$run_dir/bin/nvim-mcp"
+
+    "$bin" skills list >list.txt
+    test "$(wc -l <list.txt)" -eq 8
+    for name in "${names[@]}"; do
+      grep -q "^${name}	" list.txt
+    done
+
+    "$bin" skills install --dir "$run_dir/skills" >install.txt
+    test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 8
+    for name in "${names[@]}"; do
+      test -s "$run_dir/skills/$name/SKILL.md"
+    done
+    test -s "$run_dir/skills/nvim-debug/references/symptoms.md"
+    test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
+
+    python3 "$repo_root/tests/skills_lua.py" "$run_dir/skills"
+
+    "$bin" skills install --dir "$run_dir/skills" --dry-run >reinstall.txt
+    grep -q "0 create" reinstall.txt
+
+    printf 'changed\n' >"$run_dir/skills/nvim-mcp/SKILL.md"
+    if "$bin" skills install --dir "$run_dir/skills" >conflict.txt 2>&1; then
+      say "expected the conflicting install to fail" >&2
+      exit 1
+    fi
+    test "$(cat "$run_dir/skills/nvim-mcp/SKILL.md")" = "changed"
+
+    "$bin" skills install --dir "$run_dir/skills" --force >force.txt
+    grep -q "^name: nvim-mcp$" "$run_dir/skills/nvim-mcp/SKILL.md"
+
+    say "offline list/install checks verified for $label"
+  )
+}
+
 say "== cargo package --list =="
 cargo package --list --allow-dirty >"$work/package-list.txt"
 for file in "${expected[@]}"; do
@@ -63,56 +121,17 @@ export CARGO_TARGET_DIR="$work/target"
   cargo build --release --locked --offline
 )
 
-run_dir="$work/run"
-mkdir -p "$run_dir/bin" "$run_dir/home" "$run_dir/skills"
-cp "$CARGO_TARGET_DIR/release/nvim-mcp" "$run_dir/bin/nvim-mcp"
-
-say "== list and install offline in a clean directory =="
-(
-  cd "$run_dir"
-  export HOME="$run_dir/home"
-  export XDG_CONFIG_HOME="$run_dir/home/config"
-  export XDG_DATA_HOME="$run_dir/home/data"
-  bin="$run_dir/bin/nvim-mcp"
-
-  "$bin" skills list >list.txt
-  test "$(wc -l <list.txt)" -eq 8
-  for name in "${names[@]}"; do
-    grep -q "^${name}	" list.txt
-  done
-
-  "$bin" skills install --dir "$run_dir/skills" >install.txt
-  test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 8
-  for name in "${names[@]}"; do
-    test -s "$run_dir/skills/$name/SKILL.md"
-  done
-  test -s "$run_dir/skills/nvim-debug/references/symptoms.md"
-  test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
-
-  python3 "$repo_root/tests/skills_lua.py" "$run_dir/skills"
-
-  "$bin" skills install --dir "$run_dir/skills" --dry-run >reinstall.txt
-  grep -q "0 create" reinstall.txt
-
-  printf 'changed\n' >"$run_dir/skills/nvim-mcp/SKILL.md"
-  if "$bin" skills install --dir "$run_dir/skills" >conflict.txt 2>&1; then
-    say "expected the conflicting install to fail" >&2
-    exit 1
-  fi
-  test "$(cat "$run_dir/skills/nvim-mcp/SKILL.md")" = "changed"
-
-  "$bin" skills install --dir "$run_dir/skills" --force >force.txt
-  grep -q "^name: nvim-mcp$" "$run_dir/skills/nvim-mcp/SKILL.md"
-
-  say "offline package install verified"
-)
+say "== cargo binary =="
+check_binary "$CARGO_TARGET_DIR/release/nvim-mcp" cargo
 
 if command -v nix >/dev/null 2>&1; then
   say "== nix build =="
-  nix build --no-link .#nvim-mcp
-  say "nix build verified"
+  nix_bin="$(nix build --no-link --print-out-paths .#nvim-mcp)/bin/nvim-mcp"
+  test -x "$nix_bin"
+  check_binary "$nix_bin" nix
+  say "nix binary verified"
 else
-  say "nix not found; Nix build skipped (record as unverified)"
+  say "nix not found; Nix binary skipped (record as unverified)"
 fi
 
 say "check-skills-package: OK"

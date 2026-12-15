@@ -188,6 +188,14 @@ async fn test_debug_get_environment_identifies_two_instances() -> TestResult {
         );
         assert_eq!(env["data"]["capabilities"]["lsp"], json!(true));
         assert_eq!(env["data"]["source"], json!("observed"));
+        let config = env["data"]["config"].as_object().unwrap();
+        assert!(
+            !config.contains_key("argv"),
+            "raw argv must not be reported"
+        );
+        assert_eq!(config["launch"]["clean"], json!(false));
+        assert_eq!(config["launch"]["listen"], json!(true));
+        assert!(config["launch"]["startup_commands"].is_number());
     }
     assert_ne!(env_a["data"]["pid"], env_b["data"]["pid"]);
 

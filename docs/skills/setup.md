@@ -116,23 +116,39 @@ claude mcp add -s local --transport http nvim http://127.0.0.1:8080
 ## 4. Verify the connection
 
 A successful registration does not prove that Neovim is connected. Check each
-layer:
+layer in order:
 
 1. Registration exists: `codex mcp list` or `claude mcp list`.
 2. The server is running: the client starts it from the registered command.
-3. Connections are visible: ask the agent to read `nvim-connections://`.
-   When that resource is unavailable, call `get_targets`.
-4. The instance matches the project: call `debug_get_environment` and compare
-   the working directory, configuration root, PID and current buffer.
-5. Manual connect when discovery found nothing: call `connect` with a socket
-   from `get_targets`, or `connect_tcp` with an address such as
-   `127.0.0.1:6666`.
-6. Read the current buffer: call `cursor_position`, then `read` with
-   `{"buffer_id": <id>, "start": 0, "end": 40}`.
+3. **Connections are visible.** Ask the agent to read `nvim-connections://`.
+   When that resource is unavailable, call `get_targets`. An empty result can
+   also come from `manual` mode or from no live socket, so treat it as "not
+   verified", not as success.
+4. **Connect only when nothing is listed.** Call `connect` with a socket from
+   `get_targets`, or `connect_tcp` with an address such as `127.0.0.1:6666`.
+   Keep the returned `connection_id`; every later call needs it.
+5. **Prove the instance.** Call `debug_get_environment` with that
+   `connection_id` and compare the working directory, configuration root, PID
+   and current buffer with the project the user named. Ask the user when the
+   evidence is ambiguous; do not use the first connection by default.
+6. **Read on demand.** Call `cursor_position` and then `read` with the same
+   `connection_id`:
 
-An empty connection list means no live target was found. It is not a success
-state. Check that Neovim runs in the project and that the plugin called
-`setup`, then repeat steps 3 to 6.
+   ```json
+   {"connection_id": "abc123", "document": {"buffer_id": 3}, "start": 0, "end": 40}
+   ```
+
+   `start` is 0-based and inclusive; `end` is 0-based and exclusive; `-1`
+   means end of buffer. The `buffer_id` comes from `cursor_position` or
+   `list_buffers`, not from the example. Reading by buffer ID includes unsaved
+   changes.
+7. **Check the unsaved flag.** The `buffer.modified` field from
+   `debug_get_environment` (or `list_buffers`) tells whether the content you
+   quoted is saved. Report that flag with the range.
+
+An empty connection list means no live target was found. Check that Neovim
+runs in the project and that the plugin called `setup`, then repeat steps 3
+to 6.
 
 ## 5. Two transport hops
 

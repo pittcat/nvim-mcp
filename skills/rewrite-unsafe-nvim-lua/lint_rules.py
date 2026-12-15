@@ -1,10 +1,17 @@
 """
 Lint rules for validating and rewriting unsafe Neovim Lua code.
 This module provides preflight checks and rewrite rules to ensure Lua code meets safety constraints.
+
+It is also a small CLI: pass code on stdin or name a file, and it prints a JSON
+result. The exit status is 0 only when the code passes.
 """
 
+import argparse
+import json
 import re
-from typing import Dict, List, Any
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 # Forbidden API patterns - never allow these in generated Lua
 FORBIDDEN_PATTERNS = [
@@ -21,6 +28,8 @@ FORBIDDEN_PATTERNS = [
 
 # Allowed stdpath keys
 ALLOWED_STDPATH_KEYS = {"config", "data", "cache", "state", "log"}
+
+TEMPLATE_PLACEHOLDER = re.compile(r"\{(?:key|line|text_literal|hl_group_literal)\}")
 
 
 def lint_generated_lua(code: str) -> Dict[str, Any]:
@@ -46,6 +55,10 @@ def lint_generated_lua(code: str) -> Dict[str, Any]:
     for key in stdpath_calls:
         if key not in ALLOWED_STDPATH_KEYS:
             blocked.append(f"invalid stdpath key: {key}")
+
+    # An unfilled template is not a valid rewrite
+    for placeholder in TEMPLATE_PLACEHOLDER.findall(code):
+        blocked.append(f"unfilled template placeholder: {placeholder}")
 
     # Check extmark without namespace creation
     if "vim.api.nvim_buf_set_extmark" in code and "virt_text" in code:
@@ -97,4 +110,33 @@ def detect_unsafe_patterns(code: str) -> List[str]:
         if key not in ALLOWED_STDPATH_KEYS:
             issues.append(f"invalid stdpath key: {key}")
 
+    for placeholder in TEMPLATE_PLACEHOLDER.findall(code):
+        issues.append(f"unfilled template placeholder: {placeholder}")
+
     return issues
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Lint Neovim Lua before rewriting. Reads stdin unless a path is given."
+    )
+    parser.add_argument("path", nargs="?", help="file to lint; omit to read stdin")
+    args = parser.parse_args(argv)
+
+    if args.path:
+        try:
+            code = Path(args.path).read_text(encoding="utf-8")
+        except OSError as error:
+            print(json.dumps({"ok": False, "error": str(error)}))
+            return 2
+    else:
+        code = sys.stdin.read()
+
+    result = lint_generated_lua(code)
+    result["issues"] = detect_unsafe_patterns(code)
+    print(json.dumps(result))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

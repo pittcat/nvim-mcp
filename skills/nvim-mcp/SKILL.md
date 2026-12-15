@@ -29,7 +29,10 @@ identification, the resource fallback and the read-only default.
 4. **Report the basis.** Return:
    - the connection ID and target;
    - the Neovim PID, version, configuration root and entry, working
-     directory and launch arguments;
+     directory, and the sanitized launch summary (`clean`, whether `--listen`
+     was used, number of start-up commands). Do not request or echo the raw
+     process arguments; they can carry unrelated paths or sensitive values
+     from start-up commands;
    - the current buffer, window and cursor;
    - the available tools, from `nvim-tools://{connection_id}` or, when that
      resource is unavailable, the static tools plus the dynamic tools

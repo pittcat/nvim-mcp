@@ -231,7 +231,9 @@ Prefer common groups such as:
 Unknown highlight groups are allowed only as plain strings with a warning.
 
 ## Text payload
-- Keep short
+- Keep short (at most 200 characters)
+- Encode with `lua_string_literal` from `lint_rules.py`; never interpolate
+  raw quotes, backslashes or newlines
 - Avoid embedded newlines unless template explicitly supports them
 
 # Probe-first policy
@@ -289,14 +291,36 @@ Rules:
 Python 3 and only the standard library. The skill itself is text; it never
 executes Lua or touches the Neovim instance.
 
-- Run the preflight with `python3 lint_rules.py` (import
-  `lint_generated_lua`) before reporting `preflight.lint_passed: true`.
+- Run the preflight as a CLI. It reads code from standard input and prints a
+  JSON object; a non-zero exit status means the code failed:
+
+  ```bash
+  printf '%s' "$CODE" | python3 lint_rules.py
+  python3 lint_rules.py candidate.lua
+  ```
+
+  Report `preflight.lint_passed: true` only when the printed JSON has
+  `"ok": true`. Do not infer the result from the exit status alone.
 - If Python 3 or the file is unavailable, do not claim a passing check.
   Return `status: "need_probe"`, `preflight.lint_passed: false` and add
   `"lint dependency missing"` to `preflight.warnings`.
 - `templates.json` is the machine-readable form of the approved templates.
-  Fill `{key}`, `{line}`, `{text}` and `{hl_group}` before linting; an
-  unfilled placeholder is not a valid template instance.
+  Fill placeholders with `fill_template` from `lint_rules.py`; it encodes
+  `{text_literal}` and `{hl_group_literal}` as Lua string literals and
+  rejects non-integer or negative `{line}` values, non-allowlisted
+  `{key}` values and unfilled placeholders. Never paste raw text or
+  highlight names into a template by hand.
+
+  ```python
+  import json
+  from lint_rules import fill_template
+  template = json.load(open("templates.json"))["set_extmark_virt_text"]
+  code = fill_template(template, line=0, text='say "hi"', hl_group="Comment")
+  ```
+
+- Preflight is a static check, not execution authorization. A passing lint
+  does not authorize sending the code to `exec_lua`; the caller must still
+  obtain user authorization and respect `preflight.requires_confirmation`.
 
 # Decision rules
 

@@ -490,6 +490,42 @@ mod tests {
     }
 
     #[test]
+    fn setup_guide_read_example_deserializes() {
+        let guide = include_str!("../../docs/skills/setup.md");
+        let mut examples = 0;
+        let mut in_json = false;
+        let mut block = String::new();
+        for line in guide.lines() {
+            if line.trim() == "```json" {
+                in_json = true;
+                block.clear();
+                continue;
+            }
+            if !in_json {
+                continue;
+            }
+            if line.trim() == "```" {
+                in_json = false;
+                if block.contains("\"connection_id\"") && block.contains("\"document\"") {
+                    let request: ReadDocumentRequest =
+                        serde_json::from_str(&block).unwrap_or_else(|error| {
+                            panic!("read example does not deserialize: {error}\n{block}")
+                        });
+                    assert!(!request.connection_id.is_empty());
+                    assert!(matches!(request.document, DocumentIdentifier::BufferId(_)));
+                    assert_eq!(request.start, 0);
+                    assert!(request.end > request.start);
+                    examples += 1;
+                }
+                continue;
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
+        assert!(examples >= 1, "setup guide has no read example");
+    }
+
+    #[test]
     fn test_is_unix_socket_path() {
         // Unix socket paths should be detected
         assert!(is_unix_socket_path("/tmp/nvim.sock"));

@@ -1,7 +1,10 @@
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+use tempfile::NamedTempFile;
 
 use super::catalog::{SKILLS, Skill};
 
@@ -103,6 +106,8 @@ pub fn select(names: &[String]) -> Result<Vec<&'static Skill>, InstallError> {
 }
 
 fn check_directory(dir: &Path) -> Result<(), InstallError> {
+    // The caller-supplied root intentionally follows symlinks: pointing at a
+    // linked directory is a valid way to choose a location.
     match fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(InstallError::NotADirectory {
@@ -116,7 +121,12 @@ fn check_directory(dir: &Path) -> Result<(), InstallError> {
     }
 }
 
-fn check_skill_dir(path: &Path) -> Result<(), InstallError> {
+/// Inspect one child path below the root without following links.
+///
+/// A missing entry is allowed: the install creates it later. This one helper
+/// covers the skill directory and every intermediate directory so both use the
+/// same link and type rules.
+fn check_subdirectory(path: &Path) -> Result<(), InstallError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(InstallError::Symlink {
             path: path.to_path_buf(),
@@ -133,27 +143,15 @@ fn check_skill_dir(path: &Path) -> Result<(), InstallError> {
     }
 }
 
-fn check_parents(skill_dir: &Path, relative_path: &str) -> Result<(), InstallError> {
-    let Some(parent) = Path::new(relative_path).parent() else {
+fn check_parents(skill_dir: &Path, target: &Path) -> Result<(), InstallError> {
+    let Some(parent) = target.strip_prefix(skill_dir).ok().and_then(Path::parent) else {
         return Ok(());
     };
     let mut current = skill_dir.to_path_buf();
+    check_subdirectory(&current)?;
     for component in parent.components() {
         current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(InstallError::Symlink { path: current });
-            }
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(InstallError::NotADirectory { path: current }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(source) => {
-                return Err(InstallError::Io {
-                    path: current,
-                    source,
-                });
-            }
-        }
+        check_subdirectory(&current)?;
     }
     Ok(())
 }
@@ -166,14 +164,30 @@ fn inspect_target(target: &Path, contents: &str) -> Result<Existing, InstallErro
         Ok(metadata) if !metadata.is_file() => Err(InstallError::NotARegularFile {
             path: target.to_path_buf(),
         }),
-        Ok(_) => match fs::read(target) {
-            Ok(existing) if existing == contents.as_bytes() => Ok(Existing::Same),
-            Ok(_) => Ok(Existing::Different),
-            Err(source) => Err(InstallError::Io {
+        Ok(metadata) => {
+            let expected = contents.len() as u64;
+            // Comparing lengths first keeps a preview of a large or sparse
+            // file from reading it into memory.
+            if metadata.len() != expected {
+                return Ok(Existing::Different);
+            }
+            let file = fs::File::open(target).map_err(|source| InstallError::Io {
                 path: target.to_path_buf(),
                 source,
-            }),
-        },
+            })?;
+            let mut existing = Vec::with_capacity(contents.len() + 1);
+            file.take(expected + 1)
+                .read_to_end(&mut existing)
+                .map_err(|source| InstallError::Io {
+                    path: target.to_path_buf(),
+                    source,
+                })?;
+            if existing == contents.as_bytes() {
+                Ok(Existing::Same)
+            } else {
+                Ok(Existing::Different)
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Existing::Missing),
         Err(source) => Err(InstallError::Io {
             path: target.to_path_buf(),
@@ -189,10 +203,10 @@ pub fn plan(names: &[String], dir: &Path) -> Result<InstallPlan, InstallError> {
     let mut conflicts = Vec::new();
     for skill in selected {
         let skill_dir = dir.join(skill.name);
-        check_skill_dir(&skill_dir)?;
+        check_subdirectory(&skill_dir)?;
         for file in skill.files {
-            check_parents(&skill_dir, file.relative_path)?;
             let target = skill_dir.join(file.relative_path);
+            check_parents(&skill_dir, &target)?;
             let action = match inspect_target(&target, file.contents)? {
                 Existing::Missing => Action::Create,
                 Existing::Same => Action::Skip,
@@ -215,7 +229,15 @@ pub fn plan(names: &[String], dir: &Path) -> Result<InstallPlan, InstallError> {
     })
 }
 
-fn write_atomic(target: &Path, contents: &str) -> io::Result<()> {
+impl InstallPlan {
+    /// The conflict that blocks the batch, if the caller did not authorize
+    /// replacing it. Preview and execute share this rule.
+    pub fn blocking_conflict(&self, force: bool) -> Option<&PathBuf> {
+        if force { None } else { self.conflicts.first() }
+    }
+}
+
+fn stage_file(target: &Path, contents: &str) -> io::Result<NamedTempFile> {
     let parent = target.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -226,22 +248,36 @@ fn write_atomic(target: &Path, contents: &str) -> io::Result<()> {
     let file_name = target
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no file name"))?;
-    let temporary = parent.join(format!(
-        ".{}.{}.nvim-mcp-tmp",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    let result = fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, target));
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
+    let mut temporary = tempfile::Builder::new()
+        .prefix(&format!(".{}.", file_name.to_string_lossy()))
+        .suffix(".nvim-mcp-tmp")
+        .tempfile_in(parent)?;
+    temporary.write_all(contents.as_bytes())?;
+    temporary.flush()?;
+    Ok(temporary)
+}
+
+/// Write through an exclusively created temporary file in the target's own
+/// directory. `Create` must not replace anything that appeared after the plan;
+/// only an authorized `Replace` may overwrite.
+fn write_atomic(target: &Path, contents: &str, action: Action) -> io::Result<()> {
+    let temporary = stage_file(target, contents)?;
+    match action {
+        Action::Create => temporary
+            .persist_noclobber(target)
+            .map(|_| ())
+            .map_err(|error| error.error),
+        Action::Replace => temporary
+            .persist(target)
+            .map(|_| ())
+            .map_err(|error| error.error),
+        Action::Skip => unreachable!("skipped files are not written"),
     }
-    Ok(())
 }
 
 pub fn execute(plan: &InstallPlan, force: bool) -> InstallReport {
     let mut report = InstallReport::default();
-    if !force && let Some(conflict) = plan.conflicts.first() {
+    if let Some(conflict) = plan.blocking_conflict(force) {
         report.failure = Some(WriteFailure {
             path: conflict.clone(),
             message: "conflicting file not replaced without --force".to_string(),
@@ -256,7 +292,16 @@ pub fn execute(plan: &InstallPlan, force: bool) -> InstallReport {
             }
             Action::Create | Action::Replace => {}
         }
-        match write_atomic(&file.target, file.contents) {
+        // Re-check the path between the plan and the write so a directory or
+        // link that appeared after the preview cannot redirect the write.
+        if let Err(error) = check_parents(&plan.dir, &file.target) {
+            report.failure = Some(WriteFailure {
+                path: file.target.clone(),
+                message: error.to_string(),
+            });
+            return report;
+        }
+        match write_atomic(&file.target, file.contents, file.action) {
             Ok(()) => match file.action {
                 Action::Create => report.created.push(file.target.clone()),
                 Action::Replace => report.replaced.push(file.target.clone()),
@@ -276,7 +321,7 @@ pub fn execute(plan: &InstallPlan, force: bool) -> InstallReport {
 
 pub fn render_plan(plan: &InstallPlan, force: bool) -> String {
     let mut out = format!("skills directory: {}\n", plan.dir.display());
-    let (mut create, mut replace, mut skip) = (0, 0, 0);
+    let (mut create, mut replace, mut skip, mut conflict) = (0, 0, 0, 0);
     for file in &plan.files {
         let label = match file.action {
             Action::Create => {
@@ -287,7 +332,10 @@ pub fn render_plan(plan: &InstallPlan, force: bool) -> String {
                 replace += 1;
                 "replace"
             }
-            Action::Replace => "conflict",
+            Action::Replace => {
+                conflict += 1;
+                "conflict"
+            }
             Action::Skip => {
                 skip += 1;
                 "skip"
@@ -295,9 +343,13 @@ pub fn render_plan(plan: &InstallPlan, force: bool) -> String {
         };
         out.push_str(&format!("{label:<9} {}\n", file.target.display()));
     }
+    debug_assert_eq!(
+        create + replace + skip + conflict,
+        plan.files.len(),
+        "every planned file has exactly one final action"
+    );
     out.push_str(&format!(
-        "summary: {create} create, {replace} replace, {skip} skip, {} conflict\n",
-        plan.conflicts.len()
+        "summary: {create} create, {replace} replace, {skip} skip, {conflict} conflict\n"
     ));
     out
 }
@@ -537,5 +589,154 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "temporary files left behind");
+
+        fs::remove_file(skill_dir.join("references")).unwrap();
+        let retry_plan = super::plan(&names(&["nvim-mcp"]), temp.path()).unwrap();
+        let retry = execute(&retry_plan, false);
+        assert!(retry.failure.is_none(), "{:?}", retry.failure);
+        assert!(
+            skill_dir
+                .join("references")
+                .join("connection-safety.md")
+                .is_file()
+        );
+        assert_eq!(retry.skipped, vec![skill_dir.join("SKILL.md")]);
+    }
+
+    #[test]
+    fn create_never_overwrites_a_target_that_appeared_after_plan() {
+        let temp = TempDir::new().unwrap();
+        let plan = plan(&names(&["nvim-mcp"]), temp.path()).unwrap();
+        let skill_dir = temp.path().join("nvim-mcp");
+        fs::create_dir(&skill_dir).unwrap();
+        let target = skill_dir.join("SKILL.md");
+        fs::write(&target, "intruder\n").unwrap();
+
+        let report = execute(&plan, false);
+        assert!(report.failure.is_some());
+        assert!(report.created.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "intruder\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_refuses_a_link_that_appeared_after_plan() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let plan = plan(&names(&["nvim-mcp"]), temp.path()).unwrap();
+        let skill_dir = temp.path().join("nvim-mcp");
+        fs::create_dir(&skill_dir).unwrap();
+        let outside = temp.path().join("sentinel");
+        fs::write(&outside, "outside\n").unwrap();
+        let target = skill_dir.join("SKILL.md");
+        symlink(&outside, &target).unwrap();
+
+        let report = execute(&plan, false);
+        assert!(report.failure.is_some());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_replace_swaps_the_link_entry_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let skill_dir = temp.path().join("nvim-mcp");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let target = skill_dir.join("SKILL.md");
+        fs::write(&target, "user edit\n").unwrap();
+        let plan = plan(&names(&["nvim-mcp"]), temp.path()).unwrap();
+        assert_eq!(plan.conflicts, vec![target.clone()]);
+
+        let outside = temp.path().join("sentinel");
+        fs::write(&outside, "outside\n").unwrap();
+        fs::remove_file(&target).unwrap();
+        symlink(&outside, &target).unwrap();
+
+        let report = execute(&plan, true);
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert_eq!(report.replaced, vec![target.clone()]);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+        assert!(
+            !fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let expected = plan
+            .files
+            .iter()
+            .find(|file| file.target == target)
+            .unwrap()
+            .contents;
+        assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    }
+
+    #[test]
+    fn preview_counts_are_mutually_exclusive() {
+        let temp = TempDir::new().unwrap();
+        install_all(temp.path());
+        fs::write(temp.path().join("nvim-mcp").join("SKILL.md"), "a").unwrap();
+        fs::write(
+            temp.path()
+                .join("nvim-debug")
+                .join("references")
+                .join("symptoms.md"),
+            "b",
+        )
+        .unwrap();
+        fs::remove_file(temp.path().join("nvim-context").join("SKILL.md")).unwrap();
+
+        let second = plan(&[], temp.path()).unwrap();
+        let text = render_plan(&second, false);
+        let create = second
+            .files
+            .iter()
+            .filter(|file| file.action == Action::Create)
+            .count();
+        let replace = second
+            .files
+            .iter()
+            .filter(|file| file.action == Action::Replace)
+            .count();
+        let skip = second
+            .files
+            .iter()
+            .filter(|file| file.action == Action::Skip)
+            .count();
+        assert_eq!(create, 1, "{text}");
+        assert_eq!(replace, 2, "{text}");
+        assert_eq!(create + replace + skip, second.files.len(), "{text}");
+        assert!(text.contains("1 create"), "{text}");
+        assert!(text.contains("0 replace"), "{text}");
+        assert!(text.contains("2 conflict"), "{text}");
+        assert!(text.contains("summary:"), "{text}");
+        assert!(second.blocking_conflict(false).is_some());
+        assert!(second.blocking_conflict(true).is_none());
+
+        let forced = render_plan(&second, true);
+        assert!(forced.contains("2 replace"), "{forced}");
+        assert!(forced.contains("0 conflict"), "{forced}");
+    }
+
+    #[test]
+    fn preview_skips_reading_a_large_existing_file() {
+        let temp = TempDir::new().unwrap();
+        let skill_dir = temp.path().join("nvim-mcp");
+        fs::create_dir(&skill_dir).unwrap();
+        let target = skill_dir.join("SKILL.md");
+        let file = fs::File::create(&target).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+
+        let plan = plan(&names(&["nvim-mcp"]), temp.path()).unwrap();
+        assert_eq!(plan.conflicts, vec![target]);
     }
 }

@@ -103,9 +103,9 @@ struct Cli {
     #[arg(long)]
     log_file: Option<PathBuf>,
 
-    /// Log level (trace, debug, info, warn, error)
-    #[arg(long, default_value = "debug")]
-    log_level: String,
+    /// Log level (trace, debug, info, warn, error; default: debug)
+    #[arg(long)]
+    log_level: Option<String>,
 
     /// Enable HTTP server mode on the specified port
     #[arg(long)]
@@ -118,6 +118,12 @@ struct Cli {
     /// Connection mode: 'manual', 'auto', or specific target (TCP address/socket path)
     #[arg(long)]
     connect: Option<ConnectBehavior>,
+}
+
+impl Cli {
+    fn effective_log_level(&self) -> &str {
+        self.log_level.as_deref().unwrap_or("debug")
+    }
 }
 
 #[derive(Subcommand)]
@@ -179,12 +185,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // arguments so a mixed invocation cannot look like both actions ran.
     if let Some(command) = cli.command {
         if cli.log_file.is_some()
+            || cli.log_level.is_some()
             || cli.http_port.is_some()
             || cli.http_host.is_some()
             || cli.connect.is_some()
         {
             return Err(
-                "--log-file, --http-port, --http-host and --connect cannot be used with a management subcommand"
+                "--log-file, --log-level, --http-port, --http-host and --connect cannot be used with a management subcommand"
                     .into(),
             );
         }
@@ -198,7 +205,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging only for HTTP server mode (not stdio mode)
     // In stdio mode, logs would interfere with the MCP protocol on stdin/stdout
     let _guard = if cli.http_port.is_some() {
-        init_logging(cli.log_file.as_ref(), &cli.log_level)?
+        init_logging(cli.log_file.as_ref(), cli.effective_log_level())?
     } else {
         None
     };
@@ -229,7 +236,7 @@ fn run_install(args: InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
     let plan = skills::install::plan(&args.names, &args.dir)?;
     print!("{}", skills::install::render_plan(&plan, args.force));
 
-    if !plan.conflicts.is_empty() && !args.force {
+    if plan.blocking_conflict(args.force).is_some() {
         return Err(skills::install::InstallError::Conflicts {
             dir: plan.dir.clone(),
             conflicts: plan.conflicts.clone(),
@@ -386,4 +393,69 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Commands, ConnectBehavior, SkillsCommand};
+
+    fn parse(args: &[&str]) -> Cli {
+        let mut full = vec!["nvim-mcp"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full).expect("parse arguments")
+    }
+
+    #[test]
+    fn server_defaults_are_unchanged() {
+        let cli = parse(&[]);
+        assert!(cli.command.is_none());
+        assert!(cli.connect.is_none());
+        assert!(cli.http_port.is_none());
+        assert!(cli.http_host.is_none());
+        assert!(cli.log_file.is_none());
+        assert!(cli.log_level.is_none());
+        assert_eq!(cli.effective_log_level(), "debug");
+    }
+
+    #[test]
+    fn explicit_service_options_are_parsed() {
+        let cli = parse(&[
+            "--connect",
+            "auto",
+            "--http-port",
+            "8080",
+            "--http-host",
+            "0.0.0.0",
+            "--log-level",
+            "warn",
+        ]);
+        assert!(matches!(cli.connect, Some(ConnectBehavior::Auto)));
+        assert_eq!(cli.http_port, Some(8080));
+        assert_eq!(cli.http_host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cli.effective_log_level(), "warn");
+    }
+
+    #[test]
+    fn management_subcommands_parse_on_their_own() {
+        let cli = parse(&["skills", "list"]);
+        match cli.command {
+            Some(Commands::Skills {
+                command: SkillsCommand::List,
+            }) => {}
+            _ => panic!("unexpected command"),
+        }
+        assert!(cli.connect.is_none());
+
+        let cli = parse(&["setup"]);
+        assert!(matches!(cli.command, Some(Commands::Setup)));
+    }
+
+    #[test]
+    fn management_parsing_records_an_explicit_log_level() {
+        let cli = parse(&["--log-level", "warn", "skills", "list"]);
+        assert_eq!(cli.log_level.as_deref(), Some("warn"));
+        assert!(matches!(cli.command, Some(Commands::Skills { .. })));
+    }
 }

@@ -44,9 +44,18 @@ Use `debug_bisect_plugins` only when all of the following hold:
 - every trial can be compared against the same baseline assertion.
 
 Call `action: "start"` with `experiment_id`, `plugins`, `steps`, `budget`
-(default 32) and `timeout_ms`. Then call `action: "status"` (poll without
-blocking the conversation) until the result is final, and `action: "cancel"`
-when the user stops the work.
+(default 32) and `timeout_ms`. The response returns a `bisect_id`; save it.
+Start does not return the final result.
+
+Poll and cancel with that `bisect_id`, not the `experiment_id`:
+
+- `action: "status"` with `bisect_id` (poll without blocking the conversation)
+  until the returned `bisect.status` is final;
+- `action: "cancel"` with `bisect_id` when the user stops the work. The reply
+  only means `cancel_requested: true`; poll `status` again until the job
+  reaches a terminal state, then report that state and the cleanup result.
+- If the configuration or plugin set changes, confirm trust again before the
+  next `start`; the old confirmation is bound to the previous plan digest.
 
 Accept a result only when it is a verified local minimum with single-plugin
 results and a trial log. Treat these as undecided, not as a plugin finding:
@@ -68,9 +77,10 @@ released when the session closes. Report that cleanup when it matters.
 - Medians, not single samples.
 - Attribution with `unknown` kept separate.
 - Coverage limits and warnings.
-- For a bisect: verdict, single-plugin results, trial log, budget use and
-  whether the result is undecided.
-- Cleanup result.
+- For a bisect: `bisect_id`, verdict, single-plugin results, trial log, budget
+  use and whether the result is undecided.
+- Cleanup result for the bisect job and for the experiment, reported
+  separately.
 
 ## Limits
 

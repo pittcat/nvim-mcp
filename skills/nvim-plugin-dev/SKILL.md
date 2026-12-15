@@ -15,12 +15,15 @@ configuration rule.
 ## Workflow
 
 1. **Describe the plan.** Call `debug_sandbox` with `action: "plan"` and the
-   mode that matches the case:
-   - `minimal`: reproduce with almost no plugins;
-   - `user_config`: use a copy of the current configuration;
-   - `custom`: use `config_path` and/or `plugin_dirs`;
-   - `clean`: use an empty configuration;
-   - `bisect`: start a plugin-set comparison.
+   mode that matches the case. Required parameters depend on the mode:
+   - `minimal`: no extra parameters; reproduce with almost no plugins;
+   - `clean`: no extra parameters; use an empty configuration;
+   - `user_config`: `config_path` is required (a configuration directory or
+     init file);
+   - `custom`: `config_path` is required (the entry file) **and**
+     `plugin_dirs` must contain at least one local dependency directory;
+   - `bisect`: `plugins` holds the plugin set, and the configuration is
+     generated from it.
    The plan returns the entry points, risks, plugin list and `trust_digest`.
 2. **Confirm trust.** A mode that runs caller-supplied configuration
    (`user_config`, `custom`, `bisect`) requires `confirm_trusted: true`. The
@@ -36,9 +39,13 @@ configuration rule.
    and `assert`. Assertions use `eq`, `ne`, `gt`, `ge`, `lt`, `le`,
    `contains`, `truthy`, `falsy` and `exists`. The run stops at the first
    step that fails, times out or errors.
-5. **Compare before and after.** Keep the failing assertion and the passing
-   assertion from the same step list, with the same configuration and plugin
-   revision, so the difference is attributable to the change.
+5. **Compare before and after.** Keep the same input, configuration, steps
+   and expected assertion values. Only the plugin implementation changes
+   between the two runs, and the plugin revision must be recorded for both.
+   Changing the expected value between runs proves the assertion mechanics,
+   not the fix. Build the failing and passing experiments separately from the
+   same step list, then record the plugin version, the assertion result, the
+   working instance state and the cleanup result.
 6. **Clean up.** Call `debug_sandbox` with `action: "destroy"` and
    `experiment_id`, then confirm the instance is gone. Report the created
    owner and the cleanup result. If cleanup fails, give the remaining PID and

@@ -9,6 +9,20 @@ local function opt(value)
     return value
 end
 
+local function launch_options()
+    local options = { clean = false, listen = nil, startup_commands = 0 }
+    for index, arg in ipairs(vim.v.argv) do
+        if arg == "--clean" then
+            options.clean = true
+        elseif arg == "--listen" and vim.v.argv[index + 1] then
+            options.listen = vim.v.argv[index + 1]
+        elseif arg == "-c" or arg == "--cmd" then
+            options.startup_commands = options.startup_commands + 1
+        end
+    end
+    return options
+end
+
 local function environment()
     local version = vim.version()
     local win = vim.api.nvim_get_current_win()
@@ -19,22 +33,19 @@ local function environment()
         entry = nil
     end
     local entry_source = entry and "$MYVIMRC" or nil
-    local argv = {}
-    for _, arg in ipairs(vim.v.argv) do
-        table.insert(argv, arg)
-    end
     if not entry then
         -- $MYVIMRC is not set for every start-up; the launch arguments tell
         -- which entry was requested.
-        for index, arg in ipairs(argv) do
-            if arg == "-u" and argv[index + 1] then
-                entry = argv[index + 1]
+        for index, arg in ipairs(vim.v.argv) do
+            if arg == "-u" and vim.v.argv[index + 1] then
+                entry = vim.v.argv[index + 1]
                 entry_source = "vim.v.argv (-u)"
             elseif arg == "--clean" then
                 entry_source = "vim.v.argv (--clean)"
             end
         end
     end
+    local launch = launch_options()
 
     local data = {
         pid = vim.fn.getpid(),
@@ -50,7 +61,13 @@ local function environment()
             entry = entry,
             entry_known = entry ~= nil,
             entry_source = entry_source,
-            argv = argv,
+            -- The raw argv is not reported by default: it can contain
+            -- unrelated paths or sensitive values from start-up commands.
+            launch = {
+                clean = launch.clean,
+                listen = launch.listen ~= nil,
+                startup_commands = launch.startup_commands,
+            },
         },
         cwd = vim.fn.getcwd(),
         tabpage = vim.api.nvim_get_current_tabpage(),
@@ -78,7 +95,7 @@ local function environment()
             nvim_0_11 = vim.fn.has("nvim-0.11") == 1,
         },
         source = "observed",
-        basis = "vim.fn, vim.api and vim.v.argv of the target process",
+        basis = "vim.fn, vim.api and recognised start-up options of the target process",
     }
     return { data = data, warnings = warnings }
 end

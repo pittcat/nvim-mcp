@@ -14,19 +14,19 @@ Status labels:
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Lua rules, templates and contract | `python3 tests/skills_lua.py` | verified: 8 checks passed |
+| Lua rules, templates, CLI and contract | `python3 tests/skills_lua.py` | verified: 11 checks passed |
 | Manifest and list | `cargo test --test skills_catalog` | verified: 3 passed |
-| Help, dispatch and exit codes | `cargo test --test skills_cli` | verified: 11 passed |
+| Help, dispatch and exit codes | `cargo test --test skills_cli` | verified: 12 passed |
 | Install, preview and conflicts | `cargo test --test skills_install` | verified: 8 passed |
-| Private manifest unit tests | `cargo test --bin nvim-mcp skills::` | verified: 13 passed |
-| Package and offline install | `scripts/check-skills-package.sh` | verified: 15 package files, offline build and install passed |
-| Full regression suite | `./scripts/run-test.sh --no-fail-fast -- --show-output` with `HTTP_PROXY`/`HTTPS_PROXY` and lowercase variants unset | verified: 187 passed, 0 failed (152 lib, 13 binary, 3 catalog, 11 CLI, 8 install) |
+| Private manifest unit tests | `cargo test --bin nvim-mcp skills::` | verified: 18 passed |
+| Package and offline install | `scripts/check-skills-package.sh` | verified: 15 package files; the Cargo binary passed list/install checks with proxy variables pointed at a closed port and `CARGO_NET_OFFLINE=true`; the Nix binary was skipped |
+| Full regression suite | `./scripts/run-test.sh --no-fail-fast -- --show-output` with `HTTP_PROXY`/`HTTPS_PROXY` and lowercase variants unset | verified: 198 passed, 0 failed (153 lib, 22 binary, 3 catalog, 12 CLI, 8 install) |
 
-The full suite was first run with the environment's `HTTP_PROXY` set to
-`http://192.168.3.231:909`; eight existing HTTP integration tests then failed
-because that proxy redirected `127.0.0.1` traffic. Re-running with only the
-proxy variables unset made all tests pass, so the earlier failures are an
-environment artifact, not a regression.
+The full suite was first run with the environment's `HTTP_PROXY` pointing at an
+internal proxy; eight existing HTTP integration tests then failed because that
+proxy redirected `127.0.0.1` traffic. Re-running with only the proxy variables
+unset made all tests pass, so the earlier failures are an environment artifact,
+not a regression.
 
 The install tests cover spaces and Chinese characters in the target path,
 relative and absolute directories, duplicate names, byte-for-byte file
@@ -57,10 +57,10 @@ were removed after the run.
 | U3.2 | `debug_inspect_lsp` on a buffer without a client returned `attached: []`, `clients: []`, `definition.available: false` and the basis "no language server client is attached to this buffer". The command-missing and capability-absent branches were not exercised. |
 | U3.3 | `debug_inspect_plugin` for a missing name returned an empty plugin list with warnings that no plugin manager table was found, load state is unknown, and the name is absent. `debug_inspect_runtime` for a missing module returned `loaded: false`, no candidates and the runtimepath. |
 | U3.4 | `debug_trace` start returned a trace ID and `state: active`; get returned the retained page; stop returned `state: stopped`, `retained: true`; a later get returned the frozen page; clear returned `cleared: true`. No observer remained. |
-| U4.1 | `debug_reproduce_issue` with `1 + 1 == 3` returned `completed: false`, `failed_index: 0` and "expected three: eq did not hold: actual 2, expected 3". The same step with `== 2` returned `completed: true`. The live instance kept the same PID and buffer state. |
+| U4.1 | `debug_reproduce_issue` with `1 + 1 == 3` returned `completed: false`, `failed_index: 0` and "expected three: eq did not hold: actual 2, expected 3". Repeating the step with the expected value changed to 2 returned `completed: true`. This proves the assertion mechanism can fail and pass and that the live instance kept its PID and buffer state; it does not prove a plugin fix, because the input and expected value changed between runs. |
 | U4.2 | The custom plan reported `executes_user_code: true` and a `trust_digest`. `create` without `confirm_trusted` returned `confirmation_required` and left the experiment list empty; with confirmation it became ready. `destroy` returned `directory_removed: true`, `process_reaped: true` and an empty list. A forced timeout was not induced. |
 | U4.3 | `debug_profile` with two samples reported cold median `4.048 ms` and warm median `9.151 ms`, a `User`/`LiveCheck` callback count of 2 with mean `0.043 ms`, and Lua heap before/after per run. The LuaJIT sampler was unavailable, which the result listed under `not_covered`. |
-| U4.4 | A bisect with an always-false assertion ran four trials (the requested budget was raised to four) and ended `status: done` with `reason: empty_set_does_not_pass`, `status: inconclusive` and `candidates: null`; no single plugin was named. Cancel and an explicit budget-exhaustion reason were not exercised. |
+| U4.4 | A bisect with an always-false assertion ran four trials (the requested budget was raised to four) and ended `status: done` with `reason: empty_set_does_not_pass`, `status: inconclusive` and `candidates: null`; no single plugin was named. `debug_bisect_start` returns the `bisect_id` that `debug_bisect_status` and `debug_bisect_cancel` require; cancellation only acknowledges the request and must be polled to a terminal state. Cancellation and an explicit budget-exhaustion reason were not exercised. |
 
 ## Entry routing
 
@@ -78,11 +78,16 @@ neighboring intent.
 | `generate-safe-nvim-lua` | generate constrained Lua for `exec_lua` | repairing existing Lua (`rewrite-unsafe-nvim-lua`) |
 | `rewrite-unsafe-nvim-lua` | repair existing unsafe or deprecated Lua | fresh generation (`generate-safe-nvim-lua`) |
 
-The two Lua entries were copied from the installed skill directories without
-machine-specific paths, caches or design notes. Their JSON contracts,
-`templates.json` and `lint_rules.py` are unchanged apart from the added
-runtime-dependency section. The Python preflight needs Python 3; when it
-cannot run, the skill must not claim `lint_passed: true`.
+The two Lua entries were added to this repository by the maintainer in commit
+`8624d92` (`pittcat <pitt_wenchao@outlook.com>`) and are distributed under the
+repository `LICENSE` (Apache-2.0). `Cargo.toml` still declares
+`license = "MIT"`; that metadata disagrees with the `LICENSE` file and must be
+reconciled before publishing the crate. The JSON contracts were retained; the
+preflight scripts gained a stdin/path CLI and literal-encoding helpers, and
+`templates.json` now quotes interpolated text and highlight groups. The Python
+preflight needs Python 3; when it cannot run, the skill must not claim
+`lint_passed: true`. No machine-specific paths, caches or design notes are
+included.
 
 ## Plan scenario records
 
@@ -90,16 +95,19 @@ cannot run, the skill must not claim `lint_passed: true`.
 
 1. Current buffer name as input maps to `get_current_file`; the generated
    payload passes the documented JSON contract and the rule check.
-   **verified** by `tests/skills_lua.py` (`contract_examples`,
-   `templates_lint_clean`).
+   **verified** structurally by `tests/skills_lua.py` (`contract_examples`,
+   `templates_lint_clean`). These checks hard-code expected JSON and do not
+   prove what an agent produces at runtime; that remains **unverified**.
 2. A deprecated virtual-text call and a command execution are detected; the
    rewrite policy returns `need_probe` or `rejected` with an empty `code` for
    rejections. **verified** by `forbidden_patterns_blocked` and
    `contract_examples`.
 3. Missing capability information leads to the probe template, and missing
-   Python must not be reported as a passing check. The text rule and the clean
-   probe template are **verified**; the agent's runtime choice is not
-   machine-checkable here. **unverified** for agent behavior.
+   Python must not be reported as a passing check. The text rule, the clean
+   probe template, the stdin/path preflight CLI and unfilled-placeholder
+   blocking are **verified** by `tests/skills_lua.py`; the agent's runtime
+   choice is not machine-checkable here and stays **unverified** for agent
+   behavior.
 
 ### U2: connection and context
 
@@ -107,6 +115,9 @@ cannot run, the skill must not claim `lint_passed: true`.
    to compare are PID, working directory, buffer name and modified state.
    **verified** live: both targets were listed, the environments differed only
    in PID and `modified`, and only instance B returned its unsaved marker.
+   `debug_get_environment` returns a sanitized `config.launch` summary
+   (`clean`, `listen`, `startup_commands`) and no `argv`; **verified** by
+   `test_debug_get_environment_identifies_two_instances`.
 2. A stale connection must be rediscovered and re-verified, and a timed-out
    `exec_lua` must not be replayed. Stale detection, socket removal and
    `connection_lost` on reconnect were **verified** live. Automatic replay of
@@ -136,10 +147,14 @@ cannot run, the skill must not claim `lint_passed: true`.
 
 ### U4: plugin verification and performance
 
-1. The same steps before and after a fix report the failing and passing
-   assertions without changing the working instance. **verified** live: the
-   failing assertion reported `actual 2, expected 3`, the corrected step
-   passed, and the live instance kept its PID and buffer state.
+1. A failing assertion and a passing assertion are reported without changing
+   the working instance. **verified** live for the assertion mechanism: the
+   step reported `actual 2, expected 3`, then passed after the expected value
+   was changed to 2, and the live instance kept its PID and buffer state.
+   **unverified** for a real fix: a before/after comparison must keep the
+   input, environment, steps and expected values identical and replace only the
+   plugin implementation; the recorded run changed the expected value, so it
+   cannot prove a fix.
 2. An untrusted configuration stops at the plan; a timeout reports the
    cleanup result. Trust gating and destroy cleanup were **verified** live
    (`confirmation_required`, then `directory_removed` and `process_reaped`).
@@ -150,8 +165,10 @@ cannot run, the skill must not claim `lint_passed: true`.
    was unavailable and reported under `not_covered`.
 4. A bisect reports polling, cancellation, budget use and an undecided result
    without naming one plugin. The undecided result was **verified** live
-   (`inconclusive`, `empty_set_does_not_pass`, no candidate). Cancellation and
-   an explicit budget-exhaustion reason were **unverified**.
+   (`inconclusive`, `empty_set_does_not_pass`, no candidate). Status and
+   cancellation require the `bisect_id` returned by start, and a cancel result
+   only acknowledges the request, so the caller must keep polling that ID.
+   Cancellation and an explicit budget-exhaustion reason were **unverified**.
 
 ### U5-U7: distribution, install and help
 
@@ -159,46 +176,56 @@ cannot run, the skill must not claim `lint_passed: true`.
   entry. **verified** by `tests/skills_catalog.rs`.
 - Missing dependencies, duplicate target paths and name mismatches fail the
   manifest unit tests. **verified** by `src/skills/catalog.rs` tests.
-- No arguments, explicit connection, HTTP, version and mixed management
-  arguments are parsed and dispatched correctly. **verified** by
-  `tests/skills_cli.rs`.
+- No arguments, explicit connection, version and the management-command
+  dispatch are parsed correctly. **verified** by the unit tests in
+  `src/main.rs` and the `version` case in `tests/skills_cli.rs`. HTTP startup
+  is covered by the server integration tests, not by `tests/skills_cli.rs`;
+  the CLI file only checks that service arguments are rejected on management
+  commands.
 - Covers AE1. One conflicting file blocks the whole batch; `--force` replaces
   only the selected files and preserves extras. **verified** by
   `tests/skills_install.rs`.
 - A preview writes nothing, including `--force --dry-run`, and timestamps stay
   unchanged. **verified** by `tests/skills_install.rs`.
 - Top-level help, install help and `setup`/`setup --help` contain the
-  examples, are copyable and exit successfully. **verified** by
-  `tests/skills_cli.rs`.
+  examples and exit successfully. Extracted commands are split with a
+  quote-aware tokenizer, and the install examples are executed in an isolated
+  `HOME`/`XDG_CONFIG_HOME`; a sentinel client config is checked for unchanged
+  content and mtime. **verified** by `tests/skills_cli.rs`.
 - Covers AE2. The help explains the empty-connection path from registration
   to manual connect and a buffer read. **verified** as text coverage; the
   live client path is recorded under U8.
-- Extracted help commands parse, and management commands do not create client
-  configuration. **verified** by `tests/skills_cli.rs`.
+- Management commands (`list`, `setup`, `install`) do not create or modify
+  client configuration, including when an explicit `--log-level` is present.
+  **verified** by `tests/skills_cli.rs` with a pre-seeded config sentinel.
 
 ### U8: package and real clients
 
 1. The published crate contains every skill file; the binary built from the
    crate with `--offline` lists and installs eight entries, runs the installed
    Lua rules and handles a conflict. **verified** by
-   `scripts/check-skills-package.sh`: 15 required files were listed, the
-   release build from the extracted crate succeeded with `--offline`, the
-   clean-directory install produced eight entries, the installed
-   `tests/skills_lua.py` run passed 8 checks, the reinstall reported
-   `0 create`, and the forced reinstall restored a modified file. The Nix
-   build was skipped because `nix` is not installed here, so it remains
-   **unverified**. `flake.nix` uses `src = ./.;` without a file filter, so it
-   needs no change; because `skills/` and `tests/` are not yet tracked by git,
-   a flake build will only include them after they are committed.
+   `scripts/check-skills-package.sh` for the Cargo binary: 15 required files
+   were listed, the release build from the extracted crate succeeded with
+   `--offline`, and the install checks ran with proxy variables pointed at a
+   closed port and `CARGO_NET_OFFLINE=true`. The clean-directory install
+   produced eight entries, the installed `tests/skills_lua.py` run passed 11
+   checks, the reinstall reported `0 create`, and the forced reinstall
+   restored a modified file. The same `check_binary` function runs for the Nix
+   artifact, but `nix` is not installed here, so the Nix binary remains
+   **unverified** and the script reports the skip separately. `flake.nix` uses
+   `src = ./.;` without a file filter, so it includes `skills/` and `tests/`
+   once they are tracked; they are tracked as of `8624d92`.
 2. Covers F1 and AE2. A client registration plus a read-only query against
    one project. Both shipped registration examples were run against isolated
    client configs (`HOME` and `XDG_CONFIG_HOME` pointed at a temporary
    directory). Codex listed the server with `command: nvim-mcp`,
    `args: --connect auto`; Claude Code stored the same command and reported
    `Status: ✔ Connected` once the repository binary was on `PATH`, with no
-   Neovim running. This **records** registration and the empty-connection
-   handshake. The model-driven read-only query itself was not executed, so it
-   remains **unverified**.
+   Neovim running. The clients were `codex-cli 0.177.4` and `Claude Code
+   2.1.347`. This **records** registration and the empty-connection handshake
+   only. The model-driven read-only query, its selected entry, tool trace,
+   target PID, unsaved marker and cleanup result were not recorded, so they
+   remain **unverified**.
 3. Covers F2 and AE1. Updating a modified installation and reinstalling.
    **verified** by `tests/skills_install.rs`.
 4. Covers F3 and AE3. One positive and one neighboring intent per entry, with
@@ -216,9 +243,9 @@ cannot run, the skill must not claim `lint_passed: true`.
   `markdownlint-cli2` 0.18.1 was run directly on the two new documents; with
   MD013 disabled it reported 0 errors. The default MD013 line-length rule
   flags long table rows, which the existing repository documents also exceed.
-- The full suite needs the localhost proxy to be neutralized here: the shell
-  exports `HTTP_PROXY=http://192.168.3.231:909` (and HTTPS/lowercase
-  equivalents), which breaks HTTP integration tests that target `127.0.0.1`.
+- The full suite needs the environment proxy to be neutralized here: the shell
+  exports `HTTP_PROXY`/`HTTPS_PROXY` (and lowercase variants) pointing at an
+  internal proxy, which breaks HTTP integration tests that target `127.0.0.1`.
 - `codex` and `claude` executables exist. Their registration commands were run
   in isolated temporary configs, but no isolated account or model session was
   configured, so the model-driven read-only query was not run end to end.

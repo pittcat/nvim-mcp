@@ -64,11 +64,9 @@ fn help_commands_are_parseable() {
         if !line.starts_with("nvim-mcp ") {
             continue;
         }
-        let mut args: Vec<String> = line
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_string)
-            .collect();
+        let mut args = split_command(line);
+        assert_eq!(args.first().map(String::as_str), Some("nvim-mcp"));
+        args.remove(0);
         args.push("--help".to_string());
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let parsed = run(&borrowed, temp.path());
@@ -80,6 +78,81 @@ fn help_commands_are_parseable() {
         commands += 1;
     }
     assert!(commands >= 3, "no nvim-mcp commands found in help");
+}
+
+fn split_command(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for character in line.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            character if character.is_whitespace() && !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            character => {
+                current.push(character);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+#[test]
+fn help_install_examples_run_in_an_isolated_home() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let sentinel = home.join(".codex");
+    fs::create_dir(&sentinel).unwrap();
+    let sentinel_file = sentinel.join("config.toml");
+    fs::write(&sentinel_file, "keep\n").unwrap();
+    let before = fs::metadata(&sentinel_file).unwrap().modified().unwrap();
+
+    let help = run(&["--help"], &home);
+    assert_success(&help);
+    let text = stdout(&help);
+    let mut installs = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("nvim-mcp skills install ") {
+            continue;
+        }
+        let expanded = line.replace("$HOME", &home.to_string_lossy());
+        let mut args = split_command(&expanded);
+        assert_eq!(args.first().map(String::as_str), Some("nvim-mcp"));
+        args.remove(0);
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run(&borrowed, &home);
+        assert_success(&output);
+        installs += 1;
+    }
+    assert!(installs >= 2, "no install examples in help");
+    assert!(
+        home.join(".agents")
+            .join("skills")
+            .join("nvim-context")
+            .join("SKILL.md")
+            .is_file()
+    );
+    assert!(!home.join(".claude").exists(), "dry run wrote to .claude");
+    assert_eq!(fs::read_to_string(&sentinel_file).unwrap(), "keep\n");
+    assert_eq!(
+        fs::metadata(&sentinel_file).unwrap().modified().unwrap(),
+        before,
+        "an install example touched client configuration"
+    );
 }
 
 #[test]
@@ -121,6 +194,8 @@ fn management_commands_reject_service_arguments() {
         vec!["--connect", "auto", "setup"],
         vec!["--log-file", "x.log", "skills", "list"],
         vec!["--http-host", "0.0.0.0", "setup"],
+        vec!["--log-level", "debug", "skills", "list"],
+        vec!["--log-level", "warn", "setup"],
     ] {
         let output = run(&args, temp.path());
         assert!(!output.status.success(), "accepted: {args:?}");
@@ -130,6 +205,38 @@ fn management_commands_reject_service_arguments() {
             stderr(&output)
         );
         assert!(stdout(&output).is_empty());
+    }
+
+    let target = temp.path().join("blocked");
+    let target_str = target.to_string_lossy().into_owned();
+    for args in [
+        vec![
+            "--log-level",
+            "warn",
+            "skills",
+            "install",
+            "--dir",
+            target_str.as_str(),
+        ],
+        vec![
+            "--log-level",
+            "debug",
+            "skills",
+            "install",
+            "--dir",
+            target_str.as_str(),
+            "--dry-run",
+        ],
+    ] {
+        let output = run(&args, temp.path());
+        assert!(!output.status.success(), "accepted: {args:?}");
+        assert!(
+            stderr(&output).contains("cannot be used with a management subcommand"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty());
+        assert!(!target.exists(), "install ran despite {}", args.join(" "));
     }
 }
 
@@ -206,17 +313,35 @@ fn management_commands_do_not_create_client_configuration() {
     let temp = tempfile::TempDir::new().unwrap();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
+    let codex = home.join(".codex");
+    fs::create_dir(&codex).unwrap();
+    let sentinel = codex.join("config.toml");
+    fs::write(&sentinel, "keep\n").unwrap();
+    let before = fs::metadata(&sentinel).unwrap().modified().unwrap();
+
     for args in [vec!["skills", "list"], vec!["setup"]] {
         assert_success(&run(&args, &home));
     }
+    let target = temp.path().join("installed");
+    assert_success(&run(
+        &["skills", "install", "--dir", target.to_str().unwrap()],
+        &home,
+    ));
+
     for path in [
-        home.join(".codex"),
         home.join(".claude"),
         home.join(".claude.json"),
         home.join(".config"),
     ] {
         assert!(!path.exists(), "created client config {}", path.display());
     }
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep\n");
+    assert_eq!(
+        fs::metadata(&sentinel).unwrap().modified().unwrap(),
+        before,
+        "a management command touched client configuration"
+    );
+    assert!(target.join("nvim-mcp").join("SKILL.md").is_file());
 }
 
 #[test]

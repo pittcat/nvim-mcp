@@ -326,9 +326,17 @@ Before returning:
 Python 3 and only the standard library. The skill itself is text; it never
 executes Lua or touches the Neovim instance.
 
-- Run the preflight with `python3 lint_rules.py` (import
-  `lint_generated_lua` or `detect_unsafe_patterns`) before reporting
-  `preflight.lint_passed: true`.
+- Run the preflight as a CLI. It reads code from standard input and prints a
+  JSON object that also lists the detected `issues`; a non-zero exit status
+  means the code failed:
+
+  ```bash
+  printf '%s' "$CODE" | python3 lint_rules.py
+  python3 lint_rules.py candidate.lua
+  ```
+
+  Report `preflight.lint_passed: true` only when the printed JSON has
+  `"ok": true`.
 - If Python 3 or the file is unavailable, do not claim a passing check.
   Report `status: "rejected"`, `preflight.lint_passed: false` and add
   `"lint dependency missing"` to `preflight.blocked_patterns`. Rewriting

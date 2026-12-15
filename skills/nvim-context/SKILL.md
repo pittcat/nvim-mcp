@@ -33,26 +33,79 @@ the read-only default and the resource fallback.
    `start` is 0-based and inclusive; `end` is 0-based and exclusive; `-1`
    means end of buffer. Prefer the buffer ID over a path so the read reflects
    unsaved content. Only fall back to a path when the buffer is not open.
-4. **Read the selection.** Selection marks are not part of every read tool.
-   When the user asks about a visual selection, read the marks with a
-   constrained `exec_lua` snippet and state the coordinate convention:
+4. **Read the selection.** `read` takes line ranges, not editor selection
+   marks. Read the *active* selection from the current anchor and cursor, not
+   from the historical `'<` and `'>` marks, which may belong to an earlier
+   selection or another client:
 
    ```lua
-   local start = vim.fn.getpos("'<")
-   local finish = vim.fn.getpos("'>")
+   local mode = vim.api.nvim_get_mode().mode
+   if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
+     return {
+       active = false,
+       range_known = false,
+       reason = "no active visual selection; historical '< and '> marks are not used",
+     }
+   end
+   local anchor = vim.fn.getpos("v")
+   local cursor = vim.fn.getpos(".")
+   local first, last = anchor, cursor
+   if first[2] > last[2] or (first[2] == last[2] and first[3] > last[3]) then
+     first, last = last, first
+   end
+   local selection_mode = "charwise"
+   if mode == "V" then
+     selection_mode = "linewise"
+   elseif mode == "\22" then
+     selection_mode = "blockwise"
+   end
+   local start_line = first[2] - 1
+   local start_col
+   local end_col
+   local columns_known = true
+   if selection_mode == "linewise" then
+     start_col = 0
+     end_col = -1
+   elseif selection_mode == "blockwise" then
+     start_col = nil
+     end_col = nil
+     columns_known = false
+   else
+     start_col = first[3] - 1
+     local line = vim.fn.getline(last[2])
+     local char_index = vim.fn.charidx(line, last[3] - 1)
+     if char_index >= 0 then
+       end_col = vim.fn.byteidx(line, char_index + 1)
+     else
+       end_col = last[3] - 1
+     end
+   end
+   local text = nil
+   if vim.fn.exists("*getregion") == 1 then
+     text = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode })
+   end
    return {
-     start_line = start[2] - 1,
-     start_col = start[3] - 1,
-     end_line = finish[2] - 1,
-     end_col = finish[3],
+     active = true,
+     selection_mode = selection_mode,
+     start_line = start_line,
+     start_col = start_col,
+     end_line = last[2],
+     end_col = end_col,
+     columns_known = columns_known,
+     text = text,
    }
    ```
 
-   `getpos` returns 1-based line and byte column values; the returned values
-   above are converted to the zero-based, half-open convention used by
-   `read`. Column values are byte offsets, not display cells. If the marks are
-   not set, or the selection was made in another client, report the range as
-   unknown instead of guessing.
+   `getpos` returns 1-based line and byte columns. `start_line` and `start_col`
+   are zero-based; `end_line` is already the zero-based *exclusive* upper
+   bound, so a single selected line 1 gives `start_line = 0` and
+   `end_line = 1`. `end_col` is an exclusive byte offset computed on a
+   character boundary, so a single `中` gives `end_col = 3`, not `1`.
+   For linewise selections the whole lines are covered (`end_col = -1`).
+   For blockwise selections `columns_known` is false: `read` cannot express
+   block columns, so quote from `text` and report the line range only.
+   When no visual selection is active, report the range as unknown instead of
+   using stale marks.
 5. **Report precisely.** Name the buffer (ID, name, modified state), the exact
    line range, and whether the content is saved or modified. Quote only the
    lines needed for the explanation.

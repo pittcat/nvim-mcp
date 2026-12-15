@@ -8,5 +8,5 @@
   "list_bufs": "return vim.api.nvim_list_bufs()",
   "get_stdpath": "return vim.fn.stdpath(\"{key}\")",
   "probe_capabilities": "return { version = vim.version(), has_set_extmark = vim.api.nvim_buf_set_extmark ~= nil, has_buf_get_lines = vim.api.nvim_buf_get_lines ~= nil, has_buf_get_name = vim.api.nvim_buf_get_name ~= nil, current_buf = vim.api.nvim_get_current_buf(), current_win = vim.api.nvim_get_current_win() }",
-  "set_extmark_virt_text": "local ns = vim.api.nvim_create_namespace(\"nvim-mcp\")\nreturn vim.api.nvim_buf_set_extmark(0, ns, {line}, 0, { virt_text = {{\"{text}\", \"{hl_group}\"}} })"
+  "set_extmark_virt_text": "local ns = vim.api.nvim_create_namespace(\"nvim-mcp\")\nreturn vim.api.nvim_buf_set_extmark(0, ns, {line}, 0, { virt_text = {{ {text_literal}, {hl_group_literal} }} })"
 }
