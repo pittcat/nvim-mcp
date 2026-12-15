@@ -1895,7 +1895,6 @@ async fn test_sandbox_ttl_list_remaining_renew_and_expire() -> TestResult {
     Ok(())
 }
 
-
 // =============================================================================
 // U2: plugin loading and controlled reload
 // =============================================================================
@@ -2197,7 +2196,6 @@ async fn test_reload_reports_errors_clears_modules_and_replays_setup() -> TestRe
     Ok(())
 }
 
-
 // =============================================================================
 // U3: test runner and output budget
 // =============================================================================
@@ -2487,7 +2485,6 @@ end
     Ok(())
 }
 
-
 // =============================================================================
 // U4: input simulation and observability
 // =============================================================================
@@ -2718,3 +2715,86 @@ async fn test_complete_extmarks_statusline_and_screen_probes() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_plugin_fix_loop_with_failing_tests_and_repeatability() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let dirs_before = private_dirs()?;
+    let spec_dir = token_dir("fix-loop");
+    let spec_file = spec_dir.path().join("fixable_spec.lua");
+    std::fs::write(
+        &spec_file,
+        r#"
+describe("plugin fix loop", function()
+    it("reports the fixed version", function()
+        eq(require("plugin_dev").version, "v2")
+    end)
+end)
+"#,
+    )?;
+
+    for round in 0..3 {
+        let plugin = copy_fixture_plugin("debug/plugins/plugin-dev", &format!("fix-loop-{round}"))?;
+        let created = create(
+            &service,
+            json!({
+                "mode": "custom",
+                "plugin_dirs": [plugin, fixture("debug/plugins/test-fixture")],
+                "plugin_source": "link",
+                "files": [spec_file],
+                "confirm_trusted": true
+            }),
+        )
+        .await?;
+        let id = created["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Failing baseline: structured failure name and output snippet.
+        let baseline = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "runner": "plenary", "file": "fixable_spec.lua" }),
+        )
+        .await?;
+        assert_eq!(baseline["data"]["counts"]["fail"], json!(1), "{baseline}");
+        assert_eq!(
+            baseline["data"]["failure_names"],
+            json!(["reports the fixed version"])
+        );
+        assert!(
+            baseline["data"]["failures"][0]["output"]
+                .as_str()
+                .unwrap()
+                .contains("v1")
+        );
+
+        // Fix the linked source, reload, re-run the same test file.
+        let lua_file = plugin.join("lua/plugin_dev/init.lua");
+        let original = std::fs::read_to_string(&lua_file)?;
+        std::fs::write(&lua_file, original.replace("\"v1\"", "\"v2\""))?;
+        let reload_step = run(&service, &id, json!([{ "type": "reload" }])).await?;
+        assert_eq!(step_status(&reload_step["data"]["run"], 0), "ok");
+        let fixed = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "runner": "plenary", "file": "fixable_spec.lua" }),
+        )
+        .await?;
+        assert_eq!(fixed["data"]["counts"]["pass"], json!(1), "{fixed}");
+        assert_eq!(fixed["data"]["counts"]["fail"], json!(0));
+        assert_eq!(fixed["data"]["status"], json!("passed"));
+
+        destroy(&service, &id).await?;
+        let _ = std::fs::remove_dir_all(&plugin);
+    }
+
+    // Repeatable runs leave no live experiments, processes or private dirs.
+    let listed = list_experiments(&service).await?;
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(private_dirs()? <= dirs_before, "private directories leaked");
+    service.cancel().await?;
+    Ok(())
+}
