@@ -18,13 +18,33 @@ pub fn init_logging(
 
     match log_path {
         Some(path) => {
-            // Ensure parent directory exists
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            // Ensure parent directory exists.
+            if let Some(parent) = parent {
+                fs::create_dir_all(parent).map_err(|error| {
+                    std::io::Error::other(format!(
+                        "cannot create log directory {}: {error}",
+                        parent.display()
+                    ))
+                })?;
             }
+            // Open eagerly so an unwritable path fails with a clear error
+            // before the server starts instead of dropping logs later.
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| {
+                    std::io::Error::other(format!(
+                        "cannot open log file {}: {error}",
+                        path.display()
+                    ))
+                })?;
 
             let file_appender = tracing_appender::rolling::never(
-                path.parent().unwrap_or_else(|| Path::new(".")),
+                parent.unwrap_or_else(|| Path::new(".")),
                 path.file_name()
                     .unwrap_or_else(|| std::ffi::OsStr::new("nvim-mcp.log")),
             );
@@ -37,8 +57,8 @@ pub fn init_logging(
             Ok(Some(guard))
         }
         None => {
-            // Default: log to stderr
-            let fmt_layer = layer().with_ansi(true);
+            // Default: diagnostics go to stderr; stdout carries only protocol.
+            let fmt_layer = layer().with_ansi(true).with_writer(std::io::stderr);
 
             Registry::default().with(env_filter).with(fmt_layer).init();
 

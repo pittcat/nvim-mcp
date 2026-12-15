@@ -278,9 +278,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Initialize logging only for HTTP server mode (not stdio mode)
-    // In stdio mode, logs would interfere with the MCP protocol on stdin/stdout
-    let _guard = if cli.http_port.is_some() {
+    // HTTP mode always initializes logging (stderr by default, or the
+    // requested file). Stdio mode initializes logging only when a log file is
+    // requested, and keeps stdout reserved for MCP protocol frames. The guard
+    // stays alive until `run` returns so file writes are flushed on exit.
+    let _guard = if cli.http_port.is_some() || cli.log_file.is_some() {
         init_logging(cli.log_file.as_ref(), cli.effective_log_level())?
     } else {
         None
