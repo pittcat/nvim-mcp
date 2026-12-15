@@ -2487,3 +2487,234 @@ end
     Ok(())
 }
 
+
+// =============================================================================
+// U4: input simulation and observability
+// =============================================================================
+
+async fn interactive_experiment(
+    service: &Mcp,
+    _token: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let created = create(
+        service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/interactive")],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["status"], json!("ready"), "{created}");
+    Ok(created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_keys_open_float_and_assertions_report_actual_values() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let id = interactive_experiment(&service, "interactive-float").await?;
+
+    let passed = run(
+        &service,
+        &id,
+        json!([
+            { "type": "keys", "keys": "<CR>" },
+            { "type": "assert", "query": { "probe": "window" }, "path": "relative", "op": "eq", "value": "editor" },
+            { "type": "assert", "query": { "probe": "window" }, "path": "anchor", "op": "eq", "value": "NW" },
+            { "type": "assert", "query": { "probe": "window" }, "path": "first_line", "op": "eq", "value": "hello float" }
+        ]),
+    )
+    .await?;
+    let report = &passed["data"]["run"];
+    assert_eq!(report["completed"], json!(true), "{passed}");
+    assert_eq!(report["steps"][0]["result"]["mode"], json!("input"));
+    assert_eq!(report["steps"][0]["result"]["sent"], json!("<CR>"));
+
+    // A mismatch reports the actual value, not only a generic failure.
+    let mismatched = run(
+        &service,
+        &id,
+        json!([
+            { "type": "keys", "keys": "<CR>" },
+            { "type": "assert", "query": { "probe": "window" }, "path": "first_line", "op": "eq", "value": "expected other text" }
+        ]),
+    )
+    .await?;
+    let report = &mismatched["data"]["run"];
+    assert_eq!(step_status(report, 1), "failed");
+    assert_eq!(report["steps"][1]["result"]["actual"], json!("hello float"));
+    assert!(
+        report["steps"][1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hello float")
+    );
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_keys_insert_normal_and_invalid_key_sequence() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let id = interactive_experiment(&service, "interactive-keys").await?;
+
+    let result = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {''}); return true" },
+            { "type": "keys", "mode": "insert", "keys": "hello" },
+            { "type": "assert", "lua": "vim.api.nvim_get_current_line()", "op": "eq", "value": "hello" },
+            { "type": "assert", "lua": "vim.api.nvim_win_get_cursor(0)[2]", "op": "eq", "value": 4 },
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {''}); return true" },
+            { "type": "keys", "mode": "normal", "keys": "ihello<Esc>" },
+            { "type": "assert", "lua": "vim.api.nvim_get_current_line()", "op": "eq", "value": "hello" },
+            { "type": "assert", "lua": "vim.api.nvim_win_get_cursor(0)[2]", "op": "eq", "value": 4 }
+        ]),
+    )
+    .await?;
+    assert_eq!(result["data"]["run"]["completed"], json!(true), "{result}");
+    assert_eq!(
+        result["data"]["run"]["steps"][1]["result"]["sent"],
+        json!("ihello<Esc>")
+    );
+    assert_eq!(
+        result["data"]["run"]["steps"][5]["result"]["sent"],
+        json!("ihello<Esc>")
+    );
+
+    let invalid = run(
+        &service,
+        &id,
+        json!([
+            { "type": "keys", "keys": "<Nope>" },
+            { "type": "lua", "code": "vim.g.after_invalid = true; return true" }
+        ]),
+    )
+    .await?;
+    let report = &invalid["data"]["run"];
+    assert_eq!(report["completed"], json!(false));
+    assert_eq!(report["failed_index"], json!(0));
+    assert_eq!(step_status(report, 0), "error");
+    assert_eq!(report["steps"].as_array().unwrap().len(), 1);
+    let message = report["steps"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("<Nope>") && message.contains("<Nope>"),
+        "{message}"
+    );
+    let check = run(
+        &service,
+        &id,
+        json!([{ "type": "lua", "code": "return vim.g.after_invalid == nil" }]),
+    )
+    .await?;
+    assert_eq!(
+        check["data"]["run"]["steps"][0]["result"]["returned"],
+        json!(true)
+    );
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_complete_extmarks_statusline_and_screen_probes() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let id = interactive_experiment(&service, "interactive-observe").await?;
+
+    let complete = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'pr'}); vim.opt.completeopt = {'menuone', 'menu', 'noselect'}; return true" },
+            { "type": "keys", "keys": "i" },
+            { "type": "lua", "code": "vim.fn.complete(2, {'print', 'printf'}); return true" },
+            { "type": "assert", "query": { "probe": "complete" }, "path": "item_count", "op": "eq", "value": 2 },
+            { "type": "assert", "query": { "probe": "complete" }, "path": "items.0.word", "op": "eq", "value": "print" },
+            { "type": "assert", "query": { "probe": "complete" }, "path": "pum_visible", "op": "truthy" },
+            { "type": "assert", "query": { "probe": "complete" }, "path": "mode_contains_ic", "op": "truthy" },
+            { "type": "keys", "keys": "<Esc>" },
+            { "type": "assert", "query": { "probe": "complete" }, "path": "mode_contains_ic", "op": "falsy" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        complete["data"]["run"]["completed"],
+        json!(true),
+        "{complete}"
+    );
+
+    let extmarks = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "require('interactive').add_virtual_text('virt-test', 15); return true" },
+            { "type": "assert", "query": { "probe": "extmarks" }, "path": "extmarks.0.has_virt_text", "op": "truthy" },
+            { "type": "assert", "query": { "probe": "extmarks" }, "path": "extmarks.0.virt_text.0.0", "op": "eq", "value": "virt-test" },
+            { "type": "assert", "query": { "probe": "extmarks" }, "path": "extmarks.0.priority", "op": "eq", "value": 15 },
+            { "type": "lua", "code": "vim.api.nvim_buf_clear_namespace(0, -1, 0, -1); require('interactive').add_plain_mark(); return true" },
+            { "type": "assert", "query": { "probe": "extmarks" }, "path": "extmarks.0.has_virt_text", "op": "falsy" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        extmarks["data"]["run"]["completed"],
+        json!(true),
+        "{extmarks}"
+    );
+
+    let statusline = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.g.sl_value = 'READY'; vim.o.statusline = [[%{get(g:, 'sl_value', 'missing')}]]; return true" },
+            { "type": "assert", "query": { "probe": "statusline", "params": { "expression": "%{get(g:, 'sl_value', 'missing')}" } }, "path": "str", "op": "eq", "value": "READY" },
+            { "type": "assert", "query": { "probe": "statusline" }, "path": "str", "op": "eq", "value": "READY" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        statusline["data"]["run"]["completed"],
+        json!(true),
+        "{statusline}"
+    );
+
+    let screen = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'SCREEN-TEXT', 'second'}); return true" },
+            { "type": "screen", "width": 50, "height": 10 }
+        ]),
+    )
+    .await?;
+    let report = &screen["data"]["run"];
+    assert_eq!(step_status(report, 1), "ok", "{screen}");
+    let lines = report["steps"][1]["result"]["lines"]
+        .as_array()
+        .expect("screen lines");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("SCREEN-TEXT")),
+        "{lines:?}"
+    );
+    assert_eq!(report["steps"][1]["result"]["width"], json!(50));
+    assert_eq!(report["steps"][1]["result"]["height"], json!(10));
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+

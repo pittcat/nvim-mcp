@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::sandbox::{Sandbox, SandboxError, SandboxSpec};
 use super::tests::{TestRunner, run_tests};
 use super::{
-    LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RELOAD, LUA_RUNTIME,
-    bound_records, now_rfc3339, page_size,
+    LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_OBSERVE, LUA_RELOAD,
+    LUA_RUNTIME, bound_records, now_rfc3339, page_size,
 };
 
 /// Default deadline for one step.
@@ -41,6 +41,30 @@ pub struct ReloadParams {
     pub module_prefixes: Vec<String>,
     #[serde(default)]
     pub setup: Option<ReloadSetup>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyInputMode {
+    /// Raw key sequence passed to `nvim_input` (default)
+    #[default]
+    Input,
+    /// Keys run as `:normal! <keys>`
+    Normal,
+    /// Text inserted in insert mode (`i` ... `<Esc>`)
+    Insert,
+}
+
+impl KeyInputMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyInputMode::Input => "input",
+            KeyInputMode::Normal => "normal",
+            KeyInputMode::Insert => "insert",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -82,6 +106,12 @@ pub enum Step {
         #[serde(default)]
         setup: Option<ReloadSetup>,
     },
+    /// Simulate key input (`input` via nvim_input, `normal`, or `insert`).
+    Keys {
+        keys: String,
+        #[serde(default)]
+        mode: KeyInputMode,
+    },
     /// Run a test suite in a separate child process (R10-R12).
     Tests {
         #[serde(default)]
@@ -93,6 +123,13 @@ pub enum Step {
         cursor: Option<usize>,
         #[serde(default)]
         limit: Option<usize>,
+    },
+    /// Take a screen grid snapshot (optional Tier 2, requires U4 probe).
+    Screen {
+        #[serde(default)]
+        width: Option<u16>,
+        #[serde(default)]
+        height: Option<u16>,
     },
     /// Compare a probe result or a Lua expression with an expected value.
     Assert {
@@ -240,7 +277,9 @@ fn step_kind(step: &Step) -> &'static str {
         Step::Wait { .. } => "wait",
         Step::Query { .. } => "query",
         Step::Reload { .. } => "reload",
+        Step::Keys { .. } => "keys",
         Step::Tests { .. } => "tests",
+        Step::Screen { .. } => "screen",
         Step::Assert { .. } => "assert",
     }
 }
@@ -323,9 +362,151 @@ local output = vim.api.nvim_exec2("messages", { output = true }).output or ""
 return { data = { text = output } }
 "#;
 
+const KEYS_LUA: &str = r#"
+local params = vim.json.decode(...)
+local mode = params.mode or "input"
+local keys = params.keys or ""
+if keys == "" then
+    return { error = { code = "invalid_keys", message = "keys must not be empty" } }
+end
+if mode == "input" then
+    local ok, err = pcall(vim.api.nvim_input, keys)
+    if not ok then
+        return { error = { code = "invalid_keys", message = tostring(err) } }
+    end
+    vim.wait(0)
+    return { data = { mode = "input", keys = keys, sent = keys } }
+elseif mode == "normal" then
+    local termcodes = vim.api.nvim_replace_termcodes(keys, true, false, true)
+    local ok, err = pcall(vim.cmd, "normal! " .. termcodes)
+    if not ok then
+        return { error = { code = "invalid_keys", message = tostring(err) } }
+    end
+    vim.wait(0)
+    return { data = { mode = "normal", keys = keys, sent = keys, command = "normal! " .. keys } }
+elseif mode == "insert" then
+    local escaped = keys:gsub("<", "<lt>")
+    local seq = "i" .. escaped .. "<Esc>"
+    local ok, err = pcall(vim.api.nvim_input, seq)
+    if not ok then
+        return { error = { code = "invalid_keys", message = tostring(err) } }
+    end
+    vim.wait(0)
+    return { data = { mode = "insert", keys = keys, sent = seq } }
+end
+return { error = { code = "invalid_keys", message = "unknown key mode: " .. tostring(mode) } }
+"#;
+
 /// Timeout for one controlled reload call.
 pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn is_key_base(name: &str) -> bool {
+    matches!(
+        name,
+        "CR" | "Enter"
+            | "Return"
+            | "Esc"
+            | "Escape"
+            | "Tab"
+            | "BS"
+            | "Backspace"
+            | "Del"
+            | "Delete"
+            | "Space"
+            | "Bar"
+            | "Bslash"
+            | "lt"
+            | "gt"
+            | "Nop"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Insert"
+            | "Help"
+            | "Undo"
+            | "CSI"
+            | "x"
+            | "X"
+            | "NL"
+            | "FF"
+            | "Plug"
+            | "Cmd"
+            | "ScriptCmd"
+            | "Leader"
+            | "LocalLeader"
+            | "M"
+            | "A"
+            | "C"
+            | "S"
+    ) || (name.len() >= 2
+        && (name.starts_with('F') || name.starts_with('f'))
+        && name[1..].chars().all(|c| c.is_ascii_digit())
+        && name[1..]
+            .parse::<u32>()
+            .map(|n| (1..=37).contains(&n))
+            .unwrap_or(false))
+}
+
+fn valid_key_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut rest = token;
+    loop {
+        if let Some(prefix) = rest.strip_prefix("C-").or_else(|| rest.strip_prefix("c-")) {
+            rest = prefix;
+        } else if let Some(prefix) = rest.strip_prefix("A-").or_else(|| rest.strip_prefix("a-")) {
+            rest = prefix;
+        } else if let Some(prefix) = rest.strip_prefix("M-").or_else(|| rest.strip_prefix("m-")) {
+            rest = prefix;
+        } else if let Some(prefix) = rest.strip_prefix("S-").or_else(|| rest.strip_prefix("s-")) {
+            rest = prefix;
+        } else if let Some(prefix) = rest.strip_prefix("D-").or_else(|| rest.strip_prefix("d-")) {
+            rest = prefix;
+        } else if let Some(prefix) = rest.strip_prefix("T-").or_else(|| rest.strip_prefix("t-")) {
+            rest = prefix;
+        } else {
+            break;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+    }
+    if rest.chars().count() == 1 {
+        return true;
+    }
+    is_key_base(rest)
+}
+
+/// Reject unknown `<...>` key names instead of letting `nvim_input` silently
+/// type them as literal text (R14).
+pub fn validate_keys(keys: &str) -> Result<(), String> {
+    if keys.is_empty() {
+        return Err("keys must not be empty".to_string());
+    }
+    let mut rest = keys;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let token = &after[..end];
+        if !token.is_empty() && !valid_key_token(token) {
+            return Err(format!(
+                "invalid key name '<{token}>' in key sequence '{keys}'"
+            ));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
+/// Probes that a `query` step or an assertion can run.
 pub fn probe_source(probe: &str) -> Option<(&'static str, &'static str)> {
     Some(match probe {
         "keymap" => (LUA_CONFIG, "keymap"),
@@ -339,6 +520,10 @@ pub fn probe_source(probe: &str) -> Option<(&'static str, &'static str)> {
         "highlight" => (LUA_HIGHLIGHTS, "highlight"),
         "messages" => (LUA_ENVIRONMENT, "messages"),
         "environment" => (LUA_ENVIRONMENT, "environment"),
+        "window" => (LUA_OBSERVE, "window"),
+        "complete" => (LUA_OBSERVE, "complete"),
+        "extmarks" => (LUA_OBSERVE, "extmarks"),
+        "statusline" => (LUA_OBSERVE, "statusline"),
         _ => return None,
     })
 }
@@ -543,6 +728,221 @@ pub async fn reload_sandbox(sandbox: &Sandbox, params: &ReloadParams) -> Result<
     probe_data(value).map_err(|(_, message)| message)
 }
 
+fn rmpv_string(value: &rmpv::Value) -> Option<String> {
+    match value {
+        rmpv::Value::String(text) => text.as_str().map(str::to_string),
+        rmpv::Value::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    }
+}
+
+fn collect_redraw_events(args: &[rmpv::Value]) -> Vec<Vec<rmpv::Value>> {
+    let mut events = Vec::new();
+    for arg in args {
+        let rmpv::Value::Array(inner) = arg else {
+            continue;
+        };
+        let wrapped = inner
+            .first()
+            .map(|first| matches!(first, rmpv::Value::Array(_)))
+            .unwrap_or(false);
+        if wrapped {
+            for event in inner {
+                if let rmpv::Value::Array(items) = event {
+                    events.push(items.to_vec());
+                }
+            }
+        } else {
+            events.push(inner.clone());
+        }
+    }
+    events
+}
+
+fn build_screen_grid(
+    notifications: &[crate::neovim::client::Notification],
+    width: u16,
+    height: u16,
+) -> Value {
+    let mut grid: Vec<Vec<String>> = vec![vec![" ".to_string(); width as usize]; height as usize];
+    let mut cursor = json!({ "row": 0, "col": 0 });
+    let mut grid_line_events = 0usize;
+    let mut total_events = 0usize;
+    for notification in notifications {
+        for items in collect_redraw_events(&notification.args) {
+            total_events += 1;
+            let Some(name) = items.first().and_then(rmpv_string) else {
+                continue;
+            };
+            match name.as_str() {
+                "grid_resize" => {
+                    if let Some(rmpv::Value::Array(payload)) = items.get(1)
+                        && payload.first().and_then(|v| v.as_u64()) == Some(1)
+                    {
+                        let new_width = payload
+                            .get(1)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(width as u64)
+                            as usize;
+                        let new_height = payload
+                            .get(2)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(height as u64)
+                            as usize;
+                        let old = grid.clone();
+                        grid = vec![vec![" ".to_string(); new_width]; new_height];
+                        for (row, cells) in old.iter().enumerate().take(new_height) {
+                            for (col, cell) in cells.iter().enumerate().take(new_width) {
+                                grid[row][col] = cell.clone();
+                            }
+                        }
+                    }
+                }
+                "grid_clear" => {
+                    if let Some(rmpv::Value::Array(payload)) = items.get(1)
+                        && payload.first().and_then(|v| v.as_u64()) == Some(1)
+                    {
+                        for row in grid.iter_mut() {
+                            for cell in row.iter_mut() {
+                                *cell = " ".to_string();
+                            }
+                        }
+                    }
+                }
+                "grid_scroll" => {
+                    if let Some(rmpv::Value::Array(payload)) = items.get(1)
+                        && payload.first().and_then(|v| v.as_u64()) == Some(1)
+                    {
+                        let top = payload.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let bottom = payload.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let rows = payload.get(5).and_then(|v| v.as_i64()).unwrap_or(0);
+                        let height = grid.len();
+                        if top < bottom && bottom <= height && rows != 0 {
+                            let region = grid[top..bottom].to_vec();
+                            let len = region.len();
+                            for (offset, row) in grid[top..bottom].iter_mut().enumerate() {
+                                let source_index = offset as isize + rows as isize;
+                                if source_index >= 0 && (source_index as usize) < len {
+                                    *row = region[source_index as usize].clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                "grid_line" => {
+                    grid_line_events += 1;
+                    for payload in items.iter().skip(1) {
+                        let rmpv::Value::Array(payload) = payload else {
+                            continue;
+                        };
+                        if payload.first().and_then(|v| v.as_u64()) != Some(1) {
+                            continue;
+                        }
+                        let row = payload.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let mut col = payload.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let Some(rmpv::Value::Array(cells)) = payload.get(3) else {
+                            continue;
+                        };
+                        if row >= grid.len() {
+                            continue;
+                        }
+                        for cell in cells {
+                            let rmpv::Value::Array(cell) = cell else {
+                                continue;
+                            };
+                            let text = cell
+                                .first()
+                                .and_then(rmpv_string)
+                                .unwrap_or_else(|| " ".to_string());
+                            let repeat =
+                                cell.get(2).and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+                            let fill = if text.is_empty() {
+                                " ".to_string()
+                            } else {
+                                text.clone()
+                            };
+                            for _ in 0..repeat {
+                                if col >= grid[row].len() {
+                                    break;
+                                }
+                                grid[row][col] = fill.clone();
+                                col += 1;
+                            }
+                        }
+                    }
+                }
+                "grid_cursor_goto" => {
+                    if let Some(rmpv::Value::Array(payload)) = items.get(1)
+                        && payload.first().and_then(|v| v.as_u64()) == Some(1)
+                    {
+                        cursor = json!({
+                            "row": payload.get(1).and_then(|v| v.as_u64()).unwrap_or(0),
+                            "col": payload.get(2).and_then(|v| v.as_u64()).unwrap_or(0),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let lines: Vec<String> = grid
+        .iter()
+        .map(|row| row.concat().trim_end().to_string())
+        .collect();
+    json!({
+        "width": width,
+        "height": height,
+        "lines": lines,
+        "cursor": cursor,
+        "source": "observed",
+        "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+        "notes": "main grid only; floating windows are separate grids and are not composited",
+        "notifications": notifications.len(),
+        "events": total_events,
+        "grid_line_events": grid_line_events,
+    })
+}
+
+async fn screen_snapshot(
+    sandbox: &Sandbox,
+    width: u16,
+    height: u16,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let client = sandbox.client();
+    let _ = client.take_redraw_notifications().await;
+    client
+        .ui_attach(width as i64, height as i64)
+        .await
+        .map_err(|e| e.to_string())?;
+    let redraw = sandbox
+        .eval(
+            "vim.cmd('redraw') return { data = { redrawn = true } }",
+            &json!({}),
+            timeout.min(Duration::from_secs(2)),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let notifications = client.take_redraw_notifications().await;
+    let detach = client.ui_detach().await;
+    let grid = build_screen_grid(&notifications, width, height);
+    if let Err(error) = detach {
+        let mut grid = grid;
+        if let Some(object) = grid.as_object_mut() {
+            object.insert("detach_error".to_string(), json!(error.to_string()));
+        }
+        return Ok(grid);
+    }
+    if let Err(error) = redraw {
+        let mut grid = grid;
+        if let Some(object) = grid.as_object_mut() {
+            object.insert("redraw_error".to_string(), json!(error));
+        }
+        return Ok(grid);
+    }
+    Ok(grid)
+}
+
 async fn execute_step(
     sandbox: &Sandbox,
     index: usize,
@@ -648,6 +1048,39 @@ async fn execute_step(
                 Err(message) => Err((StepStatus::Error, message)),
             }
         }
+        Step::Keys { keys, mode } => {
+            let mode_str = mode.as_str();
+            if !matches!(mode, KeyInputMode::Insert) {
+                if let Err(message) = validate_keys(keys) {
+                    outcome.result = Some(json!({ "mode": mode_str, "keys": keys }));
+                    Err((StepStatus::Error, message))
+                } else {
+                    match eval_step(
+                        sandbox,
+                        KEYS_LUA,
+                        json!({ "mode": mode_str, "keys": keys }),
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok(value) => probe_data(value),
+                        Err(e) => Err((StepStatus::Error, e)),
+                    }
+                }
+            } else {
+                match eval_step(
+                    sandbox,
+                    KEYS_LUA,
+                    json!({ "mode": mode_str, "keys": keys }),
+                    timeout,
+                )
+                .await
+                {
+                    Ok(value) => probe_data(value),
+                    Err(e) => Err((StepStatus::Error, e)),
+                }
+            }
+        }
         Step::Tests {
             runner,
             file,
@@ -696,6 +1129,14 @@ async fn execute_step(
             }
             Err(error) => Err((StepStatus::Error, error.message())),
         },
+        Step::Screen { width, height } => {
+            let width = width.unwrap_or(80);
+            let height = height.unwrap_or(24);
+            match screen_snapshot(sandbox, width, height, timeout).await {
+                Ok(data) => Ok(data),
+                Err(e) => Err((StepStatus::Error, e)),
+            }
+        }
         Step::Assert {
             query,
             lua,
@@ -897,6 +1338,24 @@ mod tests {
     }
 
     #[test]
+    fn test_step_kind_covers_new_steps_and_rejects_unknown_types() {
+        let reload: Step = serde_json::from_value(json!({"type": "reload"})).unwrap();
+        let keys: Step = serde_json::from_value(json!({"type": "keys", "keys": "<CR>"})).unwrap();
+        let tests: Step =
+            serde_json::from_value(json!({"type": "tests", "file": "a.lua"})).unwrap();
+        let screen: Step = serde_json::from_value(json!({"type": "screen"})).unwrap();
+        assert_eq!(step_kind(&reload), "reload");
+        assert_eq!(step_kind(&keys), "keys");
+        assert_eq!(step_kind(&tests), "tests");
+        assert_eq!(step_kind(&screen), "screen");
+        assert!(serde_json::from_value::<Step>(json!({"type": "not_a_step"})).is_err());
+        assert!(validate_keys("<CR>gg").is_ok());
+        assert!(validate_keys("<C-w>").is_ok());
+        assert!(validate_keys("<Nope>").is_err());
+        assert!(validate_keys("<CR").is_ok());
+    }
+
+    #[test]
     fn test_extract_path_walks_objects_and_arrays() {
         let value = json!({"definitions": [{"lhs": "gd"}, {"lhs": "gD"}], "count": 2});
         assert_eq!(extract_path(&value, "count"), Some(json!(2)));
@@ -952,6 +1411,10 @@ mod tests {
             "highlight",
             "messages",
             "environment",
+            "window",
+            "complete",
+            "extmarks",
+            "statusline",
         ] {
             assert!(probe_source(probe).is_some(), "{probe}");
         }

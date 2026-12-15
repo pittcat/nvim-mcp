@@ -217,6 +217,17 @@ impl NotificationTracker {
         notifications.clear();
     }
 
+    /// Remove and return recorded notifications with this name.
+    pub async fn take_notifications_named(&self, name: &str) -> Vec<Notification> {
+        let mut notifications = self.notifications.lock().await;
+        let all = std::mem::take(&mut *notifications);
+        let (matching, rest): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|notification| notification.name == name);
+        *notifications = rest;
+        matching
+    }
+
     /// Manually trigger cleanup of expired notifications
     #[allow(dead_code)]
     pub(crate) async fn cleanup_expired_notifications(&self) {
@@ -697,6 +708,42 @@ where
 
     fn connection(&self) -> Result<NeovimConnection<T>, NeovimError> {
         self.inner.connection()
+    }
+
+    /// Attach this client as a remote UI with an ext_linegrid grid.
+    pub async fn ui_attach(&self, width: i64, height: i64) -> Result<(), NeovimError> {
+        let conn = self.connection()?;
+        let mut options = nvim_rs::UiAttachOptions::new();
+        options.set_linegrid_external(true);
+        conn.nvim
+            .ui_attach(width, height, &options)
+            .await
+            .map_err(|e| NeovimError::Api(format!("nvim_ui_attach failed: {e}")))
+    }
+
+    /// Detach the remote UI previously attached by [`Self::ui_attach`].
+    pub async fn ui_detach(&self) -> Result<(), NeovimError> {
+        let conn = self.connection()?;
+        conn.nvim
+            .call("nvim_ui_detach", Vec::new())
+            .await
+            .map_err(|e| NeovimError::Api(format!("nvim_ui_detach failed: {e}")))?
+            .map(|_| ())
+            .map_err(|e| NeovimError::Api(format!("nvim_ui_detach failed: {e:?}")))
+    }
+
+    /// Take and return all buffered `redraw` notifications.
+    pub async fn take_redraw_notifications(&self) -> Vec<Notification> {
+        let tracker = self
+            .inner
+            .notification_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match tracker {
+            Some(tracker) => tracker.take_notifications_named("redraw").await,
+            None => Vec::new(),
+        }
     }
 
     /// Run Lua through `nvim_exec_lua`, optionally giving up after `bound`.
