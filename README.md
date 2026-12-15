@@ -18,6 +18,9 @@ scenarios.
 - **Multi-Transport Support**: Both stdio and HTTP server transport modes
 - **Dynamic Tool System** ⚠️ **(Experimental)**: User-extensible custom tools
 - **Plugin Integration**: Automatic setup through Neovim plugin
+- **Config & Plugin Diagnostics**: Read-only probes, isolated sandbox
+  experiments with host data fidelity, controlled reload, test-suite runner
+  and input/observable assertions
 
 ## Installation
 
@@ -84,11 +87,11 @@ claude "list @nvim-connections://"
 
 ### 3. Install the agent skills (optional)
 
-The binary ships eight agent skills and installs them without the source tree
+The binary ships nine agent skills and installs them without the source tree
 or the network:
 
 ```bash
-# List the eight entries and their purpose
+# List the nine entries and their purpose
 nvim-mcp skills list
 
 # Install everything for Codex

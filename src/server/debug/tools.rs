@@ -1174,7 +1174,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_sandbox",
-        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy) and run or compare fixed steps in them. Copied configuration runs with your user permissions and requires confirm_trusted bound to the plan digest; steps may execute arbitrary Lua and Ex commands with side effects. The working instance is not modified",
+        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs links host data read-only; network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration runs with your user permissions and requires confirm_trusted bound to the plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). The working instance is not modified",
         annotations(title = "Debug: sandbox", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -1560,7 +1560,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_reproduce_issue",
-        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
+        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Steps include open/lua/command/trigger/wait/query/assert plus reload (controlled module/script reload), keys (nvim_input/normal!/insert), tests (separate-process plenary/mini/lua runner) and screen (nvim_ui_attach main text grid). Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
         annotations(title = "Debug: reproduce issue", read_only_hint = false)
     )]
     #[instrument(skip_all)]

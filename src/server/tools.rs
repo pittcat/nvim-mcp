@@ -875,6 +875,130 @@ mod tests {
     }
 
     #[test]
+    fn debug_docs_parameters_and_limits_match_schema() {
+        use std::collections::HashSet;
+        fn collect(
+            value: &serde_json::Value,
+            props: &mut HashSet<String>,
+            enums: &mut HashSet<String>,
+        ) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Object(properties)) = map.get("properties") {
+                        for (key, item) in properties {
+                            props.insert(key.clone());
+                            collect(item, props, enums);
+                        }
+                    }
+                    if let Some(serde_json::Value::Array(values)) = map.get("enum") {
+                        for item in values {
+                            if let Some(text) = item.as_str() {
+                                enums.insert(text.to_string());
+                            }
+                        }
+                    }
+                    if let Some(text) = map.get("const").and_then(|value| value.as_str()) {
+                        enums.insert(text.to_string());
+                    }
+                    for (key, item) in map {
+                        if key != "properties" && key != "enum" {
+                            collect(item, props, enums);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        collect(item, props, enums);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let router = build_tool_router();
+        let mut props = HashSet::new();
+        let mut enums = HashSet::new();
+        for tool in router.list_all() {
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            collect(&schema, &mut props, &mut enums);
+        }
+        let docs = include_str!("../../docs/tools.md");
+        let mut in_parameters = false;
+        let mut checked = 0usize;
+        for line in docs.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("- Parameters:") {
+                in_parameters = true;
+            } else if in_parameters
+                && (trimmed.is_empty()
+                    || trimmed.starts_with("- ")
+                    || trimmed.starts_with("###")
+                    || trimmed.starts_with("####"))
+            {
+                in_parameters = false;
+                continue;
+            }
+            if !in_parameters {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else { break };
+                let token = &after[..end];
+                rest = &after[end + 1..];
+                if token.contains(' ')
+                    || token.chars().all(|c| c.is_ascii_digit())
+                    || token.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    continue;
+                }
+                if token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    checked += 1;
+                    let documented_values = matches!(token, "startup" | "callbacks" | "lua");
+                    assert!(
+                        props.contains(token) || enums.contains(token) || documented_values,
+                        "docs/tools.md parameter `{token}` is not in any tool schema"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked >= 50,
+            "too few documented parameters checked: {checked}"
+        );
+
+        use crate::server::debug::sandbox::{
+            DEFAULT_SANDBOX_TTL_MS, DEFAULT_STARTUP_TIMEOUT, MAX_STARTUP_TIMEOUT,
+        };
+        use crate::server::debug::tests::{DEFAULT_TEST_TIMEOUT_MS, MAX_TEST_TIMEOUT_MS};
+        use crate::server::debug::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MAX_RESPONSE_BYTES};
+        assert_eq!(DEFAULT_STARTUP_TIMEOUT.as_millis(), 60_000);
+        assert_eq!(MAX_STARTUP_TIMEOUT.as_millis(), 180_000);
+        assert_eq!(DEFAULT_TEST_TIMEOUT_MS, 120_000);
+        assert_eq!(MAX_TEST_TIMEOUT_MS, 600_000);
+        assert_eq!(DEFAULT_SANDBOX_TTL_MS, 900_000);
+        assert_eq!(MAX_RESPONSE_BYTES, 64 * 1024);
+        assert_eq!(DEFAULT_PAGE_SIZE, 50);
+        assert_eq!(MAX_PAGE_SIZE, 200);
+        for number in [
+            "60000",
+            "180000",
+            "120000",
+            "600000",
+            "900000",
+            "64 KiB",
+            "maximum `200`",
+            "default `50`",
+        ] {
+            assert!(docs.contains(number), "docs/tools.md lacks limit {number}");
+        }
+        assert!(docs.contains("screen"), "screen support must be documented");
+    }
+
+    #[test]
     fn setup_guide_read_example_deserializes() {
         let guide = include_str!("../../docs/skills/setup.md");
         let mut examples = 0;

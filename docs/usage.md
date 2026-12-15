@@ -119,7 +119,7 @@ nvim-mcp --http-port 8080 --http-host 127.0.0.1
 
 ## Bundled Agent Skills
 
-The binary embeds eight agent skills and can list and install them offline.
+The binary embeds nine agent skills and can list and install them offline.
 Management subcommands print their result and exit; they never start the
 server.
 

@@ -262,31 +262,90 @@ markers. Truncated responses never claim to be complete.
 
 - **`debug_sandbox`**: Manage isolated Neovim instances and run steps
   - Parameters: `action` (`plan`, `create`, `list`, `destroy`, `run`,
-    `compare`), `experiment_id`, `other_experiment_id`, `mode` (`clean`,
-    `minimal`, `user_config`, `custom`, `bisect`), `config_path`,
+    `compare`, `reload`), `experiment_id`, `other_experiment_id`, `mode`
+    (`clean`, `minimal`, `user_config`, `custom`, `bisect`), `config_path`,
     `plugin_dirs`, `files`, `plugins`, `label`, `confirm_trusted`, `steps`,
-    `timeout_ms`
-  - Returns: the plan with entry points, risks and a `trust_digest`, the
-    experiment handle with its own `pid` and `private_root`, step results
-    or the cleanup report
-  - Notes: each instance gets a private directory, XDG directories and RPC
-    socket, so it never appears in `get_targets`. `user_config`, `custom`
-    and `bisect` run caller-supplied configuration and require
-    `confirm_trusted: true`; the confirmation is bound to the exact entry,
-    plugin and dependency list in `trust_digest`, so changing the
-    configuration (including starting bisect from a clean/minimal
-    experiment or replacing its plugin list) asks for a new confirmation.
-    Plugin names are validated as single safe path components and rejected
-    if duplicated; copied destinations are server-generated directory IDs
-    and are verified to stay inside the private directory. Runtime paths
-    reach Neovim as a structured environment list, never interpolated into
-    an Ex command. `open` steps only accept files inside the experiment's
-    private directory. Start-up (socket wait, RPC connect and handshake) has
-    one unified 10-second deadline. `destroy` asks the instance to quit,
-    kills and reaps it if needed, then removes the private directory; the
-    child handle stays owned until reaped, so cancelling a destroy does not
-    leak a process. The nvim-mcp plugin does not start its server inside an
-    experiment
+    `timeout_ms`, `seed_data_from`, `data_dirs`, `allow_network`,
+    `startup_timeout_ms`, `ttl_ms`, `plugin_source`, `module_prefixes`,
+    `setup`
+  - Returns: the plan with entry points, risks, `trust_digest`,
+    `data_sources`, `network_allowed`, `network_boundary`,
+    `isolation_not_guaranteed`, plugin inventory (`detected`, `missing`) and
+    timing settings; the experiment handle with its own `pid`,
+    `private_root`, `network_allowed`, `isolation_not_guaranteed` and
+    `ttl_ms`; step results, reload results or the cleanup report; `list`
+    entries include `status`, `ttl_ms`, `remaining_ms`, `expired` and
+    `reclaimed`
+  - Notes:
+    - Each instance gets a private directory, XDG directories and RPC
+      socket, so it never appears in `get_targets`. `user_config`, `custom`
+      and `bisect` run caller-supplied configuration and require
+      `confirm_trusted: true`; the confirmation is bound to `trust_digest`.
+      Plugin names are validated as single safe path components and
+      rejected if duplicated; copied destinations are server-generated and
+      verified to stay inside the private directory. Runtime paths reach
+      Neovim as a structured environment list, never interpolated into an
+      Ex command.
+    - **Data fidelity**: `user_config` and `custom` can load host plugins
+      without the network. `seed_data_from` copies a host XDG data
+      directory (containing `lazy/` and `lazy-lock.json`) into the private
+      XDG data directory; changes never write back. `data_dirs` adds host
+      data directories read-only to the runtimepath search path and
+      sets `isolation_not_guaranteed: true`. Without either, the plan warns
+      that plugins may be missing. Missing plugins declared in
+      `lazy-lock.json` are reported by name.
+    - **Network**: disabled by default (`allow_network: false`). The
+      boundary sets `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`
+      and `GIT_*` variables to an unreachable address; `allow_network: true`
+      inherits the host environment. It is best-effort and is not a
+      security boundary. `network_allowed` and `network_boundary` are
+      reported in the plan and create result.
+    - **Timeouts and lifetime**: start-up has an independent deadline:
+      `startup_timeout_ms` defaults to `60000` ms and is capped at `180000`
+      ms; a failure reports `stage`, `log_tail`, `cleanup`, `pid` and
+      `residual_pid`. `ttl_ms` defaults to `900000` ms (15 minutes); every
+      successful call renews the sandbox, `list` reports `remaining_ms`,
+      and an idle sandbox is reclaimed as `expired` with
+      `reclaimed: true`. A running tool call is never reclaimed mid-call.
+    - **Loading modes**: `custom` mode `config_path` is optional; without it
+      a generated minimal entry loads only the declared plugins.
+      `plugin_source` is `copy` (default, isolated copy) or `link` (the
+      original directory is added to `runtimepath`; edits are visible
+      immediately and the plan marks `isolation_not_guaranteed: true` with
+      `隔离不成立`). `plugin_dirs` must be non-empty in `custom` mode.
+    - **Reload**: `action: "reload"` or a `reload` step clears modules from
+      `package.loaded`, re-executes `plugin/` and `after/plugin/` scripts,
+      and optionally calls `setup` once with explicit arguments. The result
+      has `reloaded` (cleared modules and re-executed scripts), `skipped`
+      (missing directories, unmatched `module_prefixes`, setup not
+      requested) and `errors` (per-script errors, without aborting the
+      rest). `setup` is never replayed implicitly.
+    - **Steps**: `open` accepts only files inside the experiment's private
+      directory. `destroy` asks the instance to quit, kills and reaps it if
+      needed, then removes the private directory. The nvim-mcp plugin does
+      not start its server inside an experiment.
+
+- **`debug_run_tests`**: Run a test suite in a separate child process
+  - Parameters: `experiment_id`, `runner` (`auto` default, `plenary`,
+    `mini`, `lua`), `file`, `timeout_ms` (default `120000` ms, maximum
+    `600000` ms), `cursor`, `limit` (default `50`, maximum `200`)
+  - Returns: structured `counts` (`pass`, `fail`, `error`, `skip`,
+    `total`), `failure_names`, `failures` entries with `name` and bounded
+    `output` snippets, `exit_code`, `timed_out`, `parsed`, `report_path`
+    (complete report stored in the sandbox private directory), `status`,
+    and paging via `page.cursor`, `page.returned`, `page.total`,
+    `page.next_cursor`; the whole response is bounded to 64 KiB while the
+    complete report preserves every failure name and output
+  - Notes: runs `nvim --headless -u <sandbox entry>` with the sandbox's XDG
+    environment and runtimepath. `plenary` requires `lua/plenary/busted.lua`
+    on the runtimepath; `mini` requires `lua/mini/test.lua`; `lua` has no
+    runner dependency and uses the contract "first stdout line is a JSON
+    object with `pass`/`fail`/`error`/`skip` and optional `failures`".
+    `auto` selects from the file content. Results come from the process
+    exit code and output; a non-zero exit with output reporting no failures
+    is conservatively marked failed (`process_exit`). On timeout, completed
+    cases are kept. A missing runner returns `error_type:
+    "runner_missing"` and never "0 passed".
 
 - **`debug_reproduce_issue`**: Replay steps and compare before and after
   - Parameters: `experiment_id`, `steps`, `snapshot_sections`, `timeout_ms`
@@ -349,7 +408,23 @@ markers. Truncated responses never claim to be complete.
   effects
 - `trigger`: fire an autocommand event (`event`, `pattern`, `data`)
 - `wait`: wait until a Lua expression is truthy (`condition`, `timeout_ms`)
-- `query`: run a read-only probe (`probe`, `params`)
+- `reload`: clear plugin modules, re-run `plugin/` and `after/plugin/`
+  scripts and optionally call `setup` (`plugin_dirs`, `module_prefixes`,
+  `setup`); returns `reloaded`, `skipped` and `errors`
+- `keys`: simulate input (`keys`, `mode`: `input` default via `nvim_input`,
+  `normal` via `normal!`, `insert` literal text); the result echoes `mode`,
+  `keys` and `sent`, and an invalid key name fails inside the step
+- `tests`: run the test runner in a separate process (`runner`, `file`,
+  `timeout_ms`, `cursor`, `limit`); the result includes counts, failures,
+  `report_path`, `page` and timeout/parse flags
+- `screen`: take a main-grid text snapshot (`width` default 80, `height`
+  default 24) from `nvim_ui_attach` `grid_line` events; returns `lines`,
+  `cursor` and grid metadata (floating windows are separate grids and are
+  not composited)
+- `query`: run a read-only probe (`probe`, `params`); probes include
+  `keymap`, `option`, `autocmd`, `command`, `runtime`, `plugin`, `lsp`,
+  `treesitter`, `highlight`, `messages`, `environment`, `window`,
+  `complete`, `extmarks` and `statusline`
 - `assert`: compare a probe result or a Lua expression (`query` or `lua`,
   `path`, `op`, `value`, `message`)
 
