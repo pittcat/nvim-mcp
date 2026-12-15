@@ -11,6 +11,11 @@ AI assistants and Neovim editors, enabling operations like LSP integration,
 diagnostic analysis, and file manipulation through structured MCP tools and
 resources.
 
+## Git Rules
+
+- **Never create a new branch without explicit user permission.** Stay on the
+  current branch and do the work there unless the user asks for a new branch.
+
 ## Development Commands
 
 More details in @./docs/development.md .
