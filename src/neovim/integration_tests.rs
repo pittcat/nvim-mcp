@@ -1,6 +1,6 @@
 use tracing_test::traced_test;
 
-use crate::neovim::{NeovimClient, NeovimClientTrait};
+use crate::neovim::{IdentityScope, NeovimClient, NeovimClientTrait, probe_identity};
 use crate::test_utils::*;
 
 // Test helper functions to reduce boilerplate
@@ -238,6 +238,68 @@ async fn test_execute_lua_args_arrive_verbatim_and_errors_are_distinguishable() 
         .await
         .unwrap_err();
     assert!(matches!(lua_error, crate::neovim::NeovimError::Api(_)));
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_probe_identity_reads_pid_cwd_and_version() {
+    use std::time::Duration;
+
+    let ipc_path = generate_random_ipc_path();
+    let child = setup_neovim_instance_ipc(&ipc_path).await;
+    let expected_pid = child.id();
+    let _guard = NeovimIpcGuard::new(child, ipc_path.clone());
+
+    let mut client = NeovimClient::default();
+    client.connect_path(&ipc_path).await.unwrap();
+
+    let identity = probe_identity(&client, IdentityScope::Local, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    assert_eq!(identity.scope, IdentityScope::Local);
+    assert_eq!(
+        identity.pid,
+        Some(u64::from(expected_pid)),
+        "reported PID must match the spawned Neovim process"
+    );
+    assert!(
+        identity.cwd.is_some(),
+        "identity probe should read the working directory"
+    );
+    assert!(
+        identity.version.is_some(),
+        "identity probe should read the Neovim version"
+    );
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_same_instance_detected_across_two_channels() {
+    use std::time::Duration;
+
+    let ipc_path = generate_random_ipc_path();
+    let child = setup_neovim_instance_ipc(&ipc_path).await;
+    let _guard = NeovimIpcGuard::new(child, ipc_path.clone());
+
+    let mut client_a = NeovimClient::default();
+    client_a.connect_path(&ipc_path).await.unwrap();
+    let mut client_b = NeovimClient::default();
+    client_b.connect_path(&ipc_path).await.unwrap();
+
+    let identity_a = probe_identity(&client_a, IdentityScope::Local, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let identity_b = probe_identity(&client_b, IdentityScope::Local, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    assert!(
+        identity_a.is_same_instance(&identity_b),
+        "two channels to the same socket describe the same instance"
+    );
 }
 
 #[tokio::test]

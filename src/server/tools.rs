@@ -203,21 +203,24 @@ impl NeovimMcpServer {
         let connection_id = self.generate_shorter_connection_id(&path);
         tracing::debug!(context_id = %context_id, "Connecting to: {}", preview_text(&path, 120));
 
-        // If connection already exists, disconnect the old one first (ignoring errors)
+        // Serialize installs per target and connect the new channel before
+        // tearing down the old one, so a failed dial keeps the old connection.
+        let connect_lock = self.connect_lock(&path);
+        let _guard = connect_lock.lock().await;
         let old_client = self
-            .nvim_clients
-            .get(&connection_id)
-            .map(|entry| entry.value().client.clone());
-        if let Some(old_client) = old_client {
-            self.stop_traces_on_client(&connection_id, old_client.as_ref())
-                .await;
-            let _ = old_client.disconnect().await;
-        }
+            .connection_snapshot(&connection_id)
+            .map(|snap| snap.client);
 
         // Dispatch to the path or TCP transport based on the target string.
         let client = connect_target(&path).await?;
 
         self.setup_new_client(&connection_id, client, &ctx).await?;
+
+        if let Some(old_client) = old_client {
+            self.stop_traces_on_client(&connection_id, old_client.as_ref())
+                .await;
+            let _ = old_client.disconnect().await;
+        }
 
         tracing::debug!(context_id = %context_id, "Connected successfully");
 
@@ -261,22 +264,25 @@ impl NeovimMcpServer {
             ));
         }
 
-        // If connection already exists, disconnect the old one first (ignoring errors)
+        // Serialize installs per target and connect the new channel before
+        // tearing down the old one, so a failed dial keeps the old connection.
+        let connect_lock = self.connect_lock(&address);
+        let _guard = connect_lock.lock().await;
         let old_client = self
-            .nvim_clients
-            .get(&connection_id)
-            .map(|entry| entry.value().client.clone());
-        if let Some(old_client) = old_client {
-            self.stop_traces_on_client(&connection_id, old_client.as_ref())
-                .await;
-            let _ = old_client.disconnect().await;
-        }
+            .connection_snapshot(&connection_id)
+            .map(|snap| snap.client);
 
         let mut client = NeovimClient::default();
         client.connect_tcp(&address).await?;
 
         self.setup_new_client(&connection_id, Arc::new(client), &ctx)
             .await?;
+
+        if let Some(old_client) = old_client {
+            self.stop_traces_on_client(&connection_id, old_client.as_ref())
+                .await;
+            let _ = old_client.disconnect().await;
+        }
 
         tracing::debug!(context_id = %context_id, "TCP connection successful");
 

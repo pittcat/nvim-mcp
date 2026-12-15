@@ -4,7 +4,8 @@
 
 use hyper::service::service_fn;
 use rmcp::{
-    model::CallToolRequestParams,
+    Peer, RoleClient,
+    model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents},
     serde_json::{Map, Value},
     service::ServiceExt,
     transport::{ConfigureCommandExt, TokioChildProcess},
@@ -1633,6 +1634,174 @@ async fn test_same_root_two_instances_route_to_correct_pid()
     let _ = std::fs::remove_file(&socket_b);
 
     info!("Same-root two-instance PID routing test completed successfully");
+
+    Ok(())
+}
+
+/// Extract the `connection_id` returned by a `connect` tool call.
+async fn connect_and_get_id(
+    service: &impl std::ops::Deref<Target = Peer<RoleClient>>,
+    target: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut args = Map::new();
+    args.insert("target".to_string(), Value::String(target.to_string()));
+    let result = service
+        .call_tool(call_tool_req("connect", Some(args)))
+        .await?;
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(json["connection_id"].as_str().unwrap().to_string())
+}
+
+/// Run `exec_lua` returning `vim.fn.getpid()` for a connection and parse it.
+async fn exec_getpid(
+    service: &impl std::ops::Deref<Target = Peer<RoleClient>>,
+    connection_id: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut args = Map::new();
+    args.insert(
+        "connection_id".to_string(),
+        Value::String(connection_id.to_string()),
+    );
+    args.insert(
+        "code".to_string(),
+        Value::String("return vim.fn.getpid()".to_string()),
+    );
+    args.insert("format".to_string(), Value::String("json".to_string()));
+    let result = service
+        .call_tool(call_tool_req("exec_lua", Some(args)))
+        .await?;
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(json["result"].as_u64().unwrap())
+}
+
+/// Read the `nvim-connections://` resource as parsed JSON.
+async fn read_connections_json(
+    service: &impl std::ops::Deref<Target = Peer<RoleClient>>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let result = service
+        .read_resource(ReadResourceRequestParams {
+            meta: None,
+            uri: "nvim-connections://".to_string(),
+        })
+        .await?;
+    let text = result
+        .contents
+        .into_iter()
+        .find_map(|c| match c {
+            ResourceContents::TextResourceContents { text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// A Neovim instance that exits must be pruned by the first read of the
+/// connections resource (no explicit disconnect tool call required).
+#[tokio::test]
+#[traced_test]
+async fn test_exit_prunes_connection_on_first_resource_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing exit prunes connection on first resource read");
+
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
+
+    let service = create_mcp_service!();
+    let connection_id = connect_and_get_id(&service, &ipc_path).await?;
+
+    // The connection is listed before the instance exits.
+    let before = read_connections_json(&service).await?;
+    assert!(
+        before.to_string().contains(&connection_id),
+        "connection should be listed while alive: {before}"
+    );
+
+    // Kill the instance and let the connection's io_handler observe EOF.
+    drop(nvim_guard);
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    // The first read after exit prunes the confirmed-dead connection.
+    let after = read_connections_json(&service).await?;
+    assert!(
+        !after.to_string().contains(&connection_id),
+        "exited connection should be pruned on first read: {after}"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+/// Reconnecting to the same path after the original process was replaced must
+/// route to the new PID and bump the connection generation.
+#[tokio::test]
+#[traced_test]
+async fn test_same_path_new_pid_routes_to_new_instance() -> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing same-path new-PID routing");
+
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+
+    let mut child_a = setup_neovim_instance_socket(&ipc_path).await;
+    let pid_a = u64::from(child_a.id());
+
+    let service = create_mcp_service!();
+    let connection_id = connect_and_get_id(&service, &ipc_path).await?;
+
+    assert_eq!(
+        exec_getpid(&service, &connection_id).await?,
+        pid_a,
+        "first connection should route to instance A"
+    );
+
+    // Replace the instance at the same address with a new process.
+    child_a.kill()?;
+    child_a.wait()?;
+    let _ = std::fs::remove_file(&ipc_path);
+
+    let child_b = setup_neovim_instance_socket(&ipc_path).await;
+    let pid_b = u64::from(child_b.id());
+    let mut child_b = child_b;
+
+    let reconnected_id = connect_and_get_id(&service, &ipc_path).await?;
+    assert_eq!(
+        reconnected_id, connection_id,
+        "same target must keep the same connection ID"
+    );
+
+    assert_eq!(
+        exec_getpid(&service, &connection_id).await?,
+        pid_b,
+        "reconnected ID must route to instance B, not the dead instance A"
+    );
+
+    // The replacement is recorded as a new generation with B's identity.
+    let after = read_connections_json(&service).await?;
+    let entry = after
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["id"] == connection_id))
+        .expect("connection entry should be present");
+    assert_eq!(entry["generation"].as_u64(), Some(2), "{entry}");
+    assert_eq!(entry["identity"]["pid"].as_u64(), Some(pid_b), "{entry}");
+
+    service.cancel().await?;
+    let _ = child_b.kill();
+    let _ = child_b.wait();
+    let _ = std::fs::remove_file(&ipc_path);
 
     Ok(())
 }

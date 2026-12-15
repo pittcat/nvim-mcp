@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     logging::{preview_text, request_context_id},
-    neovim::{NeovimClientTrait, NeovimError},
+    neovim::{IdentityScope, InstanceIdentity, NeovimClientTrait, NeovimError},
     server::{
         debug::session::DebugSession,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
@@ -19,13 +19,56 @@ use crate::{
 /// without borrowing the connection table.
 pub type SharedNeovimClient = Arc<dyn NeovimClientTrait + Send + Sync>;
 
-/// One connection record: the client, its target and its generation are
-/// replaced together, so readers never see a mismatched pair.
+/// Liveness of a connection record as last observed by a bounded probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    /// The last probe answered, or the connection has not been probed yet.
+    Active,
+    /// The last probe timed out; the connection may still recover.
+    Unresponsive,
+}
+
+/// One connection record: the client, its target, its identity and its
+/// generation are replaced together, so readers never see a mismatched pair.
 #[derive(Clone)]
 pub struct ConnectionRecord {
     pub client: SharedNeovimClient,
     pub target: Option<String>,
     pub generation: u64,
+    pub identity: Option<InstanceIdentity>,
+    pub state: ConnectionState,
+}
+
+/// A coherent, cloned view of one connection taken under a single lock pass.
+#[derive(Clone)]
+pub struct ConnectionSnapshot {
+    pub connection_id: String,
+    pub client: SharedNeovimClient,
+    pub target: Option<String>,
+    pub generation: u64,
+    pub identity: Option<InstanceIdentity>,
+    pub state: ConnectionState,
+}
+
+/// The result of a liveness probe for one connection, ready for listing.
+#[derive(Clone, serde::Serialize)]
+pub struct ConnectionStatus {
+    pub connection_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<InstanceIdentity>,
+    pub state: ConnectionState,
+}
+
+/// The identity scope implied by a target string.
+pub fn identity_scope_for(target: &str) -> IdentityScope {
+    match classify_target(target) {
+        TargetKind::Tcp => IdentityScope::Remote,
+        TargetKind::Path => IdentityScope::Local,
+    }
 }
 
 /// How a connection target string should be dialed.
@@ -92,6 +135,9 @@ pub struct NeovimMcpServer {
     /// Weak references to every session's debug records, so a shared
     /// connection disconnect can stop the traces of all sessions.
     debug_sessions: Arc<std::sync::Mutex<Vec<std::sync::Weak<DebugSession>>>>,
+    /// Per-target async locks serializing install/replacement, so a stale
+    /// connect attempt can never overwrite a newer generation.
+    connect_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl NeovimMcpServer {
@@ -115,6 +161,7 @@ impl NeovimMcpServer {
             connect_mode,
             debug_session,
             debug_sessions,
+            connect_locks: Arc::new(DashMap::new()),
         }
     }
 
@@ -137,6 +184,31 @@ impl NeovimMcpServer {
     /// Install a client under `connection_id` and start a new generation.
     /// The client, target and generation are replaced as one record.
     pub fn install_client(&self, connection_id: &str, client: SharedNeovimClient) -> u64 {
+        self.install_client_with_identity(connection_id, client, None)
+    }
+
+    /// Acquire the async lock that serializes install/replacement for `target`.
+    ///
+    /// Returns the cloned lock handle; the caller holds the returned guard
+    /// across the connect-verify-commit sequence so a stale connect attempt
+    /// can never overwrite a newer generation.
+    pub(crate) fn connect_lock(&self, target: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.connect_locks
+            .entry(target.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Install a client under `connection_id`, recording its verified identity.
+    ///
+    /// The client, target, identity and generation are replaced as one record,
+    /// so readers never observe a client paired with a mismatched identity.
+    pub fn install_client_with_identity(
+        &self,
+        connection_id: &str,
+        client: SharedNeovimClient,
+        identity: Option<InstanceIdentity>,
+    ) -> u64 {
         let mut entry = self
             .nvim_clients
             .entry(connection_id.to_string())
@@ -144,6 +216,8 @@ impl NeovimMcpServer {
                 client: Arc::clone(&client),
                 target: None,
                 generation: 0,
+                identity: None,
+                state: ConnectionState::Active,
             });
         let generation = entry.generation.saturating_add(1);
         let target = client.target();
@@ -151,8 +225,121 @@ impl NeovimMcpServer {
             client,
             target,
             generation,
+            identity,
+            state: ConnectionState::Active,
         };
         generation
+    }
+
+    /// A coherent snapshot of one connection (client, identity, generation).
+    pub fn connection_snapshot(&self, connection_id: &str) -> Option<ConnectionSnapshot> {
+        self.nvim_clients.get(connection_id).map(|entry| {
+            let record = entry.value();
+            ConnectionSnapshot {
+                connection_id: connection_id.to_string(),
+                client: Arc::clone(&record.client),
+                target: record.target.clone(),
+                generation: record.generation,
+                identity: record.identity.clone(),
+                state: record.state,
+            }
+        })
+    }
+
+    /// Coherent snapshots of every connection, taken in one lock pass.
+    pub fn connection_snapshots(&self) -> Vec<ConnectionSnapshot> {
+        self.nvim_clients
+            .iter()
+            .map(|entry| {
+                let record = entry.value();
+                ConnectionSnapshot {
+                    connection_id: entry.key().clone(),
+                    client: Arc::clone(&record.client),
+                    target: record.target.clone(),
+                    generation: record.generation,
+                    identity: record.identity.clone(),
+                    state: record.state,
+                }
+            })
+            .collect()
+    }
+
+    /// Update a record's identity only if it is still the expected generation.
+    fn update_identity_if(&self, connection_id: &str, generation: u64, identity: InstanceIdentity) {
+        if let Some(mut entry) = self.nvim_clients.get_mut(connection_id)
+            && entry.generation == generation
+        {
+            entry.identity = Some(identity);
+        }
+    }
+
+    /// Mark a record unresponsive only if it is still the expected generation.
+    fn mark_unresponsive(&self, connection_id: &str, generation: u64) {
+        if let Some(mut entry) = self.nvim_clients.get_mut(connection_id)
+            && entry.generation == generation
+        {
+            entry.state = ConnectionState::Unresponsive;
+        }
+    }
+
+    /// Probe every connection with a bounded read-only identity call, then
+    /// reconcile the registry: confirmed-dead records are removed (only when
+    /// still at the probed generation), timed-out records are kept and marked
+    /// `Unresponsive`, and live records get their identity refreshed.
+    ///
+    /// Returns one status per connection that still exists (alive or
+    /// unresponsive); confirmed-dead connections are absent from the result.
+    pub async fn refresh_connection_liveness(&self) -> Vec<ConnectionStatus> {
+        let snapshots = self.connection_snapshots();
+        let mut statuses = Vec::with_capacity(snapshots.len());
+        for snap in snapshots {
+            let scope = snap
+                .target
+                .as_deref()
+                .map(identity_scope_for)
+                .unwrap_or(IdentityScope::Local);
+            match crate::neovim::probe_identity(
+                snap.client.as_ref(),
+                scope,
+                crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(identity) => {
+                    self.update_identity_if(&snap.connection_id, snap.generation, identity.clone());
+                    statuses.push(ConnectionStatus {
+                        connection_id: snap.connection_id,
+                        target: snap.target,
+                        generation: snap.generation,
+                        identity: Some(identity),
+                        state: ConnectionState::Active,
+                    });
+                }
+                Err(NeovimError::Timeout(_)) => {
+                    self.mark_unresponsive(&snap.connection_id, snap.generation);
+                    statuses.push(ConnectionStatus {
+                        connection_id: snap.connection_id,
+                        target: snap.target,
+                        generation: snap.generation,
+                        identity: snap.identity,
+                        state: ConnectionState::Unresponsive,
+                    });
+                }
+                Err(e) => {
+                    debug!(
+                        context_id = snap.connection_id,
+                        "Connection confirmed dead during liveness refresh: {e}"
+                    );
+                    if self
+                        .remove_connection_if(&snap.connection_id, snap.generation)
+                        .is_some()
+                    {
+                        self.detach_traces_everywhere(&snap.connection_id);
+                    }
+                }
+            }
+        }
+        statuses
     }
 
     /// Remove the record only when it is still the expected generation.
@@ -408,7 +595,15 @@ impl NeovimMcpServer {
             should_notify = true;
         }
 
-        self.install_client(connection_id, client);
+        let target = client.target().unwrap_or_default();
+        let identity = crate::neovim::probe_identity(
+            client.as_ref(),
+            identity_scope_for(&target),
+            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
+        .ok();
+        self.install_client_with_identity(connection_id, client, identity);
 
         if should_notify {
             ctx.peer
@@ -641,19 +836,24 @@ pub async fn auto_connect_single_target_with(
 ) -> Result<String, NeovimError> {
     let connection_id = server.generate_shorter_connection_id(target);
 
-    let old_client = server
-        .nvim_clients
-        .get(&connection_id)
-        .map(|entry| entry.value().client.clone());
-    if let Some(old_client) = old_client.as_ref()
-        && let Some(existing_target) = old_client.target()
-        && existing_target == target
-        && old_client.is_alive()
+    // Serialize installs per target so a stale connect attempt can never
+    // overwrite a newer generation.
+    let connect_lock = server.connect_lock(target);
+    let _guard = connect_lock.lock().await;
+
+    // Fast path: this exact target is already connected and live.
+    let previous = server.connection_snapshot(&connection_id).filter(|snap| {
+        snap.target.as_deref() == Some(target) || snap.client.target().as_deref() == Some(target)
+    });
+    if let Some(snap) = previous.as_ref()
+        && snap.client.is_alive()
     {
         debug!("Already connected to {target} with ID {connection_id}");
         return Ok(connection_id);
     }
 
+    // Connect and verify the new channel before disturbing the old one, so a
+    // failed dial or verification leaves the healthy old connection in place.
     let client = connect_target(target).await?;
 
     if let Some(expected) = expected_working_dir
@@ -667,9 +867,27 @@ pub async fn auto_connect_single_target_with(
         )));
     }
 
-    server.install_client(&connection_id, client);
+    let identity = match crate::neovim::probe_identity(
+        client.as_ref(),
+        identity_scope_for(target),
+        crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(e) => {
+            let _ = client.disconnect().await;
+            return Err(e);
+        }
+    };
 
-    if let Some(old_client) = old_client {
+    // Atomic commit: the new client, target, identity and generation land
+    // together, so a reader never sees a client paired with a stale identity.
+    server.install_client_with_identity(&connection_id, client, Some(identity));
+
+    // Only now tear down the previous connection, once its replacement is
+    // committed and usable.
+    if let Some(old_client) = previous.map(|snap| snap.client) {
         debug!("Disconnecting old connection for {target}");
         server
             .stop_traces_on_client(&connection_id, old_client.as_ref())
@@ -949,6 +1167,181 @@ mod tests {
         ) -> Result<String, NeovimError> {
             Err(NeovimError::Connection("Dead connection".to_string()))
         }
+    }
+
+    /// What a bounded identity probe should report for a stub connection.
+    #[derive(Clone, Copy, PartialEq)]
+    enum ProbeOutcome {
+        Respond,
+        Timeout,
+        Dead,
+    }
+
+    /// Stub whose bounded probe outcome can be switched at runtime, simulating
+    /// an instance that is busy (timeout), dead (connection lost) or recovered.
+    struct LivenessClient {
+        target: String,
+        outcome: Arc<std::sync::Mutex<ProbeOutcome>>,
+    }
+
+    impl LivenessClient {
+        fn new(target: &str, outcome: ProbeOutcome) -> Self {
+            Self {
+                target: target.to_string(),
+                outcome: Arc::new(std::sync::Mutex::new(outcome)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NeovimClientTrait for LivenessClient {
+        fn target(&self) -> Option<String> {
+            Some(self.target.clone())
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn disconnect(&self) -> Result<String, NeovimError> {
+            Ok("disconnected".to_string())
+        }
+
+        async fn get_buffers(&self) -> Result<Vec<BufferInfo>, NeovimError> {
+            Ok(Vec::new())
+        }
+
+        async fn execute_lua(&self, _code: &str) -> Result<Value, NeovimError> {
+            Ok(Value::Nil)
+        }
+
+        async fn execute_lua_with_args(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+        ) -> Result<Value, NeovimError> {
+            Ok(Value::Nil)
+        }
+
+        async fn execute_lua_bounded(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+            _timeout: std::time::Duration,
+        ) -> Result<Value, NeovimError> {
+            match *self.outcome.lock().unwrap() {
+                ProbeOutcome::Respond => Ok(Value::String(
+                    r#"{"pid":4242,"cwd":"/x","servername":"sock","version":"0.10.0"}"#.into(),
+                )),
+                ProbeOutcome::Timeout => Err(NeovimError::Timeout("busy".to_string())),
+                ProbeOutcome::Dead => Err(NeovimError::Connection("dead".to_string())),
+            }
+        }
+
+        async fn wait_for_notification(
+            &self,
+            notification_name: &str,
+            _timeout_ms: u64,
+        ) -> Result<Notification, NeovimError> {
+            Ok(Notification {
+                name: notification_name.to_string(),
+                args: Vec::new(),
+                timestamp: std::time::SystemTime::now(),
+            })
+        }
+
+        async fn navigate(
+            &self,
+            _document: DocumentIdentifier,
+            _position: Position,
+        ) -> Result<NavigateResult, NeovimError> {
+            Ok(NavigateResult {
+                path: self.target.clone(),
+                line: 0,
+                column: 0,
+            })
+        }
+
+        async fn read_document(
+            &self,
+            _document: DocumentIdentifier,
+            _start: i64,
+            _end: i64,
+        ) -> Result<String, NeovimError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn test_identity_scope_for_maps_target_kind_to_scope() {
+        assert_eq!(identity_scope_for("127.0.0.1:6666"), IdentityScope::Remote);
+        assert_eq!(identity_scope_for("[::1]:6666"), IdentityScope::Remote);
+        assert_eq!(identity_scope_for("/tmp/nvim.sock"), IdentityScope::Local);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_liveness_prunes_confirmed_dead_connection() {
+        let server = NeovimMcpServer::new();
+        server.install_client(
+            "dead-conn",
+            Arc::new(LivenessClient::new("/tmp/dead.sock", ProbeOutcome::Dead)),
+        );
+
+        let statuses = server.refresh_connection_liveness().await;
+
+        assert!(
+            statuses.is_empty(),
+            "confirmed-dead connection must be pruned, not listed"
+        );
+        assert!(server.connection_snapshot("dead-conn").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_liveness_marks_timeout_unresponsive_and_keeps_id() {
+        let server = NeovimMcpServer::new();
+        server.install_client(
+            "busy-conn",
+            Arc::new(LivenessClient::new("/tmp/busy.sock", ProbeOutcome::Timeout)),
+        );
+
+        let statuses = server.refresh_connection_liveness().await;
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].connection_id, "busy-conn");
+        assert_eq!(statuses[0].state, ConnectionState::Unresponsive);
+        let snap = server
+            .connection_snapshot("busy-conn")
+            .expect("kept, not pruned");
+        assert_eq!(snap.state, ConnectionState::Unresponsive);
+        assert_eq!(snap.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_liveness_recovers_same_id_after_timeout() {
+        let server = NeovimMcpServer::new();
+        let outcome = Arc::new(std::sync::Mutex::new(ProbeOutcome::Timeout));
+        let client = LivenessClient {
+            target: "/tmp/busy.sock".to_string(),
+            outcome: Arc::clone(&outcome),
+        };
+        server.install_client("busy-conn", Arc::new(client));
+
+        let statuses = server.refresh_connection_liveness().await;
+        assert_eq!(statuses[0].state, ConnectionState::Unresponsive);
+
+        *outcome.lock().unwrap() = ProbeOutcome::Respond;
+        let statuses = server.refresh_connection_liveness().await;
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].connection_id, "busy-conn");
+        assert_eq!(statuses[0].state, ConnectionState::Active);
+        let snap = server
+            .connection_snapshot("busy-conn")
+            .expect("same ID survives");
+        assert_eq!(snap.generation, 1);
+        let identity = snap.identity.expect("identity refreshed on recovery");
+        assert_eq!(identity.pid, Some(4242));
+        assert_eq!(identity.cwd.as_deref(), Some("/x"));
     }
 
     #[test]

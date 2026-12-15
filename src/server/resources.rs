@@ -93,14 +93,19 @@ impl ServerHandler for NeovimMcpServer {
 
         match uri.as_str() {
             "nvim-connections://" => {
-                let connections: Vec<_> = self
-                    .nvim_clients
-                    .iter()
-                    .map(|entry| {
+                // A read of the connections resource is also a liveness pass:
+                // confirmed-dead connections are pruned, timed-out connections
+                // are marked `unresponsive`, and live identities are refreshed.
+                let statuses = self.refresh_connection_liveness().await;
+                let connections: Vec<_> = statuses
+                    .into_iter()
+                    .map(|status| {
                         json!({
-                            "id": entry.key(),
-                            "target": entry.value().target.clone().or_else(|| entry.value().client.target())
-                                .unwrap_or_else(|| "Unknown".to_string())
+                            "id": status.connection_id,
+                            "target": status.target.clone().unwrap_or_else(|| "Unknown".to_string()),
+                            "generation": status.generation,
+                            "state": status.state,
+                            "identity": status.identity,
                         })
                     })
                     .collect();
