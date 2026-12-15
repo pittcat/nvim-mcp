@@ -89,10 +89,18 @@ it; do not substitute tools that do not exist.
    - `module_prefixes`: extra module prefixes to clear from
      `package.loaded`;
    - `setup`: `{ "module": "...", "config": ... }` to call `setup` once.
-   The result has three sections: `reloaded` (cleared modules and
-   re-executed `plugin/` and `after/plugin/` scripts), `skipped` (missing
-   directories, unmatched prefixes, setup not requested) and `errors`
-   (per-script syntax/runtime errors, reported without aborting the rest).
+   The result keeps `reloaded` (cleared modules and re-executed `plugin/` and
+   `after/plugin/` scripts), `skipped` (missing directories, unmatched
+   prefixes, setup not requested) and `errors` (per-script syntax/runtime
+   errors, reported without aborting the rest), and adds
+   `scripts_executed` (the script paths that ran), `setup_applied` (true only
+   when an explicit `setup` call succeeded) and `warnings`.
+   A script executing is not proof that `setup` took effect: global load
+   guards such as `vim.g.loaded_*` or plugin-specific flags may still be set,
+   so a guarded script can run without re-running setup. Do not bulk-delete
+   unrelated user globals to work around a guard. When setup must re-run,
+   pass explicit `setup` arguments, or rebuild a fresh experiment instance so
+   globals start clean, and compare the visible result with assertions.
    `setup` is never replayed implicitly: replaying it on every reload stacks
    side effects and creates a "passes after reload, fails after restart"
    illusion. Only pass explicit `setup` arguments when the user intends it.

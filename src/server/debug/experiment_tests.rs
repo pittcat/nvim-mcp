@@ -3119,6 +3119,210 @@ async fn test_reload_reports_errors_clears_modules_and_replays_setup() -> TestRe
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_reload_distinguishes_script_execution_from_setup_effect() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let plugin_root = token_dir("reload-guard-plugin");
+    let plugin = plugin_root.path().join("guard-plugin");
+    std::fs::create_dir_all(plugin.join("lua").join("guard_plugin"))?;
+    std::fs::create_dir_all(plugin.join("plugin"))?;
+    let module = plugin.join("lua").join("guard_plugin").join("init.lua");
+    let module_v1 = r#"local M = {}
+M.version = "v1"
+function M.setup(opts)
+    vim.g.guard_setup_count = (vim.g.guard_setup_count or 0) + 1
+    vim.g.guard_setup_value = opts and opts.value or "none"
+    return M
+end
+return M
+"#;
+    std::fs::write(&module, module_v1)?;
+    std::fs::write(
+        plugin.join("plugin").join("guard.lua"),
+        r#"if vim.g.guard_plugin_loaded then return end
+vim.g.guard_plugin_loaded = true
+require("guard_plugin").setup({ value = "initial" })
+"#,
+    )?;
+    let config = token_dir("reload-guard-config");
+    std::fs::write(
+        config.path().join("init.lua"),
+        r#"vim.g.unrelated_user_global = "keep""#,
+    )?;
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "config_path": config.path().join("init.lua"),
+            "plugin_dirs": [plugin],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let query_state = |id: String| {
+        let service = &service;
+        async move {
+            let result = run(
+                service,
+                &id,
+                json!([
+                    { "type": "lua", "code": "return vim.g.guard_plugin_loaded" },
+                    { "type": "lua", "code": "return vim.g.guard_setup_count" },
+                    { "type": "lua", "code": "return vim.g.guard_setup_value" },
+                    { "type": "lua", "code": "return vim.g.unrelated_user_global" }
+                ]),
+            )
+            .await?;
+            Ok::<Value, ToolError>(json!({
+                "loaded": result["data"]["run"]["steps"][0]["result"]["returned"],
+                "count": result["data"]["run"]["steps"][1]["result"]["returned"],
+                "value": result["data"]["run"]["steps"][2]["result"]["returned"],
+                "unrelated": result["data"]["run"]["steps"][3]["result"]["returned"],
+            }))
+        }
+    };
+
+    let initial = query_state(id.clone()).await?;
+    assert_eq!(
+        initial,
+        json!({
+            "loaded": true,
+            "count": 1,
+            "value": "initial",
+            "unrelated": "keep"
+        })
+    );
+
+    // Edit the linked module; the guarded plugin script runs again but the
+    // guard prevents setup from taking effect.
+    std::fs::write(&module, module_v1.replace("\"v1\"", "\"v2\""))?;
+    let reloaded = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "reload",
+            "experiment_id": id,
+            "module_prefixes": ["guard_plugin"]
+        }),
+    )
+    .await?;
+    let data = &reloaded["data"];
+    assert_eq!(data["setup_applied"], json!(false), "{reloaded}");
+    assert!(
+        array(&data["scripts_executed"])
+            .iter()
+            .any(|name| name.as_str().unwrap_or_default().ends_with("plugin/guard.lua")),
+        "{reloaded}"
+    );
+    assert!(
+        array(&data["warnings"]).iter().any(|warning| {
+            warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("global load guards")
+        }),
+        "{reloaded}"
+    );
+    assert!(
+        array(&reloaded["warnings"])
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or_default().contains("Do not bulk-delete")),
+        "{reloaded}"
+    );
+    let after_script_reload = query_state(id.clone()).await?;
+    assert_eq!(
+        after_script_reload,
+        json!({
+            "loaded": true,
+            "count": 1,
+            "value": "initial",
+            "unrelated": "keep"
+        }),
+        "script execution alone must not claim setup took effect"
+    );
+    let version = run(
+        &service,
+        &id,
+        json!([{ "type": "lua", "code": "return require('guard_plugin').version" }]),
+    )
+    .await?;
+    assert_eq!(
+        version["data"]["run"]["steps"][0]["result"]["returned"],
+        json!("v2")
+    );
+
+    // Explicit setup applies on top of the still-set guard without touching
+    // unrelated user globals.
+    let setup_reloaded = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "reload",
+            "experiment_id": id,
+            "module_prefixes": ["guard_plugin"],
+            "setup": { "module": "guard_plugin", "config": { "value": "explicit" } }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        setup_reloaded["data"]["setup_applied"],
+        json!(true),
+        "{setup_reloaded}"
+    );
+    let after_setup = query_state(id.clone()).await?;
+    assert_eq!(
+        after_setup,
+        json!({
+            "loaded": true,
+            "count": 2,
+            "value": "explicit",
+            "unrelated": "keep"
+        })
+    );
+
+    // Rebuilding the instance starts with fresh globals; unrelated user
+    // globals are still preserved by the configuration, not deleted by reload.
+    let rebuilt = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "config_path": config.path().join("init.lua"),
+            "plugin_dirs": [plugin],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let rebuilt_id = rebuilt["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rebuilt_state = query_state(rebuilt_id.clone()).await?;
+    assert_eq!(
+        rebuilt_state,
+        json!({
+            "loaded": true,
+            "count": 1,
+            "value": "initial",
+            "unrelated": "keep"
+        })
+    );
+
+    destroy(&service, &rebuilt_id).await?;
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
 // =============================================================================
 // U3: test runner and output budget
 // =============================================================================

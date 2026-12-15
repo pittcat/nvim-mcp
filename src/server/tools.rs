@@ -800,6 +800,8 @@ mod tests {
             "unknown_connection",
             "self_ms",
             "self_total_ms",
+            "scripts_executed",
+            "setup_applied",
             "reconnect",
             "source",
             "observed",

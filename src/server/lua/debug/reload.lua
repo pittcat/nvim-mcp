@@ -16,6 +16,9 @@ if setup == vim.NIL then
 end
 
 local reloaded, skipped, errors = {}, {}, {}
+local scripts_executed = {}
+local setup_applied = false
+local warnings = {}
 
 local function add(list, entry)
     table.insert(list, entry)
@@ -131,6 +134,7 @@ for _, dir in ipairs(valid_dirs) do
         end
         if ok then
             add(reloaded, { type = "script", name = file })
+            table.insert(scripts_executed, file)
         else
             add(errors, { type = "script", name = file, error = tostring(err) })
         end
@@ -154,6 +158,7 @@ if setup ~= nil and type(setup) == "table" and type(setup.module) == "string" th
         end
         local called, err = pcall(mod.setup, config)
         if called then
+            setup_applied = true
             add(reloaded, { type = "setup", name = setup.module })
         else
             add(errors, { type = "setup", name = setup.module, error = tostring(err) })
@@ -167,4 +172,22 @@ else
     })
 end
 
-return { data = { reloaded = reloaded, skipped = skipped, errors = errors } }
+if #scripts_executed > 0 then
+    table.insert(
+        warnings,
+        "plugin scripts were re-executed, but script execution does not prove setup took effect: "
+            .. "global load guards (for example vim.g.loaded_* or plugin-specific flags) may still be set. "
+            .. "Do not bulk-delete unrelated user globals; use an explicit setup call or rebuild the instance when setup must re-run."
+    )
+end
+
+return {
+    data = {
+        reloaded = reloaded,
+        skipped = skipped,
+        errors = errors,
+        scripts_executed = scripts_executed,
+        setup_applied = setup_applied,
+        warnings = warnings,
+    },
+}

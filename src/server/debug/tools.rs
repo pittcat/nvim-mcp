@@ -947,13 +947,48 @@ impl NeovimMcpServer {
         if action == TraceAction::Stop {
             if handle.state == TraceState::Active {
                 let client = self.get_connection(&handle.connection.connection_id)?;
-                let (data, warnings) = run_probe(
+                let (data, mut warnings) = run_probe(
                     client.as_ref(),
                     LUA_TRACE,
                     &json!({ "op": "stop", "id": trace_id }),
                     DEFAULT_PROBE_TIMEOUT,
                 )
                 .await?;
+                if data.get("known").and_then(Value::as_bool) == Some(false) {
+                    // The target no longer holds this trace (it expired on its
+                    // own or was released). Do not claim a successful stop.
+                    let now = self.debug_session.now_ms();
+                    self.debug_session
+                        .set_trace_state(&trace_id, TraceState::Expired, now);
+                    let elapsed = now.saturating_sub(handle.started_ms);
+                    let reason = if elapsed >= handle.duration_ms {
+                        "its duration elapsed before stop was requested"
+                    } else {
+                        "its record is missing on the target and may have expired or been cleared"
+                    };
+                    warnings.push(format!(
+                        "trace '{trace_id}' was not stopped: target record is no longer available ({reason}); marked expired"
+                    ));
+                    let describe = self.debug_session.trace(&trace_id).map(|h| h.describe());
+                    return tool_result(envelope(
+                        target,
+                        json!({ "trace": describe, "stopped": data }),
+                        warnings,
+                        None,
+                    ));
+                }
+                if data.get("stopped").and_then(Value::as_bool) != Some(true) {
+                    warnings.push(format!(
+                        "trace '{trace_id}' stop was not confirmed by the target; state was left unchanged"
+                    ));
+                    let describe = self.debug_session.trace(&trace_id).map(|h| h.describe());
+                    return tool_result(envelope(
+                        target,
+                        json!({ "trace": describe, "stopped": data }),
+                        warnings,
+                        None,
+                    ));
+                }
                 self.debug_session.set_trace_state(
                     &trace_id,
                     TraceState::Stopped,
@@ -1029,7 +1064,12 @@ impl NeovimMcpServer {
         let last_seq = records.last().and_then(|event| event.get("seq")).cloned();
         let mut extra = extra;
         if let Some(object) = extra.as_object_mut() {
-            object.insert("trace".to_string(), handle.describe());
+            let describe = self
+                .debug_session
+                .trace(&trace_id)
+                .map(|current| current.describe())
+                .unwrap_or_else(|| handle.describe());
+            object.insert("trace".to_string(), describe);
             object.insert("after_next".to_string(), last_seq.unwrap_or(Value::Null));
         }
         tool_result(paged_envelope(
@@ -1489,7 +1529,18 @@ impl NeovimMcpServer {
                         if let Some(object) = data.as_object_mut() {
                             object.insert("experiment_id".to_string(), json!(id));
                         }
-                        tool_result(envelope(target, data, Vec::new(), None))
+                        let warnings: Vec<String> = data
+                            .get("warnings")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        tool_result(envelope(target, data, warnings, None))
                     }
                     Err(message) => Err(McpError::internal_error(
                         format!("reload failed: {message}"),

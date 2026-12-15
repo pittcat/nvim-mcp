@@ -1150,7 +1150,20 @@ async fn test_debug_snapshot_diff_reports_only_real_changes() -> TestResult {
         json!({ "action": "delete", "snapshot_id": first_id }),
     )
     .await?;
-    assert_eq!(again["data"]["deleted"], json!(false));
+    assert_eq!(
+        again["data"]["deleted"],
+        json!(false),
+        "snapshot delete is idempotent: a repeated delete reports false"
+    );
+    let remaining = call(&service, "debug_snapshot", json!({ "action": "list" })).await?;
+    let remaining_ids: Vec<&str> = array(&remaining["data"]["snapshots"])
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(remaining_ids.len(), 2, "{remaining}");
+    assert!(remaining_ids.contains(&same_id.as_str()), "{remaining}");
+    assert!(remaining_ids.contains(&changed_id.as_str()), "{remaining}");
+    assert!(!remaining_ids.contains(&first_id.as_str()), "{remaining}");
 
     let unknown = call(
         &service,
@@ -1991,5 +2004,152 @@ async fn test_http_session_close_releases_sandbox_and_bisect_jobs() -> TestResul
     })
     .await
     .map_err(|_| "HTTP session close did not release the sandbox".to_string())?;
+    Ok(())
+}
+#[tokio::test]
+#[traced_test]
+async fn test_debug_trace_stop_handles_expiry_retention_and_clear() -> TestResult {
+    let live = live("NONE").await;
+
+    // 1. Active stop succeeds and freezes the record.
+    let started = call(
+        &live.service,
+        "debug_trace",
+        json!({
+            "connection_id": live.id,
+            "action": "start",
+            "events": ["User"],
+            "duration_ms": 30000,
+            "retention_ms": 1000
+        }),
+    )
+    .await?;
+    let active_id = started["data"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stopped = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "stop", "trace_id": active_id }),
+    )
+    .await?;
+    assert_eq!(stopped["data"]["stopped"]["stopped"], json!(true));
+    assert_eq!(stopped["data"]["trace"]["state"], json!("stopped"));
+
+    // 2. Repeating stop reports that it was already stopped, never success.
+    let repeated = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "stop", "trace_id": active_id }),
+    )
+    .await?;
+    assert_eq!(repeated["data"]["stopped"], json!(false));
+    assert_eq!(repeated["data"]["trace"]["state"], json!("stopped"));
+    assert!(
+        array(&repeated["warnings"])
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or_default().contains("already stopped")),
+        "{repeated}"
+    );
+
+    // 3. Retention ends: get marks the record expired and a later stop does
+    // not claim success.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let after_retention = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "get", "trace_id": active_id }),
+    )
+    .await?;
+    assert_eq!(after_retention["data"]["known"], json!(false));
+    assert_eq!(after_retention["data"]["retained"], json!(false));
+    assert_eq!(after_retention["data"]["trace"]["state"], json!("expired"));
+    let stop_expired = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "stop", "trace_id": active_id }),
+    )
+    .await?;
+    assert_eq!(stop_expired["data"]["stopped"], json!(false));
+    assert_eq!(stop_expired["data"]["trace"]["state"], json!("expired"));
+    assert!(
+        array(&stop_expired["warnings"])
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or_default().contains("already expired")),
+        "{stop_expired}"
+    );
+
+    // 4. Natural expiration: the target record disappears on its own before
+    // stop. Stop must report failure with a reason and mark expired.
+    let brief = call(
+        &live.service,
+        "debug_trace",
+        json!({
+            "connection_id": live.id,
+            "action": "start",
+            "events": ["User"],
+            "duration_ms": 1000
+        }),
+    )
+    .await?;
+    let brief_id = brief["data"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    let lost = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "stop", "trace_id": brief_id }),
+    )
+    .await?;
+    assert_eq!(lost["data"]["stopped"]["known"], json!(false));
+    assert_eq!(lost["data"]["stopped"]["stopped"], json!(false));
+    assert_eq!(
+        lost["data"]["trace"]["state"],
+        json!("expired"),
+        "target record loss must not be recorded as stopped: {lost}"
+    );
+    assert!(
+        array(&lost["warnings"])
+            .iter()
+            .any(|warning| {
+                let text = warning.as_str().unwrap_or_default();
+                text.contains("was not stopped") && text.contains("no longer available")
+            }),
+        "loss reason missing: {lost}"
+    );
+
+    // 5. Clear removes an active trace locally and on the target.
+    let clear_trace = call(
+        &live.service,
+        "debug_trace",
+        json!({
+            "connection_id": live.id,
+            "action": "start",
+            "events": ["User"],
+            "duration_ms": 30000
+        }),
+    )
+    .await?;
+    let clear_id = clear_trace["data"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cleared = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "clear", "trace_id": clear_id }),
+    )
+    .await?;
+    assert_eq!(cleared["data"]["cleared"], json!(true));
+    let gone = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "get", "trace_id": clear_id }),
+    )
+    .await;
+    assert!(gone.unwrap_err().contains("unknown trace"));
     Ok(())
 }

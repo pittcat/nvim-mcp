@@ -62,7 +62,13 @@ fires:
 2. Reproduce the action once, then `action: "get"` with the returned
    `trace_id`, following `page.next_cursor` as needed.
 3. `action: "stop"` to freeze the record. The frozen record is retained for
-   `retention_ms` and then released.
+   `retention_ms` and then released. A stop succeeds only when the response
+   reports `stopped: true` and the trace state is `stopped`. If the target
+   record is already gone (natural expiry, retention end or a target-side
+   clear), the state is marked `expired`, `known`/`stopped` are false and a
+   warning gives the reason; do not report that as stopped successfully.
+   Repeating stop on a stopped or expired trace reports it is already in that
+   state.
 4. `action: "clear"` when the record is no longer needed. Report a clear
    failure instead of assuming cleanup.
 
@@ -77,7 +83,11 @@ than as new timing evidence.
 Use `debug_snapshot` to compare configuration states: create a snapshot,
 change or restart, create another, then `action: "diff"`. Snapshots stay
 comparable after the connection is gone. Treat truncated sections and unnamed
-buffers listed as `uncomparable` as unknown, not as changes.
+buffers listed as `uncomparable` as unknown, not as changes. Snapshot
+`action: "delete"` is idempotent: check `deleted`, which is `true` only when a
+snapshot was removed and `false` on a repeat delete; verify other snapshots
+remain in `action: "list"` instead of treating a repeated `false` as an
+error.
 
 ## Escalation
 

@@ -307,7 +307,11 @@ markers. Truncated responses never claim to be complete.
     retention timer (`retention_ms`); the frozen record stays readable until
     that timer expires, then is released on the target and in the session.
     A trace that reaches its duration without `stop` removes its listeners
-    and data. `clear` reports target failures instead of pretending success.
+    and data. `stop` claims success only when the target confirms
+    `stopped: true`; if the target record is already gone (natural expiry,
+    retention end or clear), the trace is marked `expired` with a warning
+    explaining why and is not reported as stopped. `clear` reports target
+    failures instead of pretending success.
     Disconnecting or replacing a connection clears the traces of every
     session that shares it. A handle stops working after the connection is
     replaced or disconnected
@@ -328,7 +332,9 @@ markers. Truncated responses never claim to be complete.
     buffers and truncated sections are listed as `uncomparable` instead of
     as changes. Expired snapshots, expired traces and closed experiment
     records have final deletion deadlines so long-lived sessions reclaim
-    their memory
+    their memory. Snapshot `delete` is idempotent: `deleted` is `true` on the
+    first removal and `false` on a repeat delete; other snapshots are
+    unaffected
 
 ### Isolated experiments
 
@@ -409,8 +415,11 @@ markers. Truncated responses never claim to be complete.
       and optionally calls `setup` once with explicit arguments. The result
       has `reloaded` (cleared modules and re-executed scripts), `skipped`
       (missing directories, unmatched `module_prefixes`, setup not
-      requested) and `errors` (per-script errors, without aborting the
-      rest). `setup` is never replayed implicitly.
+      requested), `errors` (per-script errors, without aborting the rest),
+      `scripts_executed`, `setup_applied` and `warnings`. Script execution
+      does not prove setup took effect: global load guards may still be set;
+      do not bulk-delete user globals — use an explicit setup call or rebuild
+      the instance. `setup` is never replayed implicitly.
     - **Steps**: `open` accepts only files inside the experiment's private
       directory. `destroy` asks the instance to quit, kills and reaps it if
       needed, then removes the private directory. The nvim-mcp plugin does
