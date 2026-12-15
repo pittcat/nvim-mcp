@@ -501,8 +501,11 @@ markers. Truncated responses never claim to be complete.
     trial `invalid`; a failure on a different assertion than the baseline
     is not accepted as the same fault, and an unstable failure identity is
     reported as `inconclusive`. Configurations that cannot be filtered
-    into plugin trials are reported as `inconclusive` instead of being
-    silently simplified. Background jobs are cancelled and their sandboxes
+    into plugin trials (`custom` and `user_config` load their configuration
+    as a whole) are reported as `inconclusive` with that reason instead of
+    being silently simplified; start from `bisect` mode with an explicit
+    plugin list, or verify a `clean`/`minimal` experiment plus explicit
+    plugins separately. Background jobs are cancelled and their sandboxes
     released when the session closes
 
 #### Steps

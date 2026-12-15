@@ -86,7 +86,9 @@ results and a trial log. Treat these as undecided, not as a plugin finding:
 
 - `inconclusive` because the failure identity was unstable;
 - `inconclusive` because the configuration could not be filtered into plugin
-  trials;
+  trials: `custom` and `user_config` experiments load their configuration as
+  a whole. Start from `bisect` mode with an explicit plugin list; if needed,
+  verify the `clean`/`minimal` plus explicit-plugin path separately;
 - a trial that failed on a different assertion than the baseline;
 - an invalid trial caused by a plugin load error;
 - an exhausted budget.

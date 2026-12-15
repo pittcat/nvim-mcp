@@ -1949,13 +1949,13 @@ impl NeovimMcpServer {
                 let runner =
                     SandboxTrialRunner::new(spec, resolved, steps, step_timeout(timeout_ms))
                         .with_cancel(job.subscribe_cancel());
-                if matches!(
-                    original_mode,
-                    Some(SandboxMode::UserConfig) | Some(SandboxMode::Custom)
-                ) {
-                    runner.mark_not_filterable(
-                        "the experiment configuration cannot be filtered into plugin trials",
-                    );
+                if let Some(original_mode @ (SandboxMode::UserConfig | SandboxMode::Custom)) =
+                    original_mode
+                {
+                    runner.mark_not_filterable(format!(
+                        "{} experiments cannot be filtered into plugin trials because their configuration is loaded as a whole; start from bisect mode with an explicit plugin list (or a clean/minimal experiment and verify the explicit plugin path separately) instead",
+                        original_mode.as_str()
+                    ));
                 }
                 self.debug_session.insert_job(Arc::clone(&job));
                 let id = job.id.clone();
