@@ -18,7 +18,7 @@ Status labels:
 | Manifest and list | `cargo test --test skills_catalog` | verified: 3 passed |
 | Help, dispatch and exit codes | `cargo test --test skills_cli` | verified: 12 passed |
 | Install, preview and conflicts | `cargo test --test skills_install` | verified: 8 passed |
-| Private manifest unit tests | `cargo test --bin nvim-mcp skills::` | verified: 18 passed |
+| Private manifest unit tests | `cargo test --bin nvim-mcp skills::` | verified: 23 passed (nine-entry catalog) |
 | Package and offline install | `scripts/check-skills-package.sh` | verified: 15 package files; the Cargo binary passed list/install checks with proxy variables pointed at a closed port and `CARGO_NET_OFFLINE=true`; the Nix binary was skipped |
 | Full regression suite | `./scripts/run-test.sh --no-fail-fast -- --show-output` with `HTTP_PROXY`/`HTTPS_PROXY` and lowercase variants unset | verified: 198 passed, 0 failed (153 lib, 22 binary, 3 catalog, 12 CLI, 8 install) |
 
@@ -74,6 +74,7 @@ neighboring intent.
 | `nvim-debug` | keys, options, commands, events, plugins, highlights | LSP attachment (`nvim-lsp-debug`) |
 | `nvim-lsp-debug` | LSP attachment, jump, diagnostics, formatter | plugin fix verification (`nvim-plugin-dev`) |
 | `nvim-plugin-dev` | load a plugin under development, verify a fix | timing or conflict (`nvim-performance`) |
+| `nvim-config-fix` | diagnose and verify a configuration fix on a copy | plugin source changes (`nvim-plugin-dev`) |
 | `nvim-performance` | startup, callback and Lua cost, plugin conflicts | connection setup (`nvim-mcp`) |
 | `generate-safe-nvim-lua` | generate constrained Lua for `exec_lua` | repairing existing Lua (`rewrite-unsafe-nvim-lua`) |
 | `rewrite-unsafe-nvim-lua` | repair existing unsafe or deprecated Lua | fresh generation (`generate-safe-nvim-lua`) |

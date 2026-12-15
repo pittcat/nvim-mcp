@@ -1,0 +1,111 @@
+---
+name: nvim-config-fix
+description: Diagnose a user's Neovim configuration read-only, reproduce the symptom in an isolated sandbox with the host data directory, verify a candidate fix on a copy, and return an applicable configuration diff suggestion. Never writes the user's real configuration. Use when a config option, keymap, autocmd, plugin load or startup error is suspected. Use nvim-plugin-dev for plugin source changes and nvim-debug for a single live probe.
+---
+
+# Fix a Neovim configuration without touching the real files
+
+This skill follows the F1 flow: read-only diagnosis on the working instance →
+sandbox reproduction with the host data directory → verify a candidate fix on
+a copy → output a diff suggestion.
+
+Read `references/connection-safety.md` first. The default is read-only.
+
+## Rules
+
+- **不写入用户真实配置**: this skill never writes the user's real config or
+  `$HOME/.local/share/nvim`. All edits happen on a copy or inside the sandbox
+  private directory.
+- **输出 diff 建议**: the deliverable is a unified diff (or exact
+  before/after snippets with file paths) that the user can apply themselves.
+- Process isolation is not permission isolation. Sandbox modes that execute
+  caller configuration require `confirm_trusted` bound to `trust_digest`.
+- Do not claim the fix works unless the reproducing assertion failed before
+  and passed after, with the same inputs and expected values.
+
+## Workflow
+
+1. **Identify the working instance (read-only).** Call
+   `debug_get_environment` with `connection_id` and compare PID, working
+   directory, configuration root and buffer with the project the user named.
+   Call `debug_get_messages` for recent errors.
+2. **Run focused read-only probes.** Depending on the symptom:
+   - `debug_inspect_option` for option values and where they were last set;
+   - `debug_inspect_keymap` for mappings and their definitions;
+   - `debug_inspect_autocmd` for autocmd groups and callbacks;
+   - `debug_inspect_command` for user commands;
+   - `debug_inspect_runtime` for module candidates and runtimepath order;
+   - `debug_inspect_plugin` for lazy.nvim install/load state and recorded
+     errors;
+   - `debug_inspect_lsp` / `debug_inspect_treesitter` /
+     `debug_inspect_highlight` when the symptom involves language servers,
+     syntax or highlighting.
+   Record each finding with its `source` (`observed` or `inferred`).
+3. **Plan a `user_config` sandbox.** Call `debug_sandbox` with
+   `action: "plan"`, `mode: "user_config"`, `config_path` (configuration
+   directory or init file). To load installed plugins without the network:
+   - `seed_data_from`: a host XDG data directory (for example the user's
+     `nvim` data directory containing `lazy/` and `lazy-lock.json`) copied
+     into the private XDG data directory; changes never write back;
+   - or `data_dirs`: host data directories added read-only to the search
+     path (no copy, `isolation_not_guaranteed: true`).
+   Network access is disabled by default (`allow_network: false`). The plan
+   reports `network_allowed`, `network_boundary`, `data_sources`,
+   `plugins.detected` and `plugins.missing`. If plugins declared in
+   `lazy-lock.json` are missing, report those names instead of a generic
+   startup failure. Use `startup_timeout_ms` (default 60000, maximum
+   180000) and `ttl_ms` (default 900000) as needed.
+4. **Create and reproduce.** Confirm the plan digest with the user and call
+   `debug_sandbox` with `action: "create"` and `confirm_trusted: true`. Use
+   `debug_reproduce_issue` or `debug_sandbox` `action: "run"` with fixed
+   steps (`query`, `assert`, `lua`, `command`, `keys`) to reproduce the
+   original symptom. Keep the failing steps as the baseline.
+5. **Build a candidate fix on a copy, never on the real config.** Copy the
+   relevant configuration files to a scratch directory outside the user's
+   real config, apply the candidate change there, and plan/create a second
+   `user_config` sandbox with that copy as `config_path` (same data
+   directory settings). Re-run the identical step list and expected values.
+   Use probes such as `window`, `complete`, `extmarks`, `statusline` or
+   `keys` when the fix affects visible behavior.
+6. **Compare and report.** Compare the two experiments
+   (`debug_sandbox` `action: "compare"`) or their verdicts. Produce the
+   diff suggestion:
+   - file path relative to the configuration root;
+   - the exact old lines and new lines (unified diff);
+   - the command/steps that proved the before and after results;
+   - the plugin list, `seed_data_from`/`data_dirs` used and whether network
+     was allowed.
+   Present the diff for the user to apply; do not apply it.
+7. **Clean up.** Destroy every experiment with `debug_sandbox`
+   `action: "destroy"`, check `cleanup`, and confirm `action: "list"` shows
+   no live experiments. Leave the scratch copy paths in the report so the
+   user can remove them if needed.
+
+## Failure branches
+
+- `confirmation_required`: stop, show the plan and ask for confirmation.
+- `sandbox_start_failed`: report `stage`, `log_tail`, `cleanup`,
+  `residual_pid`, `plugins.missing` and any network-disabled evidence.
+- Missing plugins: report the exact names from `plugins.missing`; do not
+  enable network or claim the configuration is broken.
+- The symptom does not reproduce in the sandbox: report the difference
+  between sandbox and live environment (config copy, data directory,
+  runtimepath order, startup timing); do not fabricate a fix.
+
+## Output
+
+- Read-only findings with tool names and `source` labels.
+- Sandbox plan summary: mode, data sources, `plugins.detected`,
+  `plugins.missing`, `network_allowed`, `isolation_not_guaranteed`.
+- Reproducing steps and before/after assertion results.
+- The diff suggestion (not applied).
+- Cleanup results and any residual processes/directories.
+
+## Limits
+
+- The skill never writes to the user's real configuration or plugin
+  directory.
+- A reproduction that needs the live instance's unsaved buffers or external
+  services may not be reproducible in the sandbox; report that limit.
+- `link` and `data_dirs` make the plan read the working tree;
+  `isolation_not_guaranteed` is marked in that case.

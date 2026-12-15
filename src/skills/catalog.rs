@@ -77,6 +77,20 @@ pub const SKILLS: &[Skill] = &[
         ],
     },
     Skill {
+        name: "nvim-config-fix",
+        summary: "Diagnose a configuration read-only, verify a fix in a sandbox copy and output a diff suggestion",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-config-fix/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
         name: "nvim-lsp-debug",
         summary: "Explain LSP attachment, jump, diagnostics and formatter state",
         files: &[
@@ -120,6 +134,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: "lint_rules.py",
                 contents: include_str!("../../skills/generate-safe-nvim-lua/lint_rules.py"),
             },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
         ],
     },
     Skill {
@@ -133,6 +151,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: "lint_rules.py",
                 contents: include_str!("../../skills/rewrite-unsafe-nvim-lua/lint_rules.py"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
             },
         ],
     },
@@ -164,13 +186,14 @@ mod tests {
     fn names_are_unique_and_complete() {
         let names: Vec<_> = SKILLS.iter().map(|skill| skill.name).collect();
         let unique: HashSet<_> = names.iter().copied().collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
         assert_eq!(unique.len(), names.len());
         for expected in [
             "nvim-mcp",
             "nvim-context",
             "nvim-debug",
             "nvim-plugin-dev",
+            "nvim-config-fix",
             "nvim-lsp-debug",
             "nvim-performance",
             "generate-safe-nvim-lua",
@@ -246,26 +269,49 @@ mod tests {
     }
 
     #[test]
-    fn shared_safety_file_is_expanded_for_new_skills() {
-        for name in [
-            "nvim-mcp",
-            "nvim-context",
-            "nvim-debug",
-            "nvim-plugin-dev",
-            "nvim-lsp-debug",
-            "nvim-performance",
-        ] {
-            let skill = SKILLS
-                .iter()
-                .find(|skill| skill.name == name)
-                .expect("known skill");
+    fn shared_safety_file_is_expanded_for_every_skill() {
+        for skill in SKILLS {
             assert!(
                 skill
                     .files
                     .iter()
                     .any(|file| file.relative_path == "references/connection-safety.md"),
                 "{} lacks the shared safety reference",
-                name
+                skill.name
+            );
+        }
+    }
+
+    #[test]
+    fn required_skill_sections_are_present() {
+        let config_fix = SKILLS
+            .iter()
+            .find(|skill| skill.name == "nvim-config-fix")
+            .expect("nvim-config-fix");
+        let text = config_fix
+            .files
+            .iter()
+            .find(|file| file.relative_path == "SKILL.md")
+            .unwrap()
+            .contents;
+        assert!(text.contains("不写入用户真实配置"));
+        assert!(text.contains("输出 diff 建议"));
+        for name in ["generate-safe-nvim-lua", "rewrite-unsafe-nvim-lua"] {
+            let skill = SKILLS.iter().find(|skill| skill.name == name).unwrap();
+            let text = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            assert!(text.contains("# Scope"), "{name} lacks scope section");
+            assert!(
+                text.contains("confirm_trusted"),
+                "{name} must allow sandbox plugin code after confirm_trusted"
+            );
+            assert!(
+                !text.contains("- `require(...)` for unknown modules\n"),
+                "{name} still bans require unconditionally"
             );
         }
     }

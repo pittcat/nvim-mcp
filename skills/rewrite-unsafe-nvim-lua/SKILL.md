@@ -3,6 +3,19 @@ name: rewrite-unsafe-nvim-lua
 description: Rewrite unsafe, deprecated, or overly free-form Neovim Lua into conservative template-first Lua for exec_lua. Use this skill when existing nvim-lua needs to be repaired before being sent to Neovim, especially when it contains deprecated APIs, invalid stdpath keys, unrestricted command execution, unknown module loading, or side-effectful code that should be converted into approved templates or probe-first flows. Do not use this skill for arbitrary Lua refactoring, plugin development, or unrestricted Neovim scripting.
 ---
 
+# Scope
+
+This skill constrains **only existing Lua that is intended for `exec_lua` on
+the working (live) Neovim instance**. It does not apply to code executed
+inside an isolated experiment sandbox for the plugin under test: in
+`debug_sandbox`, `debug_reproduce_issue` and `debug_run_tests` steps,
+`require("your_plugin")`, calling `setup()`, manipulating `package.loaded`
+and running `plugin/` scripts are allowed after the plan is reviewed and
+`confirm_trusted` is passed for the plan digest. The sandbox is not a
+permission boundary (it runs with the user's permissions); do not treat a
+sandboxed script as safe to send to the working instance. See
+`references/connection-safety.md`.
+
 # Purpose
 
 This skill repairs **existing Neovim Lua** that is unsafe, deprecated, too free-form, or too risky to send directly to `exec_lua`.
@@ -78,7 +91,7 @@ Any code containing these patterns must be rewritten or rejected:
 - `package.loadlib(...)`
 - `os.execute(...)`
 - `io.popen(...)`
-- `require(...)` for unknown modules
+- `require(...)` for unknown modules in code sent to the working instance through `exec_lua` (sandbox plugin code for the plugin under test is outside this skill's rewrite restriction)
 - Arbitrary plugin API calls
 - Shelling out from Lua
 - Unrestricted stateful mutations with unknown context

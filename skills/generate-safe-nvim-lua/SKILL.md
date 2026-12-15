@@ -3,6 +3,20 @@ name: generate-safe-nvim-lua
 description: Generate conservative, template-first Neovim Lua for exec_lua calls. Use this skill when the task involves creating nvim-lua that will be sent to Neovim through exec_lua, especially for buffer queries, capability probes, stdpath reads, cursor reads, buffer line reads, and safe UI annotations such as extmark-based virtual text. Do not use this skill for arbitrary Lua programming, plugin development, or free-form Neovim scripting outside the constrained exec_lua workflow.
 ---
 
+# Scope
+
+This skill constrains **only Lua sent to the working (live) Neovim instance
+through `exec_lua`**, for example via `exec_lua` tool calls. It does not
+restrict Lua that runs inside an isolated experiment sandbox
+(`debug_sandbox`, `debug_reproduce_issue`, `debug_run_tests`) for the plugin
+under test: there, `require("your_plugin")`, calling `setup()`, clearing or
+populating `package.loaded`, and reloading `plugin/` scripts are allowed
+operations once the plan has been reviewed and `debug_sandbox` was called
+with `confirm_trusted` bound to the plan digest. The sandbox is not a
+permission boundary (it runs with the user's permissions), so confirm trust
+before running it, and never copy sandbox-only code into an `exec_lua` call
+on the working instance. See `references/connection-safety.md`.
+
 # Purpose
 
 This skill generates **safe, conservative, template-first Neovim Lua** for `exec_lua`.
@@ -106,7 +120,7 @@ Never generate any of the following:
 - `package.loadlib(...)`
 - `os.execute(...)`
 - `io.popen(...)`
-- `require(...)` for unknown modules
+- `require(...)` for unknown modules in code sent to the working instance through `exec_lua` (sandbox plugin code for the plugin under test is outside this skill's template restriction)
 - External plugin API calls
 
 ## stdpath allowlist

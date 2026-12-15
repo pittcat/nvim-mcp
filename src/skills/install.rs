@@ -426,6 +426,7 @@ mod tests {
             "nvim-context",
             "nvim-debug",
             "nvim-plugin-dev",
+            "nvim-config-fix",
             "nvim-lsp-debug",
             "nvim-performance",
             "generate-safe-nvim-lua",

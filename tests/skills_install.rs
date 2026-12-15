@@ -6,13 +6,16 @@ use std::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
 
-const NEW_SKILLS: [&str; 6] = [
+const NEW_SKILLS: [&str; 9] = [
     "nvim-mcp",
     "nvim-context",
     "nvim-debug",
     "nvim-plugin-dev",
+    "nvim-config-fix",
     "nvim-lsp-debug",
     "nvim-performance",
+    "generate-safe-nvim-lua",
+    "rewrite-unsafe-nvim-lua",
 ];
 
 fn source_root() -> PathBuf {

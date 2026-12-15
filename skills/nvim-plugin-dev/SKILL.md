@@ -1,88 +1,159 @@
 ---
 name: nvim-plugin-dev
-description: Load a plugin under development in an isolated Neovim instance, replay fixed steps, compare before and after, and verify a fix with assertions without touching the working instance. Use when the user develops or patches a plugin and wants a reproducible check. Use nvim-debug for read-only diagnosis of a live instance and nvim-performance for timing.
+description: Develop and verify a Neovim plugin in an isolated sandbox: load the plugin (copy or link), run tests, reload changes, simulate input, assert visible results, compare before and after, and clean up without touching the working instance. Use when the user patches or builds a plugin and wants a reproducible check. Use nvim-debug for read-only diagnosis of a live instance and nvim-performance for timing.
 ---
 
-# Verify a plugin change in isolation
+# Plugin development loop in isolation
 
-This skill runs a copy of a configuration in an instance owned by the server.
-The working instance is not modified. The copied configuration runs with the
-current user's permissions, so isolation is not a permission boundary.
+This skill runs the plugin under development in an instance owned by the
+server. The working instance is not modified. The sandbox runs with the
+current user's permissions, so process isolation is not permission isolation.
 
 Read `references/connection-safety.md` first, especially the trusted
 configuration rule.
 
-## Workflow
+## The loop
 
-1. **Describe the plan.** Call `debug_sandbox` with `action: "plan"` and the
-   mode that matches the case. Required parameters depend on the mode:
-   - `minimal`: no extra parameters; reproduce with almost no plugins;
-   - `clean`: no extra parameters; use an empty configuration;
-   - `user_config`: `config_path` is required (a configuration directory or
-     init file);
-   - `custom`: `config_path` is required (the entry file) **and**
-     `plugin_dirs` must contain at least one local dependency directory;
-   - `bisect`: `plugins` holds the plugin set, and the configuration is
-     generated from it.
-   The plan returns the entry points, risks, plugin list and `trust_digest`.
-2. **Confirm trust.** A mode that runs caller-supplied configuration
-   (`user_config`, `custom`, `bisect`) requires `confirm_trusted: true`. The
-   confirmation is bound to the exact plan digest. Ask the user whether the
-   configuration is trusted before passing it, and pass a new confirmation
-   when the configuration changes.
-3. **Create the instance.** Call `debug_sandbox` with `action: "create"` and
-   keep the returned `experiment_id`, `pid` and `private_root`. Each instance
-   has private XDG directories and its own RPC socket, so it never appears in
-   `get_targets`.
-4. **Replay and assert.** Use `debug_reproduce_issue` with ordered `steps`.
-   Step types include `open`, `lua`, `command`, `trigger`, `wait`, `query`
-   and `assert`. Assertions use `eq`, `ne`, `gt`, `ge`, `lt`, `le`,
-   `contains`, `truthy`, `falsy` and `exists`. The run stops at the first
-   step that fails, times out or errors.
-5. **Compare before and after.** Keep the same input, configuration, steps
-   and expected assertion values. Only the plugin implementation changes
-   between the two runs, and the plugin revision must be recorded for both.
-   Changing the expected value between runs proves the assertion mechanics,
-   not the fix. Build the failing and passing experiments separately from the
-   same step list, then record the plugin version, the assertion result, the
-   working instance state and the cleanup result.
-6. **Clean up.** Call `debug_sandbox` with `action: "destroy"` and
-   `experiment_id`, then confirm the instance is gone. Report the created
-   owner and the cleanup result. If cleanup fails, give the remaining PID and
-   directory so the user can remove it.
+Follow this order. Every step names the tool and parameters that implement
+it; do not substitute tools that do not exist.
 
-## Rules
+1. **Plan the experiment.** Call `debug_sandbox` with `action: "plan"` and
+   `mode: "custom"`. Required parameters depend on the mode:
+   - `custom`: `plugin_dirs` is required (one or more local plugin
+     directories). `config_path` is optional; when omitted, a generated
+     minimal `init.lua` loads only the declared plugins.
+   - `plugin_source`: `"copy"` (default, isolated snapshot) or `"link"`
+     (see the trade-off table below).
+   - `minimal` / `clean`: no extra parameters.
+   - `user_config`: `config_path` is required.
+   The plan reports `entry`, `risks`, `trust_digest`, `plugin_source`,
+   `isolation_not_guaranteed`, `network_allowed` and `plugins`.
+2. **Confirm trust.** `custom` (and any other mode with
+   `executes_user_code: true`) requires `confirm_trusted: true`; the
+   confirmation is bound to `trust_digest`. Ask the user whether the plugin
+   and generated entry are trusted. Pass a new confirmation whenever the
+   configuration, plugin list or sources change.
+3. **Create the sandbox.** Call `debug_sandbox` with `action: "create"` and
+   keep `experiment_id`, `pid`, `private_root`, `ttl_ms` and
+   `isolation_not_guaranteed`. Network access is disabled by default
+   (`allow_network` defaults to `false`); pass `allow_network: true` only
+   when the user explicitly allows it. `startup_timeout_ms` defaults to
+   60000 (maximum 180000). `ttl_ms` defaults to 900000; every successful
+   call renews the idle lifetime and `action: "list"` reports
+   `remaining_ms` and `expired`.
+4. **Establish the baseline.** Call `debug_run_tests` with `experiment_id`,
+   `runner` (`auto` default, `plenary`, `mini` or `lua`), `file` and
+   optional `timeout_ms` (default 120000, maximum 600000), `cursor`,
+   `limit`. The response has structured `counts` (`pass`, `fail`, `error`,
+   `skip`), `failure_names`, per-failure snippets in `failures`,
+   `report_path` (complete report on disk), `exit_code`, `timed_out`,
+   `parsed` and `page` fields (`page.cursor`, `page.returned`,
+   `page.total`, `page.next_cursor`). The same runner is available as a
+   `tests` step in `debug_sandbox` `action: "run"` or
+   `debug_reproduce_issue`.
+   - Prerequisites: `plenary` needs `lua/plenary/busted.lua` on the
+     experiment runtimepath (plenary.nvim); `mini` needs
+     `lua/mini/test.lua` (mini.nvim); `lua` needs no plugin and uses the
+     contract "first stdout line is a JSON object with pass/fail/error/skip
+     and optional failures".
+   - Missing runner: the call fails with `error_type: "runner_missing"`.
+     Never report that as zero passing tests. Degrade by writing a minimal
+     `command` or `lua` step sequence that exercises the specific behavior
+     and state explicitly in the report that full-suite coverage is not
+     available.
+5. **Edit the plugin.**
+   - `link`: the original directory is placed on `runtimepath`; edits are
+     visible immediately. The plan marks `隔离不成立`
+     (`isolation_not_guaranteed: true`) because the sandbox sees
+     uncommitted working-tree changes.
+   - `copy`: the plugin was copied into the private directory; edits to the
+     source do not affect the sandbox. Recreate the sandbox to test a new
+     copy.
+6. **Reload.** Use a `reload` step (`type: "reload"`) or `debug_sandbox`
+   `action: "reload"` with `experiment_id`. Optional fields:
+   - `plugin_dirs`: defaults to every plugin of the experiment;
+   - `module_prefixes`: extra module prefixes to clear from
+     `package.loaded`;
+   - `setup`: `{ "module": "...", "config": ... }` to call `setup` once.
+   The result has three sections: `reloaded` (cleared modules and
+   re-executed `plugin/` and `after/plugin/` scripts), `skipped` (missing
+   directories, unmatched prefixes, setup not requested) and `errors`
+   (per-script syntax/runtime errors, reported without aborting the rest).
+   `setup` is never replayed implicitly: replaying it on every reload stacks
+   side effects and creates a "passes after reload, fails after restart"
+   illusion. Only pass explicit `setup` arguments when the user intends it.
+7. **Assert the visible result.**
+   - `keys` step: `{ "type": "keys", "keys": "...", "mode": "input" }`
+     (default, `nvim_input` keycodes such as `<CR>`),
+     `mode: "normal"` (`normal!` keys) or `mode: "insert"` (literal text
+     typed in insert mode). The step result echoes `mode`, `keys` and
+     `sent`; an invalid key name such as `<Nope>` fails inside the step
+     with the original key sequence instead of being typed literally.
+   - Observation probes (use as `query` or inside an `assert` `query`):
+     - `window`: `relative`, `anchor`, `row`, `col`, `border`, `buffer`,
+       `first_line` and `lines` from `nvim_win_get_config`;
+     - `complete`: `mode`, `mode_contains_ic`, `complete_mode`,
+       `item_count`, `items` (with `word`, `abbr`, `menu`, `kind`, `info`),
+       `selected` and `pum_visible` from `complete_info`;
+     - `extmarks`: `extmarks` entries with `id`, `ns_id`, `row`, `col`,
+       `has_virt_text`, `virt_text`, `virt_text_pos`, `priority`,
+       `hl_group` and `virt_lines` from `nvim_buf_get_extmarks`;
+     - `statusline`: evaluate `expression` (or the `statusline` option)
+       and return `str`, `width` and `highlight_count`.
+     - `screen`: `{ "type": "screen", "width": 80, "height": 24 }` returns
+       the main text grid from `nvim_ui_attach` `grid_line` events. Floating
+       windows are separate grids and are not composited; a capture failure
+       is reported in the result, never invented.
+   - `assert` with `query` or `lua`, `path`, `op` (`eq`, `ne`, `gt`, `ge`,
+     `lt`, `le`, `contains`, `truthy`, `falsy`, `exists`), `value` and
+     `message`. A failing assertion reports the actual value.
+8. **Compare before and after.** Keep the same input, environment, steps and
+   expected values; only replace the plugin implementation. Use
+   `debug_sandbox` `action: "compare"` with `experiment_id` and
+   `other_experiment_id`, or two runs with `debug_reproduce_issue`. Record
+   the plugin revision (commit hash or diff summary) for both runs. In
+   `link` mode also record the dirty diff, because "passes in the sandbox"
+   then means "passes with the working tree", not a committed revision.
+   Changing the expected value between runs proves the assertion mechanism,
+   not the fix.
+9. **Clean up.** Call `debug_sandbox` with `action: "destroy"` and
+   `experiment_id`, then confirm `cleanup.process_reaped` and
+   `cleanup.directory_removed`. `action: "list"` must not show a live
+   experiment. If cleanup fails, report the remaining PID and directory.
 
-- Only run steps the user trusts. `lua` and `command` steps execute arbitrary
-  code with the user's permissions.
-- `open` only accepts paths inside the experiment's private directory.
-- Do not describe process isolation as permission isolation.
-- Do not change the working instance to make the experiment match it.
-- Do not claim a fix when the assertion was not run or the experiment could
-  not be created.
-- A timeout must include the cleanup result, not only the timeout.
+## Failure branches
 
-## Failed or partial runs
-
-When the configuration is not trusted, stop after the plan and report the
-digest, entry points and risks. When creation fails, report the plan and the
-failure; do not fall back to running the steps on the working instance.
-
-When a step times out, the run is incomplete. Report which steps completed,
-which assertion was reached and whether the instance was destroyed.
+- `confirmation_required`: stop after the plan, report `trust_digest`,
+  entry points, network setting and risks; do not run steps.
+- `sandbox_start_failed`: report `stage`, message, `log_tail`, `cleanup`
+  and `residual_pid`. Missing plugins from `lazy-lock.json` and the
+  network-disabled evidence are listed explicitly instead of a generic
+  startup failure.
+- `runner_missing`: use the degraded path described above and mark the
+  coverage gap.
+- Test `timeout`: completed cases are kept in `counts`; the run is
+  incomplete and must be reported as such.
+- Reload `errors`: fix or report the failing script; other modules and
+  scripts still reloaded.
+- Invalid key sequence: the step fails with the original sequence and later
+  steps do not run.
 
 ## Output
 
-- Experiment ID, mode, PID and private root.
-- The exact step list and the assertion result before and after.
-- The configuration or plugin revision that changed.
-- Cleanup result, including residual processes or directories.
+- Experiment ID, mode, plugin source (`copy` or `link`), PID, private root
+  and `isolation_not_guaranteed`.
+- Plugin revision (commit or diff summary) before and after.
+- Test counts, failure names, exit code, report path and any timeout.
+- Reload `reloaded`, `skipped` and `errors`.
+- Assertions with expected and actual values.
+- Cleanup result and residual processes/directories.
 
 ## Limits
 
-- The experiment is a copy; it cannot observe state that only exists in the
-  working instance.
-- `:checkhealth` runs in a separate child process and reports
-  `component_missing` separately from a report that contains errors.
-- A failure that depends on the user's real configuration must be reproduced
-  with `user_config` and a trusted confirmation, not guessed.
+- The sandbox is a copy or a link, not a permission boundary; it cannot
+  observe state that exists only in the working instance.
+- `user_config` plugins need host data (`seed_data_from` copies into the
+  private XDG data directory; `data_dirs` adds read-only search paths).
+- Screen snapshots cover the main grid only; they are not pixel rendering.
+- Do not claim a fix when the assertion was not run or the experiment could
+  not be created.

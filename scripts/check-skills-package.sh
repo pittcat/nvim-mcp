@@ -16,6 +16,7 @@ expected=(
   "skills/nvim-debug/SKILL.md"
   "skills/nvim-debug/references/symptoms.md"
   "skills/nvim-plugin-dev/SKILL.md"
+  "skills/nvim-config-fix/SKILL.md"
   "skills/nvim-lsp-debug/SKILL.md"
   "skills/nvim-performance/SKILL.md"
   "skills/generate-safe-nvim-lua/SKILL.md"
@@ -32,6 +33,7 @@ names=(
   nvim-context
   nvim-debug
   nvim-plugin-dev
+  nvim-config-fix
   nvim-lsp-debug
   nvim-performance
   generate-safe-nvim-lua
@@ -70,13 +72,13 @@ check_binary() {
     bin="$run_dir/bin/nvim-mcp"
 
     "$bin" skills list >list.txt
-    test "$(wc -l <list.txt)" -eq 8
+    test "$(wc -l <list.txt)" -eq 9
     for name in "${names[@]}"; do
       grep -q "^${name}	" list.txt
     done
 
     "$bin" skills install --dir "$run_dir/skills" >install.txt
-    test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 8
+    test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 9
     for name in "${names[@]}"; do
       test -s "$run_dir/skills/$name/SKILL.md"
     done
