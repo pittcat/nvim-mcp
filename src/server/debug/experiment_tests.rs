@@ -1982,6 +1982,270 @@ async fn test_sandbox_seeds_host_data_and_reports_network_boundary() -> TestResu
 
 #[tokio::test]
 #[traced_test]
+async fn test_sandbox_inventory_matches_available_directories() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    // Config-only lock declaration: no plugin directory exists.
+    let config_only = token_dir("config-lock");
+    std::fs::write(config_only.path().join("init.lua"), "vim.g.cfg = 1")?;
+    std::fs::write(
+        config_only.path().join("lazy-lock.json"),
+        r#"{"ghost-plugin": {"commit": "0"}}"#,
+    )?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": config_only.path()
+        }),
+    )
+    .await?;
+    let planned = &plan["data"]["plan"];
+    assert_eq!(planned["plugins"]["detected"], json!(0));
+    assert_eq!(planned["plugins"]["missing"], json!(["ghost-plugin"]));
+    assert_eq!(planned["requires_confirmation"], json!(true));
+
+    // Data-only lock directory: zero actual plugins, the lock-only directory
+    // is not mounted as a plugin, and the missing name is reported once.
+    let data_only = token_dir("data-lock");
+    std::fs::write(
+        data_only.path().join("lazy-lock.json"),
+        r#"{"ghost-plugin": {"commit": "0"}}"#,
+    )?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "clean",
+            "data_dirs": [data_only.path()]
+        }),
+    )
+    .await?;
+    let planned = &plan["data"]["plan"];
+    assert_eq!(planned["plugins"]["detected"], json!(0));
+    assert_eq!(planned["plugins"]["missing"], json!(["ghost-plugin"]));
+    assert_eq!(planned["requires_confirmation"], json!(true));
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "data_dirs": [data_only.path()],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let runtime = run(
+        &service,
+        &id,
+        json!([{ "type": "query", "probe": "runtime" }]),
+    )
+    .await?;
+    let runtime_paths = array(&runtime["data"]["run"]["steps"][0]["result"]["runtimepath"]);
+    let canonical_data = data_only.path().canonicalize()?;
+    assert!(
+        !runtime_paths
+            .iter()
+            .any(|entry| entry.as_str() == Some(canonical_data.to_string_lossy().as_ref())),
+        "lock-only data dir must not be placed on runtimepath: {runtime_paths:?}"
+    );
+    destroy(&service, &id).await?;
+
+    // Empty lazy container is not a plugin either.
+    let empty_lazy = token_dir("empty-lazy");
+    std::fs::create_dir_all(empty_lazy.path().join("lazy"))?;
+    let config = token_dir("empty-lazy-config");
+    std::fs::write(config.path().join("init.lua"), "vim.g.cfg = 1")?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": config.path(),
+            "data_dirs": [empty_lazy.path()]
+        }),
+    )
+    .await?;
+    assert_eq!(plan["data"]["plan"]["plugins"]["detected"], json!(0));
+
+    // Cross-source fill: a lock in the config is satisfied by seed plugins,
+    // and a direct plugin data directory counts as one installed plugin.
+    let seed = token_dir("cross-seed");
+    std::fs::create_dir_all(seed.path().join("lazy").join("cross-plugin"))?;
+    std::fs::write(
+        config.path().join("lazy-lock.json"),
+        r#"{"cross-plugin": {}}"#,
+    )?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": config.path(),
+            "seed_data_from": seed.path()
+        }),
+    )
+    .await?;
+    assert_eq!(plan["data"]["plan"]["plugins"]["detected"], json!(1));
+    assert_eq!(plan["data"]["plan"]["plugins"]["missing"], json!([]));
+
+    let direct = token_dir("direct");
+    let direct_plugin = direct.path().join("direct-plugin");
+    std::fs::create_dir_all(&direct_plugin)?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "clean",
+            "data_dirs": [direct_plugin]
+        }),
+    )
+    .await?;
+    assert_eq!(plan["data"]["plan"]["plugins"]["detected"], json!(1));
+
+    // A malformed lock file reports its source in warnings and risks.
+    let broken = token_dir("broken-lock");
+    std::fs::write(broken.path().join("init.lua"), "vim.g.cfg = 1")?;
+    std::fs::write(broken.path().join("lazy-lock.json"), "{ not json")?;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": broken.path()
+        }),
+    )
+    .await?;
+    let warnings = array(&plan["data"]["plan"]["plugins"]["warnings"]);
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("lazy-lock.json"), "{warning}");
+    assert!(warning.contains("invalid lock file"), "{warning}");
+    assert!(
+        array(&plan["data"]["plan"]["risks"])
+            .iter()
+            .any(|risk| risk.as_str().unwrap().contains("invalid lock file")),
+        "{plan}"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_startup_errors_are_visible_and_still_clean_up() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    let bad = token_dir("bad-init");
+    std::fs::write(
+        bad.path().join("init.lua"),
+        r#"error("startup boom")"#,
+    )?;
+    let created = create(
+        &service,
+        json!({ "mode": "user_config", "config_path": bad.path(), "confirm_trusted": true }),
+    )
+    .await?;
+    assert_eq!(
+        created["data"]["status"],
+        json!("ready"),
+        "ready only means the RPC channel is reachable"
+    );
+    let bad_id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_pid = created["data"]["pid"].as_u64().unwrap() as u32;
+    let bad_root = created["data"]["private_root"].as_str().unwrap().to_string();
+
+    let messages = run(
+        &service,
+        &bad_id,
+        json!([{ "type": "query", "probe": "messages" }]),
+    )
+    .await?;
+    let lines = array(&messages["data"]["run"]["steps"][0]["result"]["lines"]);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.as_str().unwrap_or_default().contains("startup boom")),
+        "startup error evidence must be visible: {lines:?}"
+    );
+    let errmsg = run(
+        &service,
+        &bad_id,
+        json!([{ "type": "lua", "code": "return vim.v.errmsg" }]),
+    )
+    .await?;
+    assert_eq!(step_status(&errmsg["data"]["run"], 0), "ok");
+
+    let cleaned = destroy(&service, &bad_id).await?;
+    assert_eq!(cleaned["data"]["cleanup"]["process_reaped"], json!(true));
+    assert_eq!(
+        cleaned["data"]["cleanup"]["directory_removed"],
+        json!(true)
+    );
+    assert!(!process_exists(bad_pid)?);
+    assert!(!std::path::Path::new(&bad_root).exists());
+
+    let good = token_dir("good-init");
+    std::fs::write(good.path().join("init.lua"), "vim.g.good_init = 42")?;
+    let created = create(
+        &service,
+        json!({ "mode": "user_config", "config_path": good.path(), "confirm_trusted": true }),
+    )
+    .await?;
+    let good_id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let behavior = run(
+        &service,
+        &good_id,
+        json!([
+            { "type": "lua", "code": "return vim.g.good_init" },
+            { "type": "query", "probe": "messages" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        behavior["data"]["run"]["steps"][0]["result"]["returned"],
+        json!(42)
+    );
+    let good_lines = array(&behavior["data"]["run"]["steps"][1]["result"]["lines"]);
+    assert!(
+        !good_lines
+            .iter()
+            .any(|line| line.as_str().unwrap_or_default().contains("startup boom")),
+        "{good_lines:?}"
+    );
+    let cleaned = destroy(&service, &good_id).await?;
+    assert_eq!(cleaned["data"]["cleanup"]["process_reaped"], json!(true));
+    assert_eq!(
+        cleaned["data"]["cleanup"]["directory_removed"],
+        json!(true)
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_sandbox_without_data_dir_warns_about_missing_plugins() -> TestResult {
     let _serial = serial();
     let service = mcp_service().await;

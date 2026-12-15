@@ -328,7 +328,8 @@ markers. Truncated responses never claim to be complete.
   - Returns: the plan with entry points, risks, `trust_digest`,
     `requires_confirmation`, `data_sources`, `network_allowed`,
     `network_boundary`, `isolation_not_guaranteed`, plugin inventory
-    (`detected`, `missing`) and timing settings; the experiment handle with its own `pid`,
+    (`detected`, `missing`, `source_dirs`, `warnings`, `conflicts`) and
+    timing settings; the experiment handle with its own `pid`,
     `private_root`, `network_allowed`, `isolation_not_guaranteed` and
     `ttl_ms`; step results, reload results or the cleanup report; `list`
     entries include `status`, `ttl_ms`, `remaining_ms`, `expired` and
@@ -359,7 +360,15 @@ markers. Truncated responses never claim to be complete.
       are resolved once per plan and reused for the launch; if a resolved
       path changes, the new plan has a different digest. Without either, the plan warns
       that plugins may be missing. Missing plugins declared in
-      `lazy-lock.json` are reported by name.
+      `lazy-lock.json` are reported by name. Lock files are read from the
+      config directory, seed and data directories in supported layouts even
+      when `lazy/` is absent, aggregated across sources, and compared with
+      plugin directories actually mounted or copied (including direct plugin
+      directories and explicit bisect plugin names). Directories are
+      deduplicated by canonical path; same-name conflicts and malformed or
+      unreadable lock files are reported in `warnings`/`conflicts` and the
+      plan risks. A missing name means not found in this sandbox, not that
+      the host lacks it.
     - **Network**: disabled by default (`allow_network: false`). The
       boundary sets `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`
       and `GIT_*` variables to an unreachable address; `allow_network: true`

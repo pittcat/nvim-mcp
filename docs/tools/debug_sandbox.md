@@ -21,7 +21,11 @@ Defaults and limits:
 - `ttl_ms`: `900000` ms default; idle expiry is reported as `expired`
 - `allow_network`: `false` by default (best-effort offline environment)
 - `data_dirs` are added to the runtimepath in place, not read-only
-  (`isolation_not_guaranteed: true`)
+  (`isolation_not_guaranteed: true`); direct plugins, lazy containers and
+  lock-only directories are distinguished, and lock files are aggregated from
+  config, seed and data sources before reporting missing names
+- `ready` only means the RPC channel is reachable; check messages, `v:errmsg`
+  and behavior assertions instead of treating `ready` as a clean start
 - Test runs use `timeout_ms` default `120000` ms, maximum `600000` ms
 - Responses are bounded to 64 KiB; list pages default to `50`, maximum
   `200` records

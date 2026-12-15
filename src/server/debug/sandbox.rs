@@ -289,12 +289,59 @@ pub struct DataSource {
     pub path: String,
 }
 
+/// Two different sources providing a plugin directory with the same name.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PluginConflict {
+    pub name: String,
+    pub dirs: Vec<String>,
+}
+
 /// What the plan found for installed plugins.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct PluginInventory {
     pub detected: usize,
     pub missing: Vec<String>,
     pub source_dirs: Vec<String>,
+    /// Unreadable or malformed lock files, with their source path.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Installed plugin names provided by more than one canonical directory.
+    #[serde(default)]
+    pub conflicts: Vec<PluginConflict>,
+}
+
+/// How a configured data directory is used by the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkedDataKind {
+    /// A directory that is itself one plugin and goes on the runtimepath.
+    DirectPlugin,
+    /// A data directory whose `lazy` container holds plugin directories.
+    DataContainer,
+    /// A directory with lock file declarations but no plugin directories to
+    /// mount.
+    LockOnly,
+}
+
+impl LinkedDataKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkedDataKind::DirectPlugin => "direct_plugin",
+            LinkedDataKind::DataContainer => "data_container",
+            LinkedDataKind::LockOnly => "lock_only",
+        }
+    }
+}
+
+/// A data directory resolved once for inventory, digest and launch.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LinkedDataDir {
+    pub path: PathBuf,
+    pub kind: LinkedDataKind,
+    /// Directories added to the runtimepath in place.
+    pub plugin_dirs: Vec<PathBuf>,
+    /// Existing lazy-lock.json files in any supported layout.
+    pub lock_files: Vec<PathBuf>,
 }
 
 /// A plugin entry resolved to its canonical directory.
@@ -328,9 +375,12 @@ pub struct ResolvedInput {
     pub files: Vec<ResolvedFile>,
     pub seed_data_from: Option<PathBuf>,
     pub data_dirs: Vec<PathBuf>,
-    /// Resolved host data directories and the plugin directories linked from
-    /// each of them, in order.
-    pub linked_data_dirs: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// Resolved host data directories with their classification and plugin
+    /// directories, in order, shared by plan, digest and launch.
+    pub linked_data_dirs: Vec<LinkedDataDir>,
+    /// Every existing lock file declaration source discovered in the config
+    /// directory, seed and data directories (deduplicated).
+    pub lock_sources: Vec<PathBuf>,
     pub plugin_source: PluginSource,
     pub copied: Vec<String>,
     pub linked: Vec<String>,
@@ -453,25 +503,52 @@ fn ensure_within(root: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Find a lazy.nvim layout under a data directory. Returns the `lazy`
-/// directory and the lock file when present.
-fn find_lazy_layout(dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
-    let mut candidates = vec![
-        (dir.join("lazy"), dir.join("lazy-lock.json")),
-        (
-            dir.join("nvim").join("lazy"),
-            dir.join("nvim").join("lazy-lock.json"),
-        ),
-    ];
-    if dir.file_name().and_then(|n| n.to_str()) == Some("lazy") && dir.is_dir() {
-        candidates.insert(0, (dir.to_path_buf(), dir.join("lazy-lock.json")));
+/// One supported lazy.nvim layout under a directory.
+struct LayoutCandidate {
+    lazy: PathBuf,
+    lock: PathBuf,
+}
+
+/// Every supported layout for a directory: `<dir>/lazy` with
+/// `<dir>/lazy-lock.json`, `<dir>/nvim/lazy` with `<dir>/nvim/lazy-lock.json`,
+/// and a directory named `lazy` itself with `<dir>/lazy-lock.json`.
+fn layout_candidates(dir: &Path) -> Vec<LayoutCandidate> {
+    let mut candidates = Vec::new();
+    if dir.file_name().and_then(|name| name.to_str()) == Some("lazy") && dir.is_dir() {
+        candidates.push(LayoutCandidate {
+            lazy: dir.to_path_buf(),
+            lock: dir.join("lazy-lock.json"),
+        });
     }
-    for (lazy, lock) in candidates {
-        if lazy.is_dir() {
-            return Some((lazy, lock.is_file().then_some(lock)));
-        }
-    }
-    None
+    candidates.push(LayoutCandidate {
+        lazy: dir.join("lazy"),
+        lock: dir.join("lazy-lock.json"),
+    });
+    candidates.push(LayoutCandidate {
+        lazy: dir.join("nvim").join("lazy"),
+        lock: dir.join("nvim").join("lazy-lock.json"),
+    });
+    candidates
+}
+
+/// Existing lock files in every supported layout, including directories whose
+/// `lazy` plugin directory does not exist.
+fn lock_files_in_layout(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = layout_candidates(dir)
+        .into_iter()
+        .filter(|candidate| candidate.lock.is_file())
+        .map(|candidate| candidate.lock)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn lazy_dir_for(dir: &Path) -> Option<PathBuf> {
+    layout_candidates(dir)
+        .into_iter()
+        .find(|candidate| candidate.lazy.is_dir())
+        .map(|candidate| candidate.lazy)
 }
 
 /// Directories below a lazy root, sorted by name.
@@ -489,69 +566,144 @@ fn lazy_plugin_dirs(lazy: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Read lazy-lock.json and report declared plugins whose directory is absent.
-fn missing_lazy_plugins(lazy: &Path, lock: Option<&Path>) -> Vec<String> {
-    let Some(lock) = lock else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(lock) else {
-        return Vec::new();
-    };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
-    else {
-        return Vec::new();
-    };
-    let mut missing: Vec<String> = map
-        .keys()
-        .filter(|name| !name.contains('/') && !lazy.join(name).is_dir())
-        .cloned()
-        .collect();
-    missing.sort();
-    missing
+/// Classify one data directory as a direct plugin, a data container or a
+/// directory that only carries lock declarations.
+fn resolve_linked_data_dir(resolved: PathBuf) -> LinkedDataDir {
+    let lock_files = lock_files_in_layout(&resolved);
+    if let Some(lazy) = lazy_dir_for(&resolved) {
+        let plugin_dirs = lazy_plugin_dirs(&lazy)
+            .into_iter()
+            .filter_map(|path| absolute(&path).ok())
+            .collect();
+        return LinkedDataDir {
+            path: resolved,
+            kind: LinkedDataKind::DataContainer,
+            plugin_dirs,
+            lock_files,
+        };
+    }
+    if !lock_files.is_empty() {
+        return LinkedDataDir {
+            path: resolved,
+            kind: LinkedDataKind::LockOnly,
+            plugin_dirs: Vec::new(),
+            lock_files,
+        };
+    }
+    LinkedDataDir {
+        plugin_dirs: vec![resolved.clone()],
+        path: resolved,
+        kind: LinkedDataKind::DirectPlugin,
+        lock_files,
+    }
 }
 
-/// Plugin directories added to the runtimepath in place by a `data_dirs` entry.
-fn linked_data_plugin_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let resolved = absolute(dir)?;
-    if !resolved.is_dir() {
-        return Err(format!(
-            "data dir is not a directory: {}",
-            resolved.display()
-        ));
-    }
-    if let Some((lazy, _)) = find_lazy_layout(&resolved) {
-        let dirs = lazy_plugin_dirs(&lazy);
-        if !dirs.is_empty() {
-            return Ok(dirs);
+fn file_name_string(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn record_plugin_dir(
+    dir: &Path,
+    names: impl IntoIterator<Item = String>,
+    installed_dirs: &mut std::collections::BTreeSet<PathBuf>,
+    name_to_dirs: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<PathBuf>>,
+) {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    installed_dirs.insert(dir.clone());
+    for name in names {
+        if !name.is_empty() {
+            name_to_dirs.entry(name).or_default().insert(dir.clone());
         }
     }
-    Ok(vec![resolved])
 }
 
-fn inspect_plugin_inventory(
-    seed: Option<&Path>,
-    linked_data_dirs: &[(PathBuf, Vec<PathBuf>)],
-) -> PluginInventory {
+/// Compare lock file declarations from every mounted or copied source with the
+/// plugin directories actually available in this sandbox.
+fn inspect_plugin_inventory(resolved: &ResolvedInput) -> PluginInventory {
     let mut inventory = PluginInventory::default();
-    if let Some(seed) = seed {
-        if let Some((lazy, lock)) = find_lazy_layout(seed) {
-            let dirs = lazy_plugin_dirs(&lazy);
+    let mut installed_dirs = std::collections::BTreeSet::new();
+    let mut name_to_dirs = std::collections::BTreeMap::new();
+
+    if let Some(seed) = &resolved.seed_data_from {
+        if let Some(lazy) = lazy_dir_for(seed) {
             inventory.source_dirs.push(lazy.display().to_string());
-            inventory.detected += dirs.len();
-            inventory
-                .missing
-                .extend(missing_lazy_plugins(&lazy, lock.as_deref()));
+            for dir in lazy_plugin_dirs(&lazy) {
+                let name = file_name_string(&dir);
+                record_plugin_dir(&dir, [name], &mut installed_dirs, &mut name_to_dirs);
+            }
         } else {
             inventory.source_dirs.push(seed.display().to_string());
         }
     }
-    for (resolved, dirs) in linked_data_dirs {
-        inventory.source_dirs.push(resolved.display().to_string());
-        inventory.detected += dirs.len();
+    for linked in &resolved.linked_data_dirs {
+        inventory.source_dirs.push(linked.path.display().to_string());
+        for dir in &linked.plugin_dirs {
+            let name = file_name_string(dir);
+            record_plugin_dir(dir, [name], &mut installed_dirs, &mut name_to_dirs);
+        }
     }
-    inventory.missing.sort();
-    inventory.missing.dedup();
-    inventory
+    if resolved.mode == SandboxMode::Custom {
+        for dir in &resolved.plugin_dirs {
+            let name = file_name_string(dir);
+            record_plugin_dir(dir, [name], &mut installed_dirs, &mut name_to_dirs);
+        }
+    }
+    if resolved.mode == SandboxMode::Bisect {
+        for plugin in &resolved.plugins {
+            let mut names = vec![plugin.name.clone()];
+            let dir_name = file_name_string(&plugin.dir);
+            if !dir_name.is_empty() && dir_name != plugin.name {
+                names.push(dir_name);
+            }
+            record_plugin_dir(&plugin.dir, names, &mut installed_dirs, &mut name_to_dirs);
+        }
+    }
+    inventory.detected = installed_dirs.len();
+
+        let mut declared = std::collections::BTreeSet::new();
+        for lock in &resolved.lock_sources {
+            match std::fs::read_to_string(lock) {
+                Err(error) => inventory.warnings.push(format!(
+                    "cannot read lock file {}: {error}",
+                    lock.display()
+                )),
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(serde_json::Value::Object(map)) => {
+                        for name in map.keys() {
+                            if !name.contains('/') {
+                                declared.insert(name.clone());
+                            }
+                        }
+                    }
+                    Ok(_) => inventory.warnings.push(format!(
+                        "invalid lock file {}: expected a JSON object",
+                        lock.display()
+                    )),
+                    Err(error) => inventory.warnings.push(format!(
+                        "invalid lock file {}: {error}",
+                        lock.display()
+                    )),
+                },
+            }
+        }
+        inventory.missing = declared
+            .into_iter()
+            .filter(|name| !name_to_dirs.contains_key(name))
+            .collect();
+        for (name, dirs) in &name_to_dirs {
+            if dirs.len() > 1 {
+                inventory.conflicts.push(PluginConflict {
+                    name: name.clone(),
+                    dirs: dirs
+                        .iter()
+                        .map(|dir| dir.display().to_string())
+                        .collect(),
+                });
+            }
+        }
+        inventory
 }
 
 /// Resolve every input path and validate the plan without starting anything.
@@ -562,6 +714,7 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
     let mut data_sources = Vec::new();
     let mut config_path = None;
     let mut config_is_dir = false;
+    let mut config_scan_dir = None;
     let mut plugin_dirs = Vec::new();
     let mut plugins = Vec::new();
     let entry;
@@ -590,6 +743,11 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
             }
             entry = Some(init.display().to_string());
             copied.push(resolved.display().to_string());
+            config_scan_dir = if config_is_dir {
+                Some(resolved.clone())
+            } else {
+                resolved.parent().map(Path::to_path_buf)
+            };
             config_path = Some(resolved);
         }
         SandboxMode::Custom => {
@@ -602,6 +760,7 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
                     }
                     entry = Some(resolved.display().to_string());
                     copied.push(resolved.display().to_string());
+                    config_scan_dir = resolved.parent().map(Path::to_path_buf);
                     config_path = Some(resolved);
                 }
                 None => {
@@ -726,17 +885,29 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
             kind: "data_dir_link",
             path: resolved.display().to_string(),
         });
-        let mut dirs = Vec::new();
-        for plugin_dir in linked_data_plugin_dirs(&resolved)? {
-            dirs.push(absolute(&plugin_dir)?);
-        }
-        linked_data_dirs.push((resolved.clone(), dirs));
+        linked_data_dirs.push(resolve_linked_data_dir(resolved.clone()));
         data_dirs.push(resolved);
     }
 
-    let inventory = inspect_plugin_inventory(seed_data_from.as_deref(), &linked_data_dirs);
+    let mut lock_sources = Vec::new();
+    let mut push_locks = |files: Vec<PathBuf>| {
+        for file in files {
+            if !lock_sources.contains(&file) {
+                lock_sources.push(file);
+            }
+        }
+    };
+    if let Some(dir) = &config_scan_dir {
+        push_locks(lock_files_in_layout(dir));
+    }
+    if let Some(seed) = &seed_data_from {
+        push_locks(lock_files_in_layout(seed));
+    }
+    for linked in &linked_data_dirs {
+        push_locks(linked.lock_files.clone());
+    }
 
-    Ok(ResolvedInput {
+    let mut resolved = ResolvedInput {
         mode,
         entry,
         config_path,
@@ -747,12 +918,15 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
         seed_data_from,
         data_dirs,
         linked_data_dirs,
+        lock_sources,
         plugin_source: spec.plugin_source(),
         copied,
         linked,
         data_sources,
-        inventory,
-    })
+        inventory: PluginInventory::default(),
+    };
+    resolved.inventory = inspect_plugin_inventory(&resolved);
+    Ok(resolved)
 }
 
 fn trust_digest(resolved: &ResolvedInput, spec: &SandboxSpec) -> String {
@@ -789,12 +963,15 @@ fn trust_digest(resolved: &ResolvedInput, spec: &SandboxSpec) -> String {
         "files": files,
         "seed_data_from": resolved.seed_data_from.as_ref().map(|p| p.display().to_string()),
         "data_dirs": resolved.data_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "linked_data_dirs": resolved.linked_data_dirs.iter().map(|(dir, plugins)| {
+        "linked_data_dirs": resolved.linked_data_dirs.iter().map(|linked| {
             serde_json::json!({
-                "data_dir": dir.display().to_string(),
-                "plugin_dirs": plugins.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "data_dir": linked.path.display().to_string(),
+                "kind": linked.kind.as_str(),
+                "plugin_dirs": linked.plugin_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "lock_files": linked.lock_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             })
         }).collect::<Vec<_>>(),
+        "lock_sources": resolved.lock_sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "allow_network": spec.allow_network(),
         "plugin_source": resolved.plugin_source.as_str(),
         "startup_timeout_ms": spec.startup_timeout().as_millis() as u64,
@@ -831,12 +1008,6 @@ impl ResolvedInput {
         };
 
         let mut inventory = self.inventory.clone();
-        if mode == SandboxMode::Custom {
-            inventory.detected += self.plugin_dirs.len();
-        }
-        if mode == SandboxMode::Bisect {
-            inventory.detected += self.plugins.len();
-        }
         for dir in &self.plugin_dirs {
             if self.plugin_source == PluginSource::Link {
                 inventory.source_dirs.push(dir.display().to_string());
@@ -882,8 +1053,18 @@ impl ResolvedInput {
         }
         if !inventory.missing.is_empty() {
             risks.push(format!(
-                "Plugins declared in lazy-lock.json but missing from the data directory: {}",
+                "Plugins declared in lazy-lock.json but not found in this sandbox: {}",
                 inventory.missing.join(", ")
+            ));
+        }
+        for warning in &inventory.warnings {
+            risks.push(warning.clone());
+        }
+        for conflict in &inventory.conflicts {
+            risks.push(format!(
+                "Plugin directory name '{}' is provided by different directories: {}",
+                conflict.name,
+                conflict.dirs.join(", ")
             ));
         }
 
@@ -1261,7 +1442,7 @@ fn describe_startup_failure(base: &str, tail: &str, plan: &SandboxPlan) -> Strin
     let mut message = format!("{base}. Log tail:\n{tail}");
     if !plan.plugins.missing.is_empty() {
         message.push_str(&format!(
-            "\nPlugins declared in lazy-lock.json but missing from the data directory: {}",
+            "\nPlugins declared in lazy-lock.json but not found in this sandbox: {}",
             plan.plugins.missing.join(", ")
         ));
     }
@@ -1477,8 +1658,8 @@ async fn launch(
             }
         }
 
-        for (_, dirs) in &resolved.linked_data_dirs {
-            for plugin_dir in dirs {
+        for linked in &resolved.linked_data_dirs {
+            for plugin_dir in &linked.plugin_dirs {
                 runtime_paths.push(plugin_dir.display().to_string());
             }
         }
@@ -2239,6 +2420,239 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn test_plan_inventory_reads_locks_without_lazy_and_classifies_data_dirs() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("init.lua"), "vim.g.x = 1").unwrap();
+        std::fs::write(
+            config.path().join("lazy-lock.json"),
+            r#"{"ghost-plugin": {"commit": "0"}}"#,
+        )
+        .unwrap();
+        let config_spec = SandboxSpec {
+            mode: Some(SandboxMode::UserConfig),
+            config_path: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let planned = plan(&config_spec).unwrap();
+        assert_eq!(planned.plugins.detected, 0);
+        assert_eq!(planned.plugins.missing, vec!["ghost-plugin"]);
+        assert!(planned.plugins.warnings.is_empty());
+        assert!(planned.requires_confirmation);
+
+        // A data directory with only a lock file is not itself a plugin.
+        let lock_only = tempfile::tempdir().unwrap();
+        std::fs::write(
+            lock_only.path().join("lazy-lock.json"),
+            r#"{"ghost-plugin": {"commit": "0"}}"#,
+        )
+        .unwrap();
+        let data_spec = SandboxSpec {
+            mode: Some(SandboxMode::Clean),
+            data_dirs: vec![lock_only.path().to_path_buf()],
+            ..Default::default()
+        };
+        let resolved = resolve(&data_spec).unwrap();
+        assert_eq!(resolved.linked_data_dirs.len(), 1);
+        assert_eq!(resolved.linked_data_dirs[0].kind, LinkedDataKind::LockOnly);
+        assert!(resolved.linked_data_dirs[0].plugin_dirs.is_empty());
+        let planned = resolved.plan(&data_spec);
+        assert_eq!(planned.plugins.detected, 0);
+        assert_eq!(planned.plugins.missing, vec!["ghost-plugin"]);
+        assert!(planned.requires_confirmation);
+
+        // An empty lazy container is also not a plugin.
+        let empty_lazy = tempfile::tempdir().unwrap();
+        std::fs::create_dir(empty_lazy.path().join("lazy")).unwrap();
+        let resolved = resolve(&SandboxSpec {
+            mode: Some(SandboxMode::Clean),
+            data_dirs: vec![empty_lazy.path().to_path_buf()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            resolved.linked_data_dirs[0].kind,
+            LinkedDataKind::DataContainer
+        );
+        assert!(resolved.linked_data_dirs[0].plugin_dirs.is_empty());
+        assert_eq!(resolved.inventory.detected, 0);
+        assert!(resolved.inventory.missing.is_empty());
+
+        // A data directory that is itself a plugin remains a direct plugin.
+        let direct = tempfile::tempdir().unwrap();
+        let plugin_dir = direct.path().join("direct-plugin");
+        std::fs::create_dir(&plugin_dir).unwrap();
+        let resolved = resolve(&SandboxSpec {
+            mode: Some(SandboxMode::Clean),
+            data_dirs: vec![plugin_dir.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            resolved.linked_data_dirs[0].kind,
+            LinkedDataKind::DirectPlugin
+        );
+        assert_eq!(
+            resolved.linked_data_dirs[0].plugin_dirs,
+            vec![plugin_dir.canonicalize().unwrap()]
+        );
+        assert_eq!(resolved.inventory.detected, 1);
+    }
+
+    #[test]
+    fn test_plan_inventory_aggregates_sources_reports_conflicts_and_bad_locks() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("init.lua"), "vim.g.x = 1").unwrap();
+        std::fs::write(
+            config.path().join("lazy-lock.json"),
+            r#"{"plugin-a": {}, "plugin-b": {}, "ghost": {}}"#,
+        )
+        .unwrap();
+        let seed = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(seed.path().join("lazy").join("plugin-a")).unwrap();
+        std::fs::write(
+            seed.path().join("lazy-lock.json"),
+            r#"{"plugin-a": {}, "plugin-b": {}}"#,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("lazy").join("plugin-a")).unwrap();
+        std::fs::create_dir_all(data.path().join("lazy").join("plugin-b")).unwrap();
+
+        let spec = SandboxSpec {
+            mode: Some(SandboxMode::UserConfig),
+            config_path: Some(config.path().to_path_buf()),
+            seed_data_from: Some(seed.path().to_path_buf()),
+            data_dirs: vec![data.path().to_path_buf()],
+            ..Default::default()
+        };
+        let planned = plan(&spec).unwrap();
+        // plugin-a appears in two different directories: count distinct dirs,
+        // report the conflict, and fill plugin-b from another source.
+        assert_eq!(planned.plugins.detected, 3);
+        assert_eq!(planned.plugins.missing, vec!["ghost"]);
+        assert_eq!(planned.plugins.conflicts.len(), 1);
+        assert_eq!(planned.plugins.conflicts[0].name, "plugin-a");
+        assert_eq!(planned.plugins.conflicts[0].dirs.len(), 2);
+        assert!(
+            planned
+                .risks
+                .iter()
+                .any(|risk| risk.contains("Plugin directory name 'plugin-a'"))
+        );
+
+        // Explicit plugin names and direct plugin directories satisfy locks.
+        let custom_entry = tempfile::tempdir().unwrap();
+        let init = custom_entry.path().join("init.lua");
+        std::fs::write(&init, "vim.g.x = 1").unwrap();
+        std::fs::write(
+            custom_entry.path().join("lazy-lock.json"),
+            r#"{"direct-plugin": {}, "plugin_a": {}}"#,
+        )
+        .unwrap();
+        let direct = tempfile::tempdir().unwrap();
+        let plugin_dir = direct.path().join("direct-plugin");
+        std::fs::create_dir(&plugin_dir).unwrap();
+        let bisect_a = tempfile::tempdir().unwrap();
+        let bisect_dir = bisect_a.path().join("some-dir");
+        std::fs::create_dir(&bisect_dir).unwrap();
+        let planned = plan(&SandboxSpec {
+            mode: Some(SandboxMode::Custom),
+            config_path: Some(init),
+            plugin_dirs: vec![plugin_dir],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(planned.plugins.detected, 1);
+        assert_eq!(planned.plugins.missing, vec!["plugin_a"]);
+        let planned = plan(&SandboxSpec {
+            mode: Some(SandboxMode::Bisect),
+            plugins: vec![PluginSpec {
+                name: "plugin_a".to_string(),
+                dir: bisect_dir,
+                module: None,
+                dependencies: Vec::new(),
+                source: PluginSource::Copy,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(planned.plugins.detected, 1);
+
+        // A malformed lock file names its source in a warning, and the warning
+        // is also surfaced as a plan risk.
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join("init.lua"), "vim.g.x = 1").unwrap();
+        let broken_lock = broken.path().join("lazy-lock.json");
+        std::fs::write(&broken_lock, "{ not json").unwrap();
+        let planned = plan(&SandboxSpec {
+            mode: Some(SandboxMode::UserConfig),
+            config_path: Some(broken.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(planned.plugins.warnings.len(), 1);
+        assert!(
+            planned.plugins.warnings[0].contains(&broken_lock.display().to_string()),
+            "{:?}",
+            planned.plugins.warnings
+        );
+        assert!(
+            planned.plugins.warnings[0].contains("invalid lock file"),
+            "{:?}",
+            planned.plugins.warnings
+        );
+        assert!(
+            planned
+                .risks
+                .iter()
+                .any(|risk| risk.contains("invalid lock file")),
+            "{:?}",
+            planned.risks
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&broken_lock, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            if std::fs::read_to_string(&broken_lock).is_err() {
+                let planned = plan(&SandboxSpec {
+                    mode: Some(SandboxMode::UserConfig),
+                    config_path: Some(broken.path().to_path_buf()),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert!(
+                    planned
+                        .plugins
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains("cannot read lock file")),
+                    "{:?}",
+                    planned.plugins.warnings
+                );
+            }
+            let _ = std::fs::set_permissions(&broken_lock, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn test_plan_digest_includes_directory_resolution() {
+        let data = tempfile::tempdir().unwrap();
+        let spec = SandboxSpec {
+            mode: Some(SandboxMode::Clean),
+            data_dirs: vec![data.path().to_path_buf()],
+            ..Default::default()
+        };
+        let direct = plan(&spec).unwrap().trust_digest;
+        // Adding a lock file changes the directory from direct plugin to
+        // lock-only; the digest must change so confirmation is repeated.
+        std::fs::write(data.path().join("lazy-lock.json"), r#"{"ghost": {}}"#).unwrap();
+        let lock_only = plan(&spec).unwrap().trust_digest;
+        assert_ne!(direct, lock_only);
     }
 
     #[test]

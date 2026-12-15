@@ -24,6 +24,10 @@ Read `references/connection-safety.md` first. The default is read-only.
   plan digest.
 - Do not claim the fix works unless the reproducing assertion failed before
   and passed after, with the same inputs and expected values.
+- `ready` only means the RPC channel is reachable, not that the configuration
+  loaded cleanly. Before and after a change, inspect startup messages,
+  `v:errmsg` and behavior assertions. Keep an experiment whose startup
+  reported errors alive for inspection instead of treating `ready` as proof.
 
 ## Workflow
 
@@ -57,13 +61,21 @@ Read `references/connection-safety.md` first. The default is read-only.
      (not read-only, no copy, `isolation_not_guaranteed: true`).
    Network access is disabled by default (`allow_network: false`). The plan
    reports `network_allowed`, `network_boundary`, `data_sources`,
-   `plugins.detected` and `plugins.missing`. If plugins declared in
-   `lazy-lock.json` are missing, report those names instead of a generic
+   `plugins.detected`, `plugins.missing`, `plugins.warnings` and
+   `plugins.conflicts`. Lock declarations are collected from the config
+   directory, seed and data directories in supported layouts, then compared
+   with the directories actually mounted or copied; a listed name means "not
+   found in this sandbox", not that the host is missing it. Malformed or
+   unreadable lock files are reported with their source. If plugins declared
+   in `lazy-lock.json` are missing, report those names instead of a generic
    startup failure. Use `startup_timeout_ms` (default 60000, maximum
    180000) and `ttl_ms` (default 900000) as needed.
 4. **Create and reproduce.** Confirm the plan digest with the user and call
    `debug_sandbox` with `action: "create"`, `confirm_trusted: true` and the
-   exact `trust_digest` from the plan (`plan.trust_digest`). Use
+   exact `trust_digest` from the plan (`plan.trust_digest`). `ready` only
+   means the RPC channel is reachable: inspect startup messages
+   (`messages` probe), `v:errmsg` and behavior assertions, and keep the
+   experiment alive for inspection when startup reported errors. Use
    `debug_reproduce_issue` or `debug_sandbox` `action: "run"` with fixed
    steps (`query`, `assert`, `lua`, `command`, `keys`) to reproduce the
    original symptom. Keep the failing steps as the baseline.
@@ -94,8 +106,10 @@ Read `references/connection-safety.md` first. The default is read-only.
   `trust_digest`) and ask for confirmation; do not retry with the old digest.
 - `sandbox_start_failed`: report `stage`, `log_tail`, `cleanup`,
   `residual_pid`, `plugins.missing` and any network-disabled evidence.
-- Missing plugins: report the exact names from `plugins.missing`; do not
-  enable network or claim the configuration is broken.
+- Missing plugins: report the exact names from `plugins.missing` as not
+  found in this sandbox; do not enable network, infer the host lacks them, or
+  claim the configuration is broken. Include any `plugins.warnings` source
+  paths and `plugins.conflicts`.
 - The symptom does not reproduce in the sandbox: report the difference
   between sandbox and live environment (config copy, data directory,
   runtimepath order, startup timing); do not fabricate a fix.
