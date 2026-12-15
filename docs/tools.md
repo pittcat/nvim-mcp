@@ -120,8 +120,12 @@ Every answer uses the same envelope:
   `truncated_record`; `null` when the answer is not a list
 
 Records carry `source` (`observed`, `inferred` or `unknown`) and the `basis`
-(the API or script) they come from. Lists default to 50 records per page, at
-most 200 records and 64 KiB; continue with `page.next_cursor`.
+(the API or script) they come from. Lists default to 50 records per page and
+at most 200 records; continue with `page.next_cursor`. Every debug response,
+including outer fields, warnings and snapshot differences, is bounded to
+64 KiB total: records are dropped whole until the encoded response fits, and
+oversized fields or warnings are shortened with a warning and truncation
+markers. Truncated responses never claim to be complete.
 
 ### Read-only probes
 
@@ -173,42 +177,68 @@ most 200 records and 64 KiB; continue with `page.next_cursor`.
   - Parameters: `connection_id`, `name`, `filter`, `limit`, `cursor`
   - Returns: for lazy.nvim, install and load evidence, declared triggers,
     dependencies, dependents and recorded errors; without a supported
-    manager, native directory information with an unknown load state
+    manager, native directory information with an unknown load state.
+    Manager state and module cache are reported separately: `loaded` only
+    when the manager's loaded record is set (a `false` value is not load
+    evidence), `not_loaded` when installed but not loaded, `module_cached`
+    when only a same-named module cache exists, and `not_installed` when
+    the directory is missing. Evidence distinguishes missing, `false` and
+    real values
   - Side effects: none; no plugin is loaded
 
 - **`debug_inspect_lsp`**: Explain language server state for a buffer
-  - Parameters: `connection_id`, `buffer`, `log_tail` (omit for no log)
+  - Parameters: `connection_id`, `buffer`, `log_tail` (omit for no log;
+    at most 200 tail lines)
   - Returns: attached clients, configuration root, command availability,
     capabilities, diagnostics, formatter candidates and whether `definition`
-    is available with its basis
+    is available with its basis. When `log_tail` is set, only the last
+    64 KiB of the LSP log file is read and only the requested tail lines
+    are returned; reading a larger file or returning fewer lines adds a
+    warning
   - Side effects: none; no client is started and nothing is formatted
 
 - **`debug_inspect_treesitter`**: Explain parser state at a position
   - Parameters: `connection_id`, `buffer`, `row` (zero-based), `col`
     (zero-based byte column)
-  - Returns: language, injections, parser availability, node and captures
-  - Side effects: none; no parser is installed
+  - Returns: language, injections, parser availability, node and captures.
+    Read-only probes only use a parser already attached to the buffer via
+    the active highlighter; if none exists the answer is
+    `parser.available: false`, `parser.source: "unknown"` and a `basis`
+    explaining that no parser was created. Language availability is still
+    reported from `vim.treesitter.language.inspect` without creating one
+  - Side effects: none; no parser is created or installed on a live
+    instance (only experiment instances may create and parse)
 
 - **`debug_inspect_highlight`**: Explain what highlights a position
   - Parameters: `connection_id`, `buffer`, `row`, `col` (byte column)
   - Returns: syntax groups, treesitter captures, semantic tokens, extmarks
     with namespace and priority, highlight definitions with links, per-window
-    differences, and the final layer when one clearly wins
+    differences, and the final layer when one clearly wins. When no parser
+    is already attached to the buffer, the treesitter layer is reported as
+    `data.treesitter = { available: false, source: "unknown", basis }` with
+    a warning; the probe never creates a parser
   - Side effects: none. Out-of-range positions are refused
 
 ### Temporary observation
 
 - **`debug_trace`**: Record autocommand events for a limited time
   - Parameters: `connection_id`, `action` (`start`, `get`, `stop`, `clear`),
-    `trace_id`, `events`, `buffer`, `user_pattern`, `duration_ms` (default
-    30000, maximum 120000), `capacity` (default 500, maximum 2000), `after`,
-    `limit`, `cursor`
+    `trace_id`, `events` (at most 64 valid Neovim events), `buffer`,
+    `user_pattern`, `duration_ms` (default 30000, maximum 120000),
+    `retention_ms` (default 60000, maximum 120000), `capacity` (default 500,
+    maximum 2000), `after`, `limit`, `cursor`
   - Returns: the trace handle and ordered events with sequence number and
     time, plus the number of dropped events
   - Notes: records events that fired, never how often a registered callback
-    ran. `stop` freezes the record; a trace expires on its own and removes
-    its listeners. A handle stops working after the connection is replaced
-    or disconnected
+    ran. Unknown event names are refused. Event payload text is truncated
+    per event. `stop` freezes the record and starts an independent
+    retention timer (`retention_ms`); the frozen record stays readable until
+    that timer expires, then is released on the target and in the session.
+    A trace that reaches its duration without `stop` removes its listeners
+    and data. `clear` reports target failures instead of pretending success.
+    Disconnecting or replacing a connection clears the traces of every
+    session that shares it. A handle stops working after the connection is
+    replaced or disconnected
 
 - **`debug_snapshot`**: Capture and compare configuration state
   - Parameters: `action` (`create`, `list`, `diff`, `delete`),
@@ -216,13 +246,17 @@ most 200 records and 64 KiB; continue with `page.next_cursor`.
     `buffer`
   - Sections: `options`, `keymaps`, `commands`, `autocmds`, `plugins`,
     `modules`, `runtimepath`, `lsp`, `highlights`
-  - Returns: snapshot metadata, or per-section `added`, `removed`,
-    `changed` and `uncomparable` entries
+  - Returns: snapshot metadata with both `collection_started_at` and
+    `collected_at`, or per-section `added`, `removed`, `changed` and
+    `uncomparable` entries
   - Notes: snapshots live in session memory (15 minutes idle expiry,
-    16 MiB per session) and stay comparable after the connection is gone.
-    Entries are paired by file path, scope and identity; unnamed buffers
-    and truncated sections are listed as `uncomparable` instead of as
-    changes
+    16 MiB per session; the byte budget includes labels and every retained
+    field, not only sections) and stay comparable after the connection is
+    gone. Entries are paired by file path, scope and identity; unnamed
+    buffers and truncated sections are listed as `uncomparable` instead of
+    as changes. Expired snapshots, expired traces and closed experiment
+    records have final deletion deadlines so long-lived sessions reclaim
+    their memory
 
 ### Isolated experiments
 
@@ -232,52 +266,87 @@ most 200 records and 64 KiB; continue with `page.next_cursor`.
     `minimal`, `user_config`, `custom`, `bisect`), `config_path`,
     `plugin_dirs`, `files`, `plugins`, `label`, `confirm_trusted`, `steps`,
     `timeout_ms`
-  - Returns: the plan with entry points and risks, the experiment handle,
-    step results or the cleanup report
+  - Returns: the plan with entry points, risks and a `trust_digest`, the
+    experiment handle with its own `pid` and `private_root`, step results
+    or the cleanup report
   - Notes: each instance gets a private directory, XDG directories and RPC
     socket, so it never appears in `get_targets`. `user_config`, `custom`
     and `bisect` run caller-supplied configuration and require
-    `confirm_trusted: true`. Start-up waits at most 10 seconds. `destroy`
-    asks the instance to quit, kills it if needed, then removes the private
-    directory. The nvim-mcp plugin does not start its server inside an
+    `confirm_trusted: true`; the confirmation is bound to the exact entry,
+    plugin and dependency list in `trust_digest`, so changing the
+    configuration (including starting bisect from a clean/minimal
+    experiment or replacing its plugin list) asks for a new confirmation.
+    Plugin names are validated as single safe path components and rejected
+    if duplicated; copied destinations are server-generated directory IDs
+    and are verified to stay inside the private directory. Runtime paths
+    reach Neovim as a structured environment list, never interpolated into
+    an Ex command. `open` steps only accept files inside the experiment's
+    private directory. Start-up (socket wait, RPC connect and handshake) has
+    one unified 10-second deadline. `destroy` asks the instance to quit,
+    kills and reaps it if needed, then removes the private directory; the
+    child handle stays owned until reaped, so cancelling a destroy does not
+    leak a process. The nvim-mcp plugin does not start its server inside an
     experiment
 
 - **`debug_reproduce_issue`**: Replay steps and compare before and after
   - Parameters: `experiment_id`, `steps`, `snapshot_sections`, `timeout_ms`
   - Returns: step results with messages, the verdict, and the snapshot
-    difference between before and after
-  - Notes: the first step that fails, times out or errors ends the run
+    difference between before and after (bounded to 64 KiB)
+  - Notes: the first step that fails, times out or errors ends the run.
+    Steps can run arbitrary Lua (`lua`, `wait`, `assert.lua`) and Ex
+    commands (`command`) inside the experiment instance with the current
+    user's permissions and side effects; only use steps you trust
 
 - **`debug_check_health`**: Run `:checkhealth` for one component
   - Parameters: `experiment_id` (or `mode` and `config_path`), `component`,
     `timeout_ms`
   - Returns: the report, with `status` `checked`, `component_missing` or
     `check_failed`
-  - Notes: runs in a separate child process
+  - Notes: runs in a separate child process. Passing an experiment requires
+    that its confirmed configuration digest still matches the executed
+    configuration; otherwise confirmation is required
 
 - **`debug_profile`**: Measure start-up, callback and Lua cost
   - Parameters: `experiment_id`, `measures` (`startup`, `callbacks`, `lua`),
     `samples` (default 3, maximum 10), `steps`, `timeout_ms`
   - Returns: cold and warm start-up samples with median, per-event callback
-    counts and times, Lua heap before and after, and what was not covered
+    counts and times (keyed by registration ID, actual fired event and
+    definition), per-plugin callback and start-up attribution
+    (`callbacks_by_plugin`, `startup.by_plugin`, with unmatched entries kept
+    as `unknown`), Lua heap before and after, `warnings`, and what was not
+    covered
   - Notes: only experiment instances are instrumented; a live instance is
-    never wrapped
+    never wrapped. If the warm seed cannot be saved, later samples are
+    labeled `cold` and a warning is reported
 
 - **`debug_bisect_plugins`**: Narrow a stable failure to a plugin set
   - Parameters: `action` (`start`, `status`, `cancel`), `experiment_id`,
     `bisect_id`, `plugins`, `steps` (must contain an `assert`), `budget`
-    (default 32), `timeout_ms`
+    (default 32), `timeout_ms`, `confirm_trusted` (required when the
+    configuration differs from the confirmed experiment)
   - Returns: a verified local minimum with single-plugin results and the
     trial log, or an explicit reason why the result is undecided
-  - Notes: every trial runs in a fresh instance
+  - Notes: every trial runs in a fresh instance. Plugin load errors make a
+    trial `invalid`; a failure on a different assertion than the baseline
+    is not accepted as the same fault, and an unstable failure identity is
+    reported as `inconclusive`. Configurations that cannot be filtered
+    into plugin trials are reported as `inconclusive` instead of being
+    silently simplified. Background jobs are cancelled and their sandboxes
+    released when the session closes
 
 #### Steps
 
 `steps` is a list of objects with a `type`:
 
-- `open`: open a file from the experiment's working directory (`path`)
-- `lua`: run a Lua chunk; the first returned value is reported (`code`)
-- `command`: run an Ex command (`command`)
+- `open`: open a file from the experiment's private working directory
+  (`path`); paths whose canonical location is outside the experiment
+  directory are refused
+- `lua`: run a Lua chunk; the first returned value is reported (`code`).
+  This executes arbitrary code in the experiment with the current user's
+  permissions and side effects
+- `command`: run an Ex command (`command`). This also executes arbitrary
+  commands in the experiment with the current user's permissions and side
+  effects
 - `trigger`: fire an autocommand event (`event`, `pattern`, `data`)
 - `wait`: wait until a Lua expression is truthy (`condition`, `timeout_ms`)
 - `query`: run a read-only probe (`probe`, `params`)

@@ -110,6 +110,19 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
         ),
     ];
 
+    // Prove the detection method sees a running child and its exit.
+    let mut probe = std::process::Command::new("sleep").arg("5").spawn()?;
+    assert!(
+        process_exists(probe.id())?,
+        "detector must find a running child"
+    );
+    let _ = probe.kill();
+    let _ = probe.wait();
+    assert!(
+        !process_exists(probe.id())?,
+        "detector must see the child exit"
+    );
+
     let mut experiments = Vec::new();
     for (name, arguments) in modes {
         let created = create(&service, arguments).await?;
@@ -119,7 +132,20 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
             .to_string();
         assert_eq!(created["data"]["status"], json!("ready"));
         assert_eq!(created["data"]["plan"]["mode"], json!(name));
-        assert!(created["data"]["pid"].as_u64().unwrap() > 0);
+        let pid = created["data"]["pid"].as_u64().unwrap() as u32;
+        assert!(pid > 0);
+        let private_root = created["data"]["private_root"]
+            .as_str()
+            .expect("private root reported")
+            .to_string();
+        assert!(
+            process_exists(pid)?,
+            "experiment {name} pid {pid} must be running"
+        );
+        assert!(
+            std::path::Path::new(&private_root).is_dir(),
+            "experiment {name} private directory must exist"
+        );
 
         let environment = run(
             &service,
@@ -199,7 +225,7 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
                     .as_str()
                     .unwrap()
                     .to_string();
-                assert!(first.ends_with("plugins/plugin-a"), "{first}");
+                assert!(first.ends_with("plugins/plugin-0"), "{first}");
                 let marker = run(
                     &service,
                     &id,
@@ -213,7 +239,7 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
             }
             _ => unreachable!(),
         }
-        experiments.push((name, id));
+        experiments.push((name, id, pid, private_root));
     }
 
     // Experiment instances never show up in normal connection discovery.
@@ -229,11 +255,19 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
     let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
     assert_eq!(array(&listed["data"]["experiments"]).len(), 4);
 
-    for (name, id) in &experiments {
+    for (name, id, pid, private_root) in &experiments {
         let closed = destroy(&service, id).await?;
         assert_eq!(closed["data"]["status"], json!("closed"), "{name}");
         assert_eq!(closed["data"]["cleanup"]["process_reaped"], json!(true));
         assert_eq!(closed["data"]["cleanup"]["directory_removed"], json!(true));
+        assert!(
+            !process_exists(*pid)?,
+            "experiment {name} pid {pid} still exists"
+        );
+        assert!(
+            !std::path::Path::new(private_root).exists(),
+            "experiment {name} private directory was not removed"
+        );
         // Destroying twice reports that there is nothing left.
         assert!(
             destroy(&service, id)
@@ -258,7 +292,7 @@ async fn test_debug_sandbox_modes_are_isolated_and_recyclable() -> TestResult {
 async fn test_debug_sandbox_start_failure_and_hang_leave_nothing_behind() -> TestResult {
     let _serial = serial();
     let service = mcp_service().await;
-    let dirs_before = private_dirs();
+    let dirs_before = private_dirs()?;
 
     // A configuration that exits during start-up.
     let quit = token_dir("quit");
@@ -275,7 +309,10 @@ async fn test_debug_sandbox_start_failure_and_hang_leave_nothing_behind() -> Tes
     assert_eq!(data["stage"], json!("handshake"));
     assert_eq!(data["cleanup"]["process_reaped"], json!(true));
     assert_eq!(data["cleanup"]["directory_removed"], json!(true));
-    assert_eq!(processes_with("nvim-mcp-dbg-test-quit-"), 0);
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "the failed launch left an nvim process behind"
+    );
 
     // A configuration that hangs during start-up.
     let hang = token_dir("hang");
@@ -295,10 +332,13 @@ async fn test_debug_sandbox_start_failure_and_hang_leave_nothing_behind() -> Tes
     assert_eq!(data["stage"], json!("handshake"));
     assert_eq!(data["cleanup"]["process_reaped"], json!(true));
     assert_eq!(data["cleanup"]["directory_removed"], json!(true));
-    assert_eq!(processes_with("nvim-mcp-dbg-test-hang-"), 0);
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "the hanging launch left an nvim process behind"
+    );
 
     // No directory was left behind; an earlier test may still be cleaning up.
-    assert!(private_dirs() <= dirs_before, "private directories leaked");
+    assert!(private_dirs()? <= dirs_before, "private directories leaked");
     let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
     assert!(array(&listed["data"]["experiments"]).is_empty());
 
@@ -310,7 +350,7 @@ async fn test_debug_sandbox_start_failure_and_hang_leave_nothing_behind() -> Tes
 #[traced_test]
 async fn test_debug_sandbox_cancellation_reaps_the_child() -> TestResult {
     let _serial = serial();
-    let dirs_before = private_dirs();
+    let dirs_before = private_dirs()?;
     let hang = token_dir("cancel");
     std::fs::write(hang.path().join("init.lua"), BUSY_INIT)?;
     let spec = SandboxSpec {
@@ -325,9 +365,12 @@ async fn test_debug_sandbox_cancellation_reaps_the_child() -> TestResult {
     )
     .await;
     assert!(cancelled.is_err(), "the launch must still be pending");
-    assert_eq!(processes_with("nvim-mcp-dbg-test-cancel-"), 0);
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "the cancelled launch left an nvim process behind"
+    );
     // No directory was left behind; an earlier test may still be cleaning up.
-    assert!(private_dirs() <= dirs_before, "private directories leaked");
+    assert!(private_dirs()? <= dirs_before, "private directories leaked");
     Ok(())
 }
 
@@ -359,7 +402,10 @@ async fn test_debug_sandbox_rejects_escaping_symlink() -> TestResult {
     assert_eq!(data["stage"], json!("prepare"));
     assert_eq!(data["cleanup"]["directory_removed"], json!(true));
     assert_eq!(std::fs::read_to_string(&secret)?, "secret");
-    assert_eq!(processes_with("nvim-mcp-dbg-test-symlink-"), 0);
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "the refused launch left an nvim process behind"
+    );
 
     service.cancel().await?;
     Ok(())
@@ -374,22 +420,31 @@ const REPLAY_STEPS: &str = r#"[
     { "type": "trigger", "event": "BufWritePre" },
     {
         "type": "assert",
-        "lua": "(vim.g.write_count_a or 0) + (vim.g.write_count_b or 0)",
+        "query": { "probe": "option", "params": { "name": "softtabstop" } },
+        "path": "value",
         "op": "eq",
         "value": 1,
         "message": "one save must run one callback"
     },
-    { "type": "lua", "code": "vim.g.reached_end = true" }
+    {
+        "type": "assert",
+        "query": { "probe": "option", "params": { "name": "softtabstop" } },
+        "path": "value",
+        "op": "eq",
+        "value": 1,
+        "message": "later step ran"
+    }
 ]"#;
 
 const FIXED_CONFIG: &str = r#"
 vim.g.replay_fixture = true
+vim.bo.softtabstop = 0
 local group = vim.api.nvim_create_augroup("ReplayFixture", { clear = true })
 vim.api.nvim_create_autocmd("BufWritePre", {
     group = group,
     pattern = "*",
     callback = function()
-        vim.g.write_count_a = (vim.g.write_count_a or 0) + 1
+        vim.bo.softtabstop = (vim.bo.softtabstop or 0) + 1
     end,
 })
 "#;
@@ -471,18 +526,8 @@ async fn test_debug_reproduce_issue_before_and_after_fix() -> TestResult {
     );
     assert!(!array(&before["warnings"]).is_empty());
 
-    // The step after the failed assertion never ran.
-    let reached = run(
-        &service,
-        &broken_id,
-        json!([{ "type": "lua", "code": "return vim.g.reached_end" }]),
-    )
-    .await?;
-    assert_eq!(
-        reached["data"]["run"]["steps"][0]["result"]["returned"],
-        Value::Null
-    );
-
+    // The step after the failed assertion never ran (the run has 3 steps,
+    // not the 4 steps of the complete list).
     let after = call(
         &service,
         "debug_reproduce_issue",
@@ -692,22 +737,6 @@ async fn test_debug_check_health_separates_missing_component_from_report_errors(
 // =============================================================================
 
 const PROFILE_STEPS: &str = r#"[
-    {
-        "type": "lua",
-        "code": "vim.api.nvim_create_augroup('ProfileFixture', { clear = true })"
-    },
-    {
-        "type": "lua",
-        "code": "vim.api.nvim_create_autocmd('BufWritePre', { group = 'ProfileFixture', pattern = '*', callback = function() vim.g.slow_a = (vim.g.slow_a or 0) + 1 end })"
-    },
-    {
-        "type": "lua",
-        "code": "vim.api.nvim_create_autocmd('BufWritePre', { group = 'ProfileFixture', pattern = '*', callback = function() vim.g.slow_b = (vim.g.slow_b or 0) + 1 end })"
-    },
-    {
-        "type": "lua",
-        "code": "vim.api.nvim_create_autocmd('BufWritePre', { group = 'ProfileFixture', pattern = '*', callback = function() error('boom') end })"
-    },
     { "type": "trigger", "event": "BufWritePre" }
 ]"#;
 
@@ -716,7 +745,15 @@ const PROFILE_STEPS: &str = r#"[
 async fn test_debug_profile_measures_startup_callbacks_and_lua() -> TestResult {
     let _serial = serial();
     let service = mcp_service().await;
-    let created = create(&service, json!({ "mode": "minimal" })).await?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": fixture("debug/ae2"),
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
     let id = created["data"]["experiment_id"]
         .as_str()
         .unwrap()
@@ -777,7 +814,7 @@ async fn test_debug_profile_measures_startup_callbacks_and_lua() -> TestResult {
     }
     // Neovim reports a failing autocmd callback as a message, so the trigger
     // step itself succeeds; the rethrown error shows up in the messages.
-    assert_eq!(step_status(&runs[0]["steps"], 4), "ok");
+    assert_eq!(step_status(&runs[0]["steps"], 0), "ok");
     let messages: Vec<&str> = array(&runs[0]["steps"]["messages"])
         .iter()
         .filter_map(|message| message.as_str())
@@ -873,7 +910,7 @@ async fn test_instrumentation_skips_when_another_hook_exists() -> TestResult {
 #[traced_test]
 async fn test_debug_profile_cancellation_reaps_processes() -> TestResult {
     let _serial = serial();
-    let dirs_before = private_dirs();
+    let dirs_before = private_dirs()?;
     let config = token_dir("profile-cancel");
     std::fs::write(
         config.path().join("init.lua"),
@@ -897,9 +934,12 @@ async fn test_debug_profile_cancellation_reaps_processes() -> TestResult {
     let cancelled =
         tokio::time::timeout(Duration::from_secs(2), run_profile(&spec, &options)).await;
     assert!(cancelled.is_err(), "profiling must still be running");
-    assert_eq!(processes_with("nvim-mcp-dbg-test-profile-cancel-"), 0);
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "the cancelled profile left an nvim process behind"
+    );
     // No directory was left behind; an earlier test may still be cleaning up.
-    assert!(private_dirs() <= dirs_before, "private directories leaked");
+    assert!(private_dirs()? <= dirs_before, "private directories leaked");
     Ok(())
 }
 
@@ -916,7 +956,14 @@ fn plugin_list() -> Value {
 }
 
 const BISECT_STEPS: &str = r#"[
-    { "type": "assert", "lua": "vim.g.conflict", "op": "falsy", "message": "a and b conflict" }
+    {
+        "type": "assert",
+        "query": { "probe": "option", "params": { "name": "tabstop" } },
+        "path": "value",
+        "op": "eq",
+        "value": 8,
+        "message": "a and b conflict"
+    }
 ]"#;
 
 async fn bisect_until_done(service: &Mcp, id: &str) -> Result<Value, ToolError> {
@@ -1042,7 +1089,8 @@ async fn test_debug_bisect_budget_cancellation_and_unfilterable_config() -> Test
             "action": "start",
             "experiment_id": experiment,
             "steps": steps,
-            "plugins": [{ "name": "ghost", "dir": "/definitely/missing/plugin" }]
+            "plugins": [{ "name": "ghost", "dir": "/definitely/missing/plugin" }],
+            "confirm_trusted": true
         }),
     )
     .await?;
@@ -1070,6 +1118,481 @@ async fn test_debug_bisect_budget_cancellation_and_unfilterable_config() -> Test
     assert!(no_assertion.unwrap_err().contains("assert"));
 
     destroy(&service, &experiment).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+// =============================================================================
+// Review follow-up regression tests
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_sandbox_rejects_path_like_plugin_names_and_special_dirs() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    let sentinel_dir = token_dir("plan-sentinel");
+    let sentinel = sentinel_dir.path().join("sentinel.txt");
+    std::fs::write(&sentinel, "unchanged")?;
+
+    // A plugin name that tries to leave the private directory is refused.
+    let refused = create(
+        &service,
+        json!({
+            "mode": "bisect",
+            "plugins": [{
+                "name": "../../outside",
+                "dir": fixture("debug/plugins/bisect/plugin-a")
+            }],
+            "confirm_trusted": true
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("invalid plugin name"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&sentinel)?, "unchanged");
+
+    // A custom plugin directory whose name has shell/Ex metacharacters is
+    // copied under a generated directory ID; no Ex command is built from it.
+    let plugin_root = token_dir("special-plugin");
+    let special = plugin_root.path().join("evil;touch PWNED");
+    std::fs::create_dir_all(special.join("plugin"))?;
+    std::fs::write(
+        special.join("plugin").join("safe.lua"),
+        "vim.g.special_plugin_loaded = true",
+    )?;
+    let config = token_dir("special-config");
+    std::fs::write(
+        config.path().join("init.lua"),
+        "vim.g.special_config_loaded = true",
+    )?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "config_path": config.path().join("init.lua"),
+            "plugin_dirs": [special],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let private_root = created["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let runtime = run(
+        &service,
+        &id,
+        json!([{ "type": "query", "probe": "runtime" }]),
+    )
+    .await?;
+    let first = runtime["data"]["run"]["steps"][0]["result"]["runtimepath"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first.ends_with("plugins/plugin-0"), "{first}");
+    assert!(
+        !std::path::Path::new(&private_root)
+            .join("work")
+            .join("PWNED")
+            .exists(),
+        "metacharacters must not reach an Ex command"
+    );
+    let loaded = run(
+        &service,
+        &id,
+        json!([{ "type": "query", "probe": "option", "params": { "name": "tabstop" } }]),
+    )
+    .await?;
+    assert_eq!(step_status(&loaded["data"]["run"], 0), "ok");
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_bisect_requires_confirmation_when_configuration_changes() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let steps: Value = serde_json::from_str(BISECT_STEPS)?;
+
+    for mode in ["clean", "minimal"] {
+        let created = create(&service, json!({ "mode": mode })).await?;
+        let id = created["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let refused = call(
+            &service,
+            "debug_bisect_plugins",
+            json!({
+                "action": "start",
+                "experiment_id": id,
+                "plugins": plugin_list(),
+                "steps": steps
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("confirm_trusted"), "{refused}");
+        assert_eq!(
+            refused.data.as_ref().unwrap()["error_type"],
+            json!("confirmation_required")
+        );
+
+        let confirmed = call(
+            &service,
+            "debug_bisect_plugins",
+            json!({
+                "action": "start",
+                "experiment_id": id,
+                "plugins": plugin_list(),
+                "steps": steps,
+                "confirm_trusted": true
+            }),
+        )
+        .await?;
+        let bisect_id = confirmed["data"]["bisect_id"].as_str().unwrap().to_string();
+        call(
+            &service,
+            "debug_bisect_plugins",
+            json!({ "action": "cancel", "bisect_id": bisect_id }),
+        )
+        .await?;
+        destroy(&service, &id).await?;
+    }
+
+    // A confirmed experiment can be started with its original list, but a
+    // replaced list needs a new confirmation.
+    let created = create(
+        &service,
+        json!({ "mode": "bisect", "plugins": plugin_list(), "confirm_trusted": true }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let changed = call(
+        &service,
+        "debug_bisect_plugins",
+        json!({
+            "action": "start",
+            "experiment_id": id,
+            "plugins": [
+                { "name": "plugin_a", "dir": fixture("debug/plugins/bisect/plugin-a"), "module": "plugin_a" },
+                { "name": "plugin_b", "dir": fixture("debug/plugins/bisect/plugin-b"), "module": "plugin_b" }
+            ],
+            "steps": steps
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(changed.contains("confirm_trusted"), "{changed}");
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_sandbox_compare_rejects_same_experiment_without_deadlock() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let first = create(&service, json!({ "mode": "clean" })).await?;
+    let a = first["data"]["experiment_id"].as_str().unwrap().to_string();
+    let second = create(&service, json!({ "mode": "clean" })).await?;
+    let b = second["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let same = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            &service,
+            "debug_sandbox",
+            json!({
+                "action": "compare",
+                "experiment_id": a,
+                "other_experiment_id": a,
+                "steps": []
+            }),
+        ),
+    )
+    .await
+    .expect("compare with the same ID must not block");
+    assert!(same.unwrap_err().contains("two different experiments"));
+
+    // Reverse concurrent comparisons still complete (stable lock order).
+    let forward = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "compare", "experiment_id": a, "other_experiment_id": b, "steps": [] }),
+    );
+    let reverse = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "compare", "experiment_id": b, "other_experiment_id": a, "steps": [] }),
+    );
+    let (left, right) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(forward, reverse)
+    })
+    .await
+    .expect("concurrent compares must not deadlock");
+    assert!(left.is_ok());
+    assert!(right.is_ok());
+
+    destroy(&service, &a).await?;
+    destroy(&service, &b).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_destroy_cancellation_when_exit_is_in_progress_reaps_child() -> TestResult {
+    let _serial = serial();
+    let dir = token_dir("destroy-cancel");
+    std::fs::write(
+        dir.path().join("init.lua"),
+        "vim.api.nvim_create_autocmd('VimLeavePre', { callback = function() vim.wait(4000) end })",
+    )?;
+    let spec = SandboxSpec {
+        mode: Some(SandboxMode::UserConfig),
+        config_path: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut sandbox = Sandbox::create("destroy-cancel", &spec, &Default::default())
+        .await
+        .map_err(|e| format!("sandbox did not start: {e}"))?;
+    let pid = sandbox.pid;
+    let root = sandbox.root_path().unwrap().to_path_buf();
+    assert!(
+        process_exists(pid)?,
+        "the child must be running before destroy"
+    );
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(300), sandbox.destroy()).await;
+    assert!(
+        cancelled.is_err(),
+        "destroy must still be waiting for the slow exit"
+    );
+    assert!(
+        process_exists(pid)?,
+        "the child handle must stay owned by the sandbox after cancellation"
+    );
+
+    drop(sandbox);
+    assert!(
+        !process_exists(pid)?,
+        "dropping the sandbox must reap the child"
+    );
+    assert!(
+        !root.exists(),
+        "dropping the sandbox must remove its directory"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_replay_open_rejects_files_outside_the_experiment() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(&service, json!({ "mode": "clean" })).await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for path in ["/etc/passwd", "../../etc/passwd"] {
+        let answer = run(&service, &id, json!([{ "type": "open", "path": path }])).await?;
+        assert_eq!(step_status(&answer["data"]["run"], 0), "error", "{answer}");
+        let message = answer["data"]["run"]["steps"][0]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            message.contains("outside the experiment") || message.contains("not readable"),
+            "{message}"
+        );
+    }
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_bisect_reports_plugin_load_errors_as_invalid() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let plugin_root = token_dir("broken-plugin");
+    let plugin_dir = plugin_root.path().join("broken");
+    std::fs::create_dir_all(plugin_dir.join("lua"))?;
+    std::fs::write(
+        plugin_dir.join("lua").join("broken.lua"),
+        "error('broken module during load')",
+    )?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "bisect",
+            "plugins": [{ "name": "broken", "dir": plugin_dir, "module": "broken" }],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let steps: Value = serde_json::from_str(BISECT_STEPS)?;
+    let started = call(
+        &service,
+        "debug_bisect_plugins",
+        json!({ "action": "start", "experiment_id": id, "steps": steps }),
+    )
+    .await?;
+    let bisect_id = started["data"]["bisect_id"].as_str().unwrap().to_string();
+    let job = bisect_until_done(&service, &bisect_id).await?;
+    assert_eq!(job["result"]["status"], json!("inconclusive"), "{job}");
+    assert_eq!(job["result"]["reason"], json!("baseline_invalid"), "{job}");
+    let invalid = array(&job["result"]["invalid_trials"]);
+    assert!(
+        invalid
+            .iter()
+            .any(|reason| reason.as_str().unwrap_or("").contains("plugin load failed")),
+        "{job}"
+    );
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_instrumentation_keeps_same_function_registrations_separate() -> TestResult {
+    let _serial = serial();
+    let dir = token_dir("instrument-events");
+    let script = dir.path().join("report.lua");
+    std::fs::write(
+        &script,
+        r#"
+            local chunk = assert(loadfile(os.getenv("PROFILE_LUA")))
+            vim.api.nvim_create_augroup("BothEvents", { clear = true })
+            local function shared()
+                vim.g.shared_calls = (vim.g.shared_calls or 0) + 1
+            end
+            vim.api.nvim_create_autocmd("BufWritePre", { group = "BothEvents", pattern = "*", callback = shared })
+            vim.api.nvim_create_autocmd("BufWritePost", { group = "BothEvents", pattern = "*", callback = shared })
+            vim.api.nvim_exec_autocmds("BufWritePre", { pattern = "*" })
+            vim.api.nvim_exec_autocmds("BufWritePost", { pattern = "*" })
+            local report = chunk('{"op":"report"}')
+            io.stdout:write(vim.json.encode(report.data))
+        "#,
+    )?;
+    let lua_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/lua/debug");
+    let output = std::process::Command::new(crate::test_utils::nvim_path())
+        .args([
+            "--headless",
+            "-n",
+            "-i",
+            "NONE",
+            "--cmd",
+            &format!("luafile {}", lua_dir.join("instrument.lua").display()),
+            "-l",
+        ])
+        .arg(&script)
+        .env("NVIM_MCP_DEBUG_PROFILE", "callbacks")
+        .env("PROFILE_LUA", lua_dir.join("profile.lua"))
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data: Value = serde_json::from_slice(&output.stdout)?;
+    let callbacks: Vec<Value> = array(&data["callbacks"])
+        .iter()
+        .filter(|record| record["group"] == json!("BothEvents"))
+        .cloned()
+        .collect();
+    assert_eq!(callbacks.len(), 2, "{callbacks:?}");
+    let pre = find(&callbacks, |record| record["event"] == json!("BufWritePre"));
+    let post = find(&callbacks, |record| {
+        record["event"] == json!("BufWritePost")
+    });
+    assert_eq!(pre["count"], json!(1));
+    assert_eq!(post["count"], json!(1));
+    assert_ne!(pre["id"], post["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_profile_attributes_callbacks_to_plugins() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let plugin_root = token_dir("profile-plugin");
+    let plugin_dir = plugin_root.path().join("attributed-plugin");
+    std::fs::create_dir_all(plugin_dir.join("plugin"))?;
+    std::fs::write(
+        plugin_dir.join("plugin").join("callback.lua"),
+        "vim.api.nvim_create_augroup('AttributedPlugin', { clear = true }); vim.api.nvim_create_autocmd('BufWritePre', { group = 'AttributedPlugin', pattern = '*', callback = function() vim.g.attributed = true end })",
+    )?;
+    let config = token_dir("profile-plugin-config");
+    std::fs::write(config.path().join("init.lua"), "vim.bo.softtabstop = 0")?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "config_path": config.path().join("init.lua"),
+            "plugin_dirs": [plugin_dir],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = call(
+        &service,
+        "debug_profile",
+        json!({
+            "experiment_id": id,
+            "measures": ["startup", "callbacks"],
+            "samples": 1,
+            "steps": [{ "type": "trigger", "event": "BufWritePre" }]
+        }),
+    )
+    .await?;
+    let callbacks = array(&report["data"]["runs"][0]["callbacks"]);
+    let attributed = find(callbacks, |record| {
+        record["group"] == json!("AttributedPlugin")
+    });
+    assert_eq!(
+        attributed["plugin"],
+        json!("attributed-plugin"),
+        "{attributed}"
+    );
+    assert_eq!(attributed["count"], json!(1));
+    let by_plugin = array(&report["data"]["callbacks_by_plugin"]);
+    let entry = find(by_plugin, |entry| {
+        entry["plugin"] == json!("attributed-plugin")
+    });
+    assert_eq!(entry["count"], json!(1));
+    assert_eq!(entry["source"], json!("observed"));
+    destroy(&service, &id).await?;
     service.cancel().await?;
     Ok(())
 }

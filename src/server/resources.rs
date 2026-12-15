@@ -4,7 +4,7 @@ use rmcp::{
     service::{RequestContext, RoleServer},
 };
 use serde_json::json;
-use tracing::{debug, warn, instrument};
+use tracing::{debug, instrument, warn};
 
 use super::core::NeovimMcpServer;
 use crate::logging::request_context_id;
@@ -99,7 +99,7 @@ impl ServerHandler for NeovimMcpServer {
                     .map(|entry| {
                         json!({
                             "id": entry.key(),
-                            "target": entry.value().target()
+                            "target": entry.value().target.clone().or_else(|| entry.value().client.target())
                                 .unwrap_or_else(|| "Unknown".to_string())
                         })
                     })

@@ -38,7 +38,10 @@ local function report()
         if a.event ~= b.event then
             return tostring(a.event) < tostring(b.event)
         end
-        return tostring(a.definition) < tostring(b.definition)
+        if tostring(a.definition) ~= tostring(b.definition) then
+            return tostring(a.definition) < tostring(b.definition)
+        end
+        return tostring(a.id) < tostring(b.id)
     end)
 
     local top = {}

@@ -202,18 +202,59 @@ local function lsp(request)
 
     local log_tail = opt_id(request.log_tail)
     if log_tail and log_tail > 0 then
-        local log = { included = true, available = false }
+        local wanted = math.min(log_tail, 200)
+        local log = { included = true, available = false, requested_lines = wanted }
         local path_ok, path = pcall(vim.lsp.get_log_path)
         if path_ok and vim.fn.filereadable(path) == 1 then
-            local read_ok, lines = pcall(vim.fn.readfile, path)
-            if read_ok then
-                local tail = {}
-                for index = math.max(1, #lines - log_tail + 1), #lines do
-                    table.insert(tail, lines[index])
+            -- Read only the tail of the file instead of loading all of it.
+            local MAX_BYTES = 64 * 1024
+            local open_ok, fd = pcall(vim.uv.fs_open, path, "r", 0)
+            if open_ok and fd then
+                local stat_ok, stat = pcall(vim.uv.fs_fstat, fd)
+                local size = stat_ok and stat and stat.size or 0
+                local offset = math.max(0, size - MAX_BYTES)
+                local read_ok, data = pcall(vim.uv.fs_read, fd, size - offset, offset)
+                pcall(vim.uv.fs_close, fd)
+                if read_ok and type(data) == "string" then
+                    if offset > 0 then
+                        local first_newline = data:find("\n", 1, true)
+                        if first_newline then
+                            data = data:sub(first_newline + 1)
+                        end
+                        table.insert(
+                            warnings,
+                            ("only the last %d KiB of the LSP log was read"):format(
+                                math.floor(MAX_BYTES / 1024)
+                            )
+                        )
+                    end
+                    local lines = {}
+                    for line in (data .. "\n"):gmatch("(.-)\n") do
+                        table.insert(lines, line)
+                    end
+                    if #lines > 0 and lines[#lines] == "" then
+                        table.remove(lines)
+                    end
+                    local tail = {}
+                    local first = math.max(1, #lines - wanted + 1)
+                    for index = first, #lines do
+                        table.insert(tail, lines[index])
+                    end
+                    if first > 1 then
+                        table.insert(
+                            warnings,
+                            ("only the last %d of %d log lines were returned"):format(#tail, #lines)
+                        )
+                    end
+                    log.available = true
+                    log.path = path
+                    log.lines = tail
+                    log.returned_lines = #tail
+                else
+                    table.insert(warnings, "the LSP log could not be read: " .. tostring(data))
                 end
-                log.available = true
-                log.path = path
-                log.lines = tail
+            else
+                table.insert(warnings, "the LSP log could not be opened: " .. tostring(fd))
             end
         end
         data.log = log
@@ -315,6 +356,19 @@ local function captures_at(parser, buf, row, col, warnings)
     return captures
 end
 
+-- Return the parser already attached to the buffer, without creating one.
+-- `vim.treesitter.get_parser` and `vim.treesitter.get_node` create a parser
+-- on first use, which a read-only probe must never trigger.
+local function existing_parser(buf)
+    local ok, highlighter = pcall(function()
+        return vim.treesitter.highlighter.active[buf]
+    end)
+    if ok and type(highlighter) == "table" then
+        return highlighter.tree or highlighter._parser
+    end
+    return nil
+end
+
 local function treesitter(request)
     local buf, err = target_buffer(request)
     if err then
@@ -329,21 +383,46 @@ local function treesitter(request)
             scope = buffer_scope(buf),
         },
         source = "observed",
-        basis = "vim.treesitter parser, language and query APIs",
+        basis = "attached treesitter parser and query APIs (never creates a parser)",
     }
 
-    local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-    if not ok or not parser then
+    local parser = existing_parser(buf)
+    if not parser then
+        local lang = vim.treesitter.language.get_lang(vim.bo[buf].filetype)
         data.parser = {
             available = false,
-            source = "observed",
-            basis = "vim.treesitter.get_parser returned no parser for this buffer",
+            source = "unknown",
+            basis = "no treesitter parser is attached to the buffer; the read-only probe never creates one",
         }
-        data.parsers = parsers_for({ vim.bo[buf].filetype })
+        data.highlighter = {
+            active = false,
+            source = "observed",
+            basis = "vim.treesitter.highlighter.active",
+        }
+        data.parsers = parsers_for({ lang or vim.bo[buf].filetype })
+        local row, col, pos_err = position(request, buf)
+        if not pos_err then
+            data.position = { row = row, col = col }
+        end
         return { data = data, warnings = warnings }
     end
 
-    local language = parser:lang()
+    local ok, language = pcall(function()
+        return parser:lang()
+    end)
+    if not ok or type(language) ~= "string" then
+        data.parser = {
+            available = false,
+            source = "unknown",
+            basis = "the attached treesitter parser did not report a language",
+        }
+        data.parsers = parsers_for({ vim.bo[buf].filetype })
+        local row, col, pos_err = position(request, buf)
+        if not pos_err then
+            data.position = { row = row, col = col }
+        end
+        return { data = data, warnings = warnings }
+    end
     -- Parse the buffer so the node and capture lookups see a tree.
     pcall(function()
         parser:parse()
@@ -359,7 +438,7 @@ local function treesitter(request)
             table.insert(languages, child:lang())
         end
     end
-    data.parser = { available = true, language = language, source = "observed", basis = "parser:lang()" }
+    data.parser = { available = true, language = language, source = "observed", basis = "attached parser:lang()" }
     data.injections = injections
     data.parsers = parsers_for(languages)
 
@@ -381,7 +460,9 @@ local function treesitter(request)
     end
     data.position = { row = row, col = col }
 
-    local node_ok, node = pcall(vim.treesitter.get_node, { bufnr = buf, pos = { row, col } })
+    local node_ok, node = pcall(function()
+        return parser:named_node_for_range({ row, col, row, col })
+    end)
     if node_ok and node then
         local start_row, start_col, end_row, end_col = node:range()
         data.node = {
@@ -390,7 +471,7 @@ local function treesitter(request)
             range = { start_row = start_row, start_col = start_col, end_row = end_row, end_col = end_col },
             parent = node:parent() and node:parent():type() or vim.NIL,
             source = "observed",
-            basis = "vim.treesitter.get_node",
+            basis = "attached parser:named_node_for_range",
         }
     else
         data.node = vim.NIL

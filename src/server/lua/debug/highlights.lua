@@ -215,14 +215,31 @@ local function highlight(request)
         table.insert(warnings, "the buffer is not shown in any window; syntax groups are unknown")
     end
 
-    -- Treesitter captures and the highlight groups they map to.
-    local parser_ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-    local captures = parser_ok and parser and captures_at(parser, buf, row, col, warnings) or {}
+    -- Treesitter captures and the highlight groups they map to. Only an
+    -- already attached parser is used; the probe never creates one.
+    local map_ok, active = pcall(function()
+        return vim.treesitter.highlighter.active[buf]
+    end)
+    local parser = nil
+    if map_ok and type(active) == "table" then
+        parser = active.tree or active._parser
+    end
+    local captures = {}
+    if parser then
+        captures = captures_at(parser, buf, row, col, warnings)
+    else
+        data.treesitter = {
+            available = false,
+            source = "unknown",
+            basis = "no treesitter parser is attached to the buffer; the read-only probe never creates one",
+        }
+        table.insert(
+            warnings,
+            "no treesitter parser is attached to the buffer; treesitter layers are unknown"
+        )
+    end
     if #captures > 0 then
         local hl_map = nil
-        local map_ok, active = pcall(function()
-            return vim.treesitter.highlighter.active[buf]
-        end)
         if map_ok and active then
             hl_map = active.hl_map and active.hl_map[buf] or nil
         end

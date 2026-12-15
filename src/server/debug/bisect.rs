@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::replay::{Step, Verdict, run_steps};
 use super::sandbox::{LaunchOptions, PluginSpec, Sandbox, SandboxSpec};
@@ -23,7 +23,8 @@ pub const DEFAULT_BUDGET: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrialOutcome {
     Pass,
-    Fail,
+    /// The assertion failed; the string identifies which assertion failed.
+    Fail(String),
     /// The trial did not reach the assertion; it counts neither way.
     Invalid(String),
 }
@@ -32,7 +33,7 @@ impl TrialOutcome {
     pub fn as_str(&self) -> &'static str {
         match self {
             TrialOutcome::Pass => "pass",
-            TrialOutcome::Fail => "fail",
+            TrialOutcome::Fail(_) => "fail",
             TrialOutcome::Invalid(_) => "invalid",
         }
     }
@@ -99,15 +100,18 @@ pub struct JobState {
 pub struct BisectJob {
     pub id: String,
     cancel: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
     last_used: AtomicU64,
     state: AsyncMutex<JobState>,
 }
 
 impl BisectJob {
     pub fn new(id: String, budget: usize, now_ms: u64) -> Arc<Self> {
+        let (cancel_tx, _) = watch::channel(false);
         Arc::new(Self {
             id,
             cancel: AtomicBool::new(false),
+            cancel_tx,
             last_used: AtomicU64::new(now_ms),
             state: AsyncMutex::new(JobState {
                 status: JobStatus::Running,
@@ -124,10 +128,16 @@ impl BisectJob {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Subscribe to cancellation, so a running trial can stop at any await.
+    pub fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -227,6 +237,9 @@ struct Engine<'a> {
     budget: usize,
     trials: Vec<TrialRecord>,
     cache: BTreeMap<BTreeSet<String>, TrialOutcome>,
+    /// Signature of the failure observed in the full baseline set. Any other
+    /// failing assertion is not the same fault and makes the trial invalid.
+    baseline_signature: Option<String>,
     /// Set when the caller cancelled or the budget ran out.
     stopped: Option<&'static str>,
 }
@@ -243,7 +256,15 @@ impl Engine<'_> {
             return None;
         }
         let enabled: Vec<String> = set.iter().cloned().collect();
-        let outcome = self.runner.run(&enabled).await;
+        let mut outcome = self.runner.run(&enabled).await;
+        if let (TrialOutcome::Fail(signature), Some(baseline)) =
+            (&outcome, &self.baseline_signature)
+            && signature != baseline
+        {
+            outcome = TrialOutcome::Invalid(format!(
+                "trial failed with a different assertion than the baseline ({signature}; baseline was {baseline})"
+            ));
+        }
         self.cache.insert(set.clone(), outcome.clone());
         self.trials.push(TrialRecord {
             index: self.trials.len() + 1,
@@ -327,6 +348,7 @@ pub async fn run_bisect(
         budget,
         trials: Vec::new(),
         cache: BTreeMap::new(),
+        baseline_signature: None,
         stopped: None,
     };
 
@@ -360,15 +382,32 @@ pub async fn run_bisect(
         job.finish(JobStatus::Done, report.clone(), None).await;
         return report;
     }
-    if baseline[0] != TrialOutcome::Fail || baseline[1] != TrialOutcome::Fail {
+    let (first_fail, second_fail) = match (&baseline[0], &baseline[1]) {
+        (TrialOutcome::Fail(first), TrialOutcome::Fail(second)) => (first, second),
+        _ => {
+            let report = engine.report(
+                "inconclusive",
+                Some("full_set_does_not_fail".to_string()),
+                json!({ "candidates": Value::Null, "unresolved_dependencies": unresolved }),
+            );
+            job.finish(JobStatus::Done, report.clone(), None).await;
+            return report;
+        }
+    };
+    if first_fail != second_fail {
         let report = engine.report(
             "inconclusive",
-            Some("full_set_does_not_fail".to_string()),
-            json!({ "candidates": Value::Null, "unresolved_dependencies": unresolved }),
+            Some("unstable_failure_identity".to_string()),
+            json!({
+                "candidates": Value::Null,
+                "baseline_failures": [first_fail, second_fail],
+                "unresolved_dependencies": unresolved,
+            }),
         );
         job.finish(JobStatus::Done, report.clone(), None).await;
         return report;
     }
+    engine.baseline_signature = Some(first_fail.clone());
     if baseline[2] != TrialOutcome::Pass || baseline[3] != TrialOutcome::Pass {
         let report = engine.report(
             "inconclusive",
@@ -395,7 +434,7 @@ pub async fn run_bisect(
                 continue;
             }
             match engine.trial("reduce_subset", &candidate).await {
-                Some(TrialOutcome::Fail) => {
+                Some(TrialOutcome::Fail(_)) => {
                     current = candidate;
                     chunks = 2;
                     reduced = true;
@@ -416,7 +455,7 @@ pub async fn run_bisect(
                 continue;
             }
             match engine.trial("reduce_complement", &candidate).await {
-                Some(TrialOutcome::Fail) => {
+                Some(TrialOutcome::Fail(_)) => {
                     current = candidate;
                     chunks = 2;
                     reduced = true;
@@ -470,7 +509,7 @@ pub async fn run_bisect(
                     "plugin": plugin,
                     "outcome": "pass",
                 })),
-                Some(TrialOutcome::Fail) => {
+                Some(TrialOutcome::Fail(_)) => {
                     removals.push(json!({
                         "plugin": plugin,
                         "outcome": "fail",
@@ -511,7 +550,7 @@ pub async fn run_bisect(
 
     // The final set must still fail in a fresh instance.
     match engine.trial("verify_final", &current).await {
-        Some(TrialOutcome::Fail) => {}
+        Some(TrialOutcome::Fail(_)) => {}
         Some(other) => {
             let report = engine.report(
                 "inconclusive",
@@ -596,9 +635,37 @@ pub struct SandboxTrialRunner {
     pub spec: SandboxSpec,
     pub steps: Vec<Step>,
     pub timeout: Duration,
+    /// Cancellation signal of the owning job, if any.
+    pub cancel: Option<watch::Receiver<bool>>,
     /// Set when the configuration cannot be filtered into trials.
     pub not_filterable: AtomicBool,
     pub not_filterable_reason: AsyncMutex<Option<String>>,
+}
+
+const LOAD_ERRORS_LUA: &str = r#"
+local errors = vim.g.nvim_mcp_debug_load_errors or {}
+if #errors > 0 then
+    local parts = {}
+    for _, entry in ipairs(errors) do
+        table.insert(parts, tostring(entry.name) .. ": " .. tostring(entry.error))
+    end
+    return { error = { code = "plugin_load_failed", message = table.concat(parts, "; ") } }
+end
+return { data = { errors = {} } }
+"#;
+
+async fn cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
+    match cancel {
+        Some(rx) => {
+            let mut rx = rx.clone();
+            if *rx.borrow() {
+                return true;
+            }
+            let _ = rx.wait_for(|value| *value).await;
+            true
+        }
+        None => std::future::pending().await,
+    }
 }
 
 impl SandboxTrialRunner {
@@ -607,15 +674,44 @@ impl SandboxTrialRunner {
             spec,
             steps,
             timeout,
+            cancel: None,
             not_filterable: AtomicBool::new(false),
             not_filterable_reason: AsyncMutex::new(None),
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn mark_not_filterable(&self, reason: impl Into<String>) {
+        self.not_filterable.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.not_filterable_reason.try_lock() {
+            *slot = Some(reason.into());
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
     }
 }
 
 #[async_trait]
 impl TrialRunner for SandboxTrialRunner {
     async fn run(&self, enabled: &[String]) -> TrialOutcome {
+        if self.is_cancelled() {
+            return TrialOutcome::Invalid("cancelled".to_string());
+        }
+        if self.not_filterable.load(Ordering::SeqCst) {
+            let reason = self
+                .not_filterable_reason
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_else(|| "configuration cannot be filtered into trials".to_string());
+            return TrialOutcome::Invalid(reason);
+        }
         let options = LaunchOptions {
             enabled_plugins: self
                 .spec
@@ -626,24 +722,52 @@ impl TrialRunner for SandboxTrialRunner {
                 .collect(),
             ..Default::default()
         };
-        let mut sandbox = match Sandbox::create("bisect-trial", &self.spec, &options).await {
-            Ok(sandbox) => sandbox,
-            Err(e) => {
-                if e.stage == "plan" {
-                    self.not_filterable.store(true, Ordering::SeqCst);
-                    *self.not_filterable_reason.lock().await = Some(e.message.clone());
+        let create = Sandbox::create("bisect-trial", &self.spec, &options);
+        tokio::pin!(create);
+        let mut sandbox = tokio::select! {
+            result = &mut create => match result {
+                Ok(sandbox) => sandbox,
+                Err(e) => {
+                    if e.stage == "plan" {
+                        self.mark_not_filterable(e.message.clone());
+                    }
+                    return TrialOutcome::Invalid(format!("experiment did not start: {e}"));
                 }
-                return TrialOutcome::Invalid(format!("experiment did not start: {e}"));
+            },
+            _ = cancelled(&self.cancel) => {
+                return TrialOutcome::Invalid("cancelled".to_string());
             }
         };
-        let report = run_steps(&sandbox, &self.steps, self.timeout).await;
+
+        if let Ok(result) = sandbox
+            .eval(LOAD_ERRORS_LUA, &json!({}), self.timeout)
+            .await
+            && let Some(error) = result.get("error")
+        {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin load failed")
+                .to_string();
+            let _ = sandbox.destroy().await;
+            return TrialOutcome::Invalid(format!("plugin load failed: {message}"));
+        }
+
+        let report = tokio::select! {
+            report = run_steps(&sandbox, &self.steps, self.timeout) => Some(report),
+            _ = cancelled(&self.cancel) => None,
+        };
+        let Some(report) = report else {
+            let _ = sandbox.destroy().await;
+            return TrialOutcome::Invalid("cancelled".to_string());
+        };
         let cleanup = sandbox.destroy().await;
         if !cleanup.ok() {
             return TrialOutcome::Invalid(format!("trial cleanup failed: {}", json!(cleanup)));
         }
         match report.verdict() {
             Verdict::Pass => TrialOutcome::Pass,
-            Verdict::Fail => TrialOutcome::Fail,
+            Verdict::Fail(signature) => TrialOutcome::Fail(signature),
             Verdict::Invalid(reason) => TrialOutcome::Invalid(reason),
         }
     }
@@ -679,11 +803,11 @@ mod tests {
                 return if fails {
                     TrialOutcome::Pass
                 } else {
-                    TrialOutcome::Fail
+                    TrialOutcome::Fail("assertion failed".to_string())
                 };
             }
             if fails {
-                TrialOutcome::Fail
+                TrialOutcome::Fail("assertion failed".to_string())
             } else {
                 TrialOutcome::Pass
             }
@@ -856,5 +980,61 @@ mod tests {
         assert_eq!(report["status"], json!("cancelled"));
         assert_eq!(report["trials_run"], json!(0));
         assert!(job.is_finished());
+    }
+    struct ChangingFailureRunner {
+        calls: AtomicU64,
+        unstable_baseline: bool,
+    }
+
+    #[async_trait]
+    impl TrialRunner for ChangingFailureRunner {
+        async fn run(&self, enabled: &[String]) -> TrialOutcome {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.unstable_baseline {
+                return TrialOutcome::Fail(format!("assertion-{}", call % 2));
+            }
+            if call < 2 {
+                return TrialOutcome::Fail("assertion-a".to_string());
+            }
+            if enabled.is_empty() {
+                return TrialOutcome::Pass;
+            }
+            TrialOutcome::Fail("assertion-b".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unstable_baseline_failure_identity_is_inconclusive() {
+        let plugins = vec![plugin("a", &[]), plugin("b", &[])];
+        let runner = ChangingFailureRunner {
+            calls: AtomicU64::new(0),
+            unstable_baseline: true,
+        };
+        let job = BisectJob::new("job".to_string(), 32, 0);
+        let report = run_bisect(&runner, &plugins, 32, &job).await;
+        assert_eq!(report["status"], json!("inconclusive"));
+        assert_eq!(report["reason"], json!("unstable_failure_identity"));
+    }
+
+    #[tokio::test]
+    async fn test_different_failure_assertion_is_not_accepted_as_the_same_fault() {
+        let plugins = vec![plugin("a", &[]), plugin("b", &[])];
+        let runner = ChangingFailureRunner {
+            calls: AtomicU64::new(0),
+            unstable_baseline: false,
+        };
+        let job = BisectJob::new("job".to_string(), 32, 0);
+        let report = run_bisect(&runner, &plugins, 32, &job).await;
+        assert_eq!(report["status"], json!("inconclusive"), "{report}");
+        let trials = report["trials"].as_array().unwrap();
+        assert!(
+            trials.iter().any(|trial| {
+                trial["outcome"] == json!("invalid")
+                    && trial["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("different assertion"))
+            }),
+            "{report}"
+        );
     }
 }

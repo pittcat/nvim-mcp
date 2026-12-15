@@ -591,7 +591,7 @@ impl<T> From<NvimExecuteLuaResult<T>> for Result<T, NeovimError> {
 }
 
 impl NeovimClient<Connection> {
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn connect_path(&mut self, path: &str) -> Result<(), NeovimError> {
         if let Some(target) = self.target() {
             return Err(NeovimError::Connection(format!(
@@ -638,7 +638,7 @@ impl NeovimClient<Connection> {
 }
 
 impl NeovimClient<TcpStream> {
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn connect_tcp(&mut self, address: &str) -> Result<(), NeovimError> {
         if let Some(target) = self.target() {
             return Err(NeovimError::Connection(format!(
@@ -743,7 +743,7 @@ where
     }
 
     /// Get project root directory from Neovim (working directory)
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn get_project_root(&self) -> Result<PathBuf, NeovimError> {
         let value = self
             .exec_lua_inner("return vim.fn.getcwd()", Vec::new(), None)
@@ -755,7 +755,7 @@ where
     }
 
     /// Resolve DocumentIdentifier to TextDocumentIdentifier for buffer-based operations
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn resolve_text_document_identifier(
         &self,
         identifier: &DocumentIdentifier,
@@ -805,7 +805,7 @@ where
             .map(|c| c.target().to_string())
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     fn is_alive(&self) -> bool {
         // Check that a connection exists and its io_handler is still running
         !self.inner.disconnected.load(Ordering::SeqCst)
@@ -818,7 +818,7 @@ where
                 .is_some_and(|conn| !conn.io_handler.is_finished())
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn disconnect(&self) -> Result<String, NeovimError> {
         debug!("Attempting to disconnect from Neovim");
         let context_id = self
@@ -859,7 +859,7 @@ where
         }
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn get_buffers(&self) -> Result<Vec<BufferInfo>, NeovimError> {
         debug!("Getting buffer information");
         let context_id = self
@@ -894,12 +894,12 @@ where
         Ok(buffers)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn execute_lua(&self, code: &str) -> Result<Value, NeovimError> {
         self.exec_lua_inner(code, Vec::new(), None).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn execute_lua_with_args(
         &self,
         code: &str,
@@ -908,7 +908,7 @@ where
         self.exec_lua_inner(code, args, None).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn execute_lua_bounded(
         &self,
         code: &str,
@@ -918,7 +918,7 @@ where
         self.exec_lua_inner(code, args, Some(timeout)).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn wait_for_notification(
         &self,
         notification_name: &str,
@@ -944,7 +944,7 @@ where
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn navigate(
         &self,
         document: DocumentIdentifier,
@@ -990,7 +990,7 @@ where
         output
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     async fn read_document(
         &self,
         document: DocumentIdentifier,
@@ -1231,5 +1231,29 @@ mod tests {
                 .to_string()
                 .contains("Timeout waiting for notification")
         );
+    }
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_execute_lua_spans_never_record_the_payload() {
+        const SECRET: &str = "SECRET_SENTINEL_7f1c";
+        let client = NeovimClient::<Connection>::default();
+        let _ = client.execute_lua(&format!("return '{SECRET}'")).await;
+        let _ = client
+            .execute_lua_with_args("return ...", vec![Value::from(SECRET)])
+            .await;
+        let _ = client
+            .execute_lua_bounded(
+                "return 1",
+                vec![Value::from(SECRET)],
+                Duration::from_millis(50),
+            )
+            .await;
+        logs_assert(|lines: &[&str]| {
+            if let Some(line) = lines.iter().find(|line| line.contains(SECRET)) {
+                Err(format!("payload leaked into tracing output: {line}"))
+            } else {
+                Ok(())
+            }
+        });
     }
 }

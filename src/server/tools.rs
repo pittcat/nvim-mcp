@@ -174,7 +174,7 @@ impl NeovimMcpServer {
 #[tool_router]
 impl NeovimMcpServer {
     #[tool]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn get_targets(&self) -> Result<CallToolResult, McpError> {
         let targets = find_get_all_targets();
         tracing::debug!(
@@ -193,7 +193,7 @@ impl NeovimMcpServer {
     }
 
     #[tool]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn connect(
         &self,
         Parameters(ConnectNvimRequest { target: path }): Parameters<ConnectNvimRequest>,
@@ -204,7 +204,13 @@ impl NeovimMcpServer {
         tracing::debug!(context_id = %context_id, "Connecting to: {}", preview_text(&path, 120));
 
         // If connection already exists, disconnect the old one first (ignoring errors)
-        if let Some(old_client) = self.nvim_clients.get(&connection_id) {
+        let old_client = self
+            .nvim_clients
+            .get(&connection_id)
+            .map(|entry| entry.value().client.clone());
+        if let Some(old_client) = old_client {
+            self.stop_traces_on_client(&connection_id, old_client.as_ref())
+                .await;
             let _ = old_client.disconnect().await;
         }
 
@@ -225,7 +231,7 @@ impl NeovimMcpServer {
     }
 
     #[tool(description = "Connect via TCP address")]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn connect_tcp(
         &self,
         Parameters(ConnectNvimRequest { target: address }): Parameters<ConnectNvimRequest>,
@@ -257,7 +263,13 @@ impl NeovimMcpServer {
         }
 
         // If connection already exists, disconnect the old one first (ignoring errors)
-        if let Some(old_client) = self.nvim_clients.get(&connection_id) {
+        let old_client = self
+            .nvim_clients
+            .get(&connection_id)
+            .map(|entry| entry.value().client.clone());
+        if let Some(old_client) = old_client {
+            self.stop_traces_on_client(&connection_id, old_client.as_ref())
+                .await;
             let _ = old_client.disconnect().await;
         }
 
@@ -278,39 +290,35 @@ impl NeovimMcpServer {
     }
 
     #[tool(description = "Disconnect from Neovim instance")]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn disconnect(
         &self,
         Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "disconnect");
-        // Verify connection exists first
-        let (client, target) = {
+        // Verify connection exists first and pin its generation so a
+        // concurrent reconnect cannot have its record removed by this call.
+        let (client, target, generation) = {
             let client = self.get_connection(&connection_id)?;
             let target = client.target().unwrap_or_else(|| "Unknown".to_string());
-            (client, target)
+            let generation = self.connection_generation(&connection_id).ok_or_else(|| {
+                McpError::invalid_request(
+                    format!("No Neovim connection found for ID: {connection_id}"),
+                    None,
+                )
+            })?;
+            (client, target, generation)
         };
         tracing::debug!(context_id = %context_id, "Disconnecting from: {}", preview_text(&target, 120));
 
-        // Traces of this connection end with it; snapshots stay comparable.
-        for trace_id in self.debug_session.detach_traces(&connection_id) {
-            if let Err(e) = client
-                .execute_lua_bounded(
-                    crate::server::debug::LUA_TRACE,
-                    vec![rmpv::Value::from(
-                        serde_json::json!({ "op": "stop", "id": trace_id }).to_string(),
-                    )],
-                    crate::server::debug::DEFAULT_PROBE_TIMEOUT,
-                )
-                .await
-            {
-                tracing::debug!(context_id = %context_id, "Trace {} could not be stopped: {}", trace_id, e);
-            }
-        }
+        // Traces of this connection end with it in every session; snapshots
+        // stay comparable.
+        self.stop_traces_on_client(&connection_id, client.as_ref())
+            .await;
 
-        // Remove the connection from the map
-        if let Some((_, client)) = self.nvim_clients.remove(&connection_id) {
-            if let Err(e) = client.disconnect().await {
+        // Remove the connection only if it is still the record we inspected.
+        if let Some(record) = self.remove_connection_if(&connection_id, generation) {
+            if let Err(e) = record.client.disconnect().await {
                 return Err(McpError::internal_error(
                     format!("Failed to disconnect: {e}"),
                     None,
@@ -326,14 +334,16 @@ impl NeovimMcpServer {
             )?]))
         } else {
             Err(McpError::invalid_request(
-                format!("No Neovim connection found for ID: {connection_id}"),
+                format!(
+                    "Neovim connection for ID '{connection_id}' was replaced during disconnect; it was left untouched"
+                ),
                 None,
             ))
         }
     }
 
     #[tool(description = "List all open buffers")]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn list_buffers(
         &self,
         Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
@@ -349,7 +359,7 @@ impl NeovimMcpServer {
         name = "read",
         description = "Read document content with universal document identification"
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn read_document_tool(
         &self,
         Parameters(ReadDocumentRequest {
@@ -367,7 +377,7 @@ impl NeovimMcpServer {
     }
 
     #[tool(description = "Execute Lua code")]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn exec_lua(
         &self,
         Parameters(ExecuteLuaRequest {
@@ -410,7 +420,7 @@ impl NeovimMcpServer {
     #[tool(
         description = "Get the current cursor position: buffer id, buffer name, window id, and zero-based row/col index"
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn cursor_position(
         &self,
         Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
@@ -435,7 +445,7 @@ impl NeovimMcpServer {
     #[tool(
         description = "Navigate to a specific position in the current buffer or open a file at a specific position"
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn navigate(
         &self,
         Parameters(NavigateParams {

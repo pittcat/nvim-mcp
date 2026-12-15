@@ -150,12 +150,21 @@ impl RunReport {
         })
     }
 
-    /// Classification used by bisect trials.
+    /// Classification used by bisect trials. A failed assertion keeps its
+    /// identity (step number, kind, message and observed/expected value), so
+    /// two runs only count as the same failure when the same assertion failed.
     pub fn verdict(&self) -> Verdict {
         match self.failed_index {
             None => Verdict::Pass,
             Some(index) => match self.steps[index].status {
-                StepStatus::Failed => Verdict::Fail,
+                StepStatus::Failed => {
+                    let step = &self.steps[index];
+                    let detail = json!({
+                        "message": step.message,
+                        "result": step.result,
+                    });
+                    Verdict::Fail(format!("step {index} ({}) {detail}", step.kind))
+                }
                 StepStatus::Timeout | StepStatus::Error => Verdict::Invalid(format!(
                     "step {index} ended with {}: {}",
                     self.steps[index].status.as_str(),
@@ -170,7 +179,8 @@ impl RunReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    Fail,
+    /// An assertion failed; the string identifies which assertion failed.
+    Fail(String),
     /// The trial did not reach a verdict; it counts neither way.
     Invalid(String),
 }
@@ -446,12 +456,16 @@ async fn execute_step(
     };
 
     let result: Result<Value, (StepStatus, String)> = match step {
-        Step::Open { path } => {
-            match eval_step(sandbox, OPEN_LUA, json!({ "path": path }), timeout).await {
-                Ok(value) => probe_data(value),
-                Err(e) => Err((StepStatus::Error, e)),
+        Step::Open { path } => match sandbox.resolve_experiment_file(path) {
+            Ok(resolved) => {
+                let resolved = resolved.display().to_string();
+                match eval_step(sandbox, OPEN_LUA, json!({ "path": resolved }), timeout).await {
+                    Ok(value) => probe_data(value),
+                    Err(e) => Err((StepStatus::Error, e)),
+                }
             }
-        }
+            Err(e) => Err((StepStatus::Error, e)),
+        },
         Step::Lua { code } => {
             match eval_step(sandbox, LUA_STEP, json!({ "code": code }), timeout).await {
                 Ok(value) => probe_data(value),
@@ -804,7 +818,11 @@ mod tests {
             failed_index: Some(1),
             messages: vec![],
         };
-        assert_eq!(failed.verdict(), Verdict::Fail);
+        assert!(matches!(failed.verdict(), Verdict::Fail(_)));
+        // The failure identity changes when a different step or message fails.
+        let mut other_message = failed.clone();
+        other_message.steps[1].message = Some("other".to_string());
+        assert_ne!(failed.verdict(), other_message.verdict());
 
         let timed_out = RunReport {
             steps: vec![outcome(0, StepStatus::Timeout)],

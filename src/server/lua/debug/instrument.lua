@@ -33,29 +33,56 @@ if measures.callbacks then
         state.conflict = true
         state.skipped_reason = "another wrapper is already installed on vim.api.nvim_create_autocmd"
     else
+        local registration_counter = 0
         local wrapped = function(event, opts)
             if type(opts) ~= "table" or type(opts.callback) ~= "function" then
                 return original(event, opts)
             end
+            registration_counter = registration_counter + 1
+            local registration_id = registration_counter
             local user = opts.callback
-            local record = state.callbacks[user]
-            if not record then
-                local info = debug.getinfo(user, "S")
-                -- The event may be a list of events.
-                local event_name = type(event) == "table" and table.concat(event, ",") or tostring(event)
-                record = {
-                    event = event_name,
-                    pattern = opts.pattern,
-                    group = opts.group,
-                    definition = info and ((info.short_src or "?") .. ":" .. tostring(info.linedefined)) or "unknown",
-                    count = 0,
-                    total_ms = 0,
-                    max_ms = 0,
-                    errors = 0,
-                }
-                state.callbacks[user] = record
+            local info = debug.getinfo(user, "S")
+            local source = info and info.source or nil
+            if type(source) == "string" and source:sub(1, 1) == "@" then
+                source = source:sub(2)
+            elseif info then
+                source = info.short_src or "?"
+            else
+                source = "?"
+            end
+            local definition = ("%s:%s"):format(source, info and tostring(info.linedefined) or "?")
+            -- The event may be a list of events.
+            local declared = type(event) == "table" and table.concat(event, ",") or tostring(event)
+            -- Each registration gets its own record per actually fired event,
+            -- so registering the same function twice never merges their stats.
+            local records = {}
+            local function record_for(actual_event)
+                local key = tostring(registration_id) .. "|" .. tostring(actual_event)
+                local record = records[key]
+                if not record then
+                    record = {
+                        id = registration_id,
+                        event = actual_event,
+                        declared_event = declared,
+                        pattern = opts.pattern,
+                        group = opts.group,
+                        definition = definition,
+                        count = 0,
+                        total_ms = 0,
+                        max_ms = 0,
+                        errors = 0,
+                    }
+                    records[key] = record
+                    state.callbacks[key] = record
+                end
+                return record
             end
             local timed = function(args)
+                local actual = type(args) == "table" and args.event or declared
+                if type(actual) ~= "string" or actual == "" then
+                    actual = declared
+                end
+                local record = record_for(actual)
                 record.count = record.count + 1
                 local start = vim.uv.hrtime()
                 local results = pack(pcall(user, args))

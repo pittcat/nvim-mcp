@@ -26,7 +26,11 @@ pub const IDLE_EXPIRY: Duration = Duration::from_secs(15 * 60);
 /// Total bytes of snapshots a session may hold.
 pub const SESSION_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Grace period after a trace duration before the handle is marked expired.
-const TRACE_GRACE: Duration = Duration::from_secs(30);
+pub const TRACE_GRACE: Duration = Duration::from_secs(30);
+/// How long the Lua side keeps a stopped trace before releasing it.
+pub const TRACE_RETENTION: Duration = Duration::from_secs(60);
+/// How long a closed sandbox record stays listed before it is removed.
+pub const CLOSED_RETENTION: Duration = Duration::from_secs(5 * 60);
 
 /// Identifies one connection generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,11 +66,15 @@ pub struct TraceHandle {
     pub target: Option<String>,
     pub started_at: String,
     pub duration_ms: u64,
+    pub retention_ms: u64,
     pub capacity: usize,
     pub events: Vec<String>,
     pub state: TraceState,
     /// Session clock value when the trace was started.
     pub(crate) started_ms: u64,
+    /// Session clock value when the trace stopped/expired; the record is
+    /// finally removed after [`TRACE_RETENTION`].
+    pub(crate) stopped_ms: Option<u64>,
 }
 
 impl TraceHandle {
@@ -81,6 +89,7 @@ impl TraceHandle {
             "capacity": self.capacity,
             "events": self.events,
             "state": self.state.as_str(),
+            "retention_ms": self.retention_ms,
         })
     }
 }
@@ -90,6 +99,10 @@ pub struct SandboxHandle {
     pub spec: SandboxSpec,
     pub created_at: String,
     pub last_used_ms: AtomicU64,
+    /// Digest of the configuration the caller confirmed when the experiment
+    /// was created; actions that alter the executed configuration must match
+    /// it or ask for a new confirmation.
+    pub confirmed_digest: Option<String>,
     pub inner: AsyncMutex<SandboxInner>,
 }
 
@@ -98,6 +111,8 @@ pub struct SandboxInner {
     pub status: SandboxStatus,
     pub cleanup: Option<CleanupReport>,
     pub last_error: Option<String>,
+    /// Session clock value when the sandbox was closed.
+    pub closed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,16 +142,20 @@ impl SandboxStatus {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReapReport {
     pub expired_traces: Vec<String>,
+    pub removed_traces: Vec<String>,
     pub removed_snapshots: Vec<String>,
     pub destroyed_sandboxes: Vec<String>,
+    pub removed_sandboxes: Vec<String>,
     pub removed_jobs: Vec<String>,
 }
 
 impl ReapReport {
     pub fn is_empty(&self) -> bool {
         self.expired_traces.is_empty()
+            && self.removed_traces.is_empty()
             && self.removed_snapshots.is_empty()
             && self.destroyed_sandboxes.is_empty()
+            && self.removed_sandboxes.is_empty()
             && self.removed_jobs.is_empty()
     }
 }
@@ -150,6 +169,22 @@ pub struct DebugSession {
     snapshots: DashMap<String, Arc<Snapshot>>,
     sandboxes: DashMap<String, Arc<SandboxHandle>>,
     jobs: DashMap<String, Arc<BisectJob>>,
+    job_handles: DashMap<String, tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for DebugSession {
+    fn drop(&mut self) {
+        // A session may be dropped by the HTTP transport when its
+        // connection closes. Cancel background searches, abort their tasks
+        // and drop sandbox handles so their children and directories are
+        // released even when no explicit shutdown ran.
+        for entry in self.jobs.iter() {
+            entry.value().cancel();
+        }
+        for entry in self.job_handles.iter() {
+            entry.value().abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for DebugSession {
@@ -188,6 +223,7 @@ impl DebugSession {
             snapshots: DashMap::new(),
             sandboxes: DashMap::new(),
             jobs: DashMap::new(),
+            job_handles: DashMap::new(),
         });
 
         // The reaper only keeps a weak reference, so it ends with the session.
@@ -241,11 +277,15 @@ impl DebugSession {
         self.traces.get(trace_id).map(|entry| entry.value().clone())
     }
 
-    /// Change the state of a trace. Returns false when the trace is unknown.
-    pub fn set_trace_state(&self, trace_id: &str, state: TraceState) -> bool {
+    /// Change the state of a trace and record when it stopped. Returns false
+    /// when the trace is unknown.
+    pub fn set_trace_state(&self, trace_id: &str, state: TraceState, now_ms: u64) -> bool {
         match self.traces.get_mut(trace_id) {
             Some(mut handle) => {
                 handle.state = state;
+                if state != TraceState::Active && handle.stopped_ms.is_none() {
+                    handle.stopped_ms = Some(now_ms);
+                }
                 true
             }
             None => false,
@@ -263,14 +303,19 @@ impl DebugSession {
             .collect()
     }
 
-    /// Mark every active trace of a connection as detached. The Lua side
-    /// removes its observers when the trace expires.
+    /// Mark traces of a connection as detached. The Lua side removes its
+    /// observers when the trace expires or the connection cleanup runs.
     pub fn detach_traces(&self, connection_id: &str) -> Vec<String> {
+        let now = self.elapsed_ms();
         let mut detached = Vec::new();
         for mut entry in self.traces.iter_mut() {
-            if entry.connection.connection_id == connection_id && entry.state == TraceState::Active
+            if entry.connection.connection_id == connection_id
+                && matches!(entry.state, TraceState::Active | TraceState::Stopped)
             {
                 entry.state = TraceState::Detached;
+                if entry.stopped_ms.is_none() {
+                    entry.stopped_ms = Some(now);
+                }
                 detached.push(entry.id.clone());
             }
         }
@@ -409,6 +454,21 @@ impl DebugSession {
         self.jobs.remove(job_id).is_some()
     }
 
+    pub fn insert_job_handle(&self, job_id: &str, handle: tokio::task::JoinHandle<()>) {
+        self.job_handles.insert(job_id.to_string(), handle);
+    }
+
+    pub fn take_job_handle(&self, job_id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        self.job_handles.remove(job_id).map(|(_, handle)| handle)
+    }
+
+    /// Ask every background job of this session to stop.
+    pub fn cancel_all_jobs(&self) {
+        for entry in self.jobs.iter() {
+            entry.value().cancel();
+        }
+    }
+
     // ----- expiry -----
 
     /// Release records that have been idle for too long. Running it twice in
@@ -420,14 +480,31 @@ impl DebugSession {
     /// Release records that are idle at session clock value `now`.
     pub async fn reap_at(&self, now: u64) -> ReapReport {
         let idle_ms = IDLE_EXPIRY.as_millis() as u64;
+        let trace_retention_ms = TRACE_RETENTION.as_millis() as u64;
+        let closed_retention_ms = CLOSED_RETENTION.as_millis() as u64;
         let mut report = ReapReport::default();
 
+        let mut finished_traces = Vec::new();
         for mut entry in self.traces.iter_mut() {
             if entry.state == TraceState::Active
                 && now > entry.started_ms + entry.duration_ms + TRACE_GRACE.as_millis() as u64
             {
                 entry.state = TraceState::Expired;
+                entry.stopped_ms = Some(now);
                 report.expired_traces.push(entry.id.clone());
+            } else if entry.state != TraceState::Active {
+                let deadline = entry
+                    .stopped_ms
+                    .unwrap_or(entry.started_ms + entry.duration_ms)
+                    .saturating_add(trace_retention_ms);
+                if now > deadline {
+                    finished_traces.push(entry.key().clone());
+                }
+            }
+        }
+        for id in finished_traces {
+            if self.traces.remove(&id).is_some() {
+                report.removed_traces.push(id);
             }
         }
 
@@ -452,21 +529,34 @@ impl DebugSession {
             .map(|entry| Arc::clone(entry.value()))
             .collect();
         for handle in stale_sandboxes {
-            let mut inner = handle.inner.lock().await;
-            if inner.sandbox.is_some() {
-                inner.status = SandboxStatus::Closing;
-                let cleanup = match inner.sandbox.as_mut() {
-                    Some(sandbox) => sandbox.destroy().await,
-                    None => CleanupReport::default(),
-                };
-                inner.sandbox = None;
-                inner.status = if cleanup.ok() {
-                    SandboxStatus::Closed
-                } else {
-                    SandboxStatus::CleanupFailed
-                };
-                inner.cleanup = Some(cleanup);
+            let had_sandbox = {
+                let inner = handle.inner.lock().await;
+                inner.sandbox.is_some()
+            };
+            if had_sandbox {
+                self.close_sandbox_at(&handle, now).await;
                 report.destroyed_sandboxes.push(handle.id.clone());
+            }
+        }
+
+        // Closed or failed records have a final deletion deadline, so a
+        // long-lived session does not keep them forever.
+        let expired_sandboxes: Vec<String> = self
+            .sandboxes
+            .iter()
+            .filter_map(|entry| {
+                let handle = entry.value();
+                let inner = handle.inner.try_lock().ok()?;
+                if inner.sandbox.is_some() {
+                    return None;
+                }
+                let closed = inner.closed_ms?;
+                (now > closed.saturating_add(closed_retention_ms)).then(|| entry.key().clone())
+            })
+            .collect();
+        for id in expired_sandboxes {
+            if self.sandboxes.remove(&id).is_some() {
+                report.removed_sandboxes.push(id);
             }
         }
 
@@ -480,18 +570,51 @@ impl DebugSession {
             .map(|entry| entry.key().clone())
             .collect();
         for id in stale_jobs {
-            if self.remove_job(&id) {
-                report.removed_jobs.push(id);
+            self.remove_job(&id);
+            if let Some(handle) = self.take_job_handle(&id) {
+                handle.abort();
             }
+            report.removed_jobs.push(id);
         }
 
         report
+    }
+
+    /// Destroy a sandbox once and record its terminal status. Cancellation
+    /// while waiting keeps the sandbox handle in place for a retry or drop.
+    pub async fn close_sandbox_at(
+        &self,
+        handle: &SandboxHandle,
+        now_ms: u64,
+    ) -> Option<CleanupReport> {
+        let mut inner = handle.inner.lock().await;
+        if inner.closed_ms.is_none() {
+            inner.closed_ms = Some(now_ms);
+        }
+        if inner.sandbox.is_none() {
+            return inner.cleanup.clone();
+        }
+        inner.status = SandboxStatus::Closing;
+        let cleanup = match inner.sandbox.as_mut() {
+            Some(sandbox) => sandbox.destroy().await,
+            None => CleanupReport::default(),
+        };
+        inner.sandbox = None;
+        inner.status = if cleanup.ok() {
+            SandboxStatus::Closed
+        } else {
+            SandboxStatus::CleanupFailed
+        };
+        inner.cleanup = Some(cleanup.clone());
+        let _ = self;
+        Some(cleanup)
     }
 
     /// Release everything. Used when a session is torn down explicitly.
     pub async fn shutdown(&self) -> ReapReport {
         let mut report = ReapReport::default();
 
+        self.cancel_all_jobs();
         for entry in self.traces.iter() {
             report.expired_traces.push(entry.key().clone());
         }
@@ -504,28 +627,29 @@ impl DebugSession {
             }
         }
 
+        let now = self.elapsed_ms();
         let sandboxes: Vec<Arc<SandboxHandle>> = self
             .sandboxes
             .iter()
             .map(|entry| Arc::clone(entry.value()))
             .collect();
         for handle in sandboxes {
-            let mut inner = handle.inner.lock().await;
-            if let Some(mut sandbox) = inner.sandbox.take() {
-                inner.status = SandboxStatus::Closing;
-                let cleanup = sandbox.destroy().await;
-                inner.status = if cleanup.ok() {
-                    SandboxStatus::Closed
-                } else {
-                    SandboxStatus::CleanupFailed
-                };
-                inner.cleanup = Some(cleanup);
+            if let Some(cleanup) = self.close_sandbox_at(&handle, now).await
+                && cleanup.ok()
+            {
                 report.destroyed_sandboxes.push(handle.id.clone());
             }
         }
 
         let job_ids: Vec<String> = self.jobs.iter().map(|e| e.key().clone()).collect();
         for id in job_ids {
+            if let Some(job) = self.jobs.get(&id) {
+                job.value().cancel();
+            }
+            if let Some(handle) = self.take_job_handle(&id) {
+                handle.abort();
+                let _ = handle.await;
+            }
             if self.remove_job(&id) {
                 report.removed_jobs.push(id);
             }
@@ -542,17 +666,20 @@ impl SandboxHandle {
         sandbox: Sandbox,
         created_at: String,
         now_ms: u64,
+        confirmed_digest: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             spec,
             created_at,
             last_used_ms: AtomicU64::new(now_ms),
+            confirmed_digest,
             inner: AsyncMutex::new(SandboxInner {
                 sandbox: Some(sandbox),
                 status: SandboxStatus::Ready,
                 cleanup: None,
                 last_error: None,
+                closed_ms: None,
             }),
         })
     }
@@ -585,7 +712,8 @@ mod tests {
                 generation: 1,
             },
             target: None,
-            collected_at: "2026-12-14T00:00:00Z".to_string(),
+            collection_started_at: "2026-12-14T00:00:00Z".to_string(),
+            collected_at: "2026-12-14T00:00:01Z".to_string(),
             sections: std::collections::BTreeMap::from([(
                 "options".to_string(),
                 Section::default(),
@@ -638,19 +766,22 @@ mod tests {
             target: None,
             started_at: "now".to_string(),
             duration_ms: 1000,
+            retention_ms: 60000,
             capacity: 10,
             events: vec!["BufWritePre".to_string()],
             state,
             started_ms: 0,
+            stopped_ms: None,
         };
         session.insert_trace(make("t1", "a", TraceState::Active));
         session.insert_trace(make("t2", "a", TraceState::Stopped));
         session.insert_trace(make("t3", "b", TraceState::Active));
 
-        let detached = session.detach_traces("a");
-        assert_eq!(detached, vec!["t1".to_string()]);
+        let mut detached = session.detach_traces("a");
+        detached.sort();
+        assert_eq!(detached, vec!["t1".to_string(), "t2".to_string()]);
         assert_eq!(session.trace("t1").unwrap().state, TraceState::Detached);
-        assert_eq!(session.trace("t2").unwrap().state, TraceState::Stopped);
+        assert_eq!(session.trace("t2").unwrap().state, TraceState::Detached);
         assert_eq!(session.trace("t3").unwrap().state, TraceState::Active);
         assert!(session.detach_traces("a").is_empty());
     }
@@ -688,10 +819,12 @@ mod tests {
             target: None,
             started_at: "now".to_string(),
             duration_ms: 1_000,
+            retention_ms: 60_000,
             capacity: 10,
             events: vec![],
             state: TraceState::Active,
             started_ms: 0,
+            stopped_ms: None,
         });
         // Still inside its duration plus the grace period.
         assert!(session.reap_at(30_000).await.expired_traces.is_empty());
@@ -700,5 +833,55 @@ mod tests {
         assert_eq!(session.trace("t").unwrap().state, TraceState::Expired);
         // A second pass has nothing left to expire.
         assert!(session.reap_at(60_000).await.expired_traces.is_empty());
+    }
+    #[tokio::test]
+    async fn test_reap_removes_closed_sandboxes_and_expired_traces_after_final_deadline() {
+        let session = DebugSession::new();
+        session.insert_trace(TraceHandle {
+            id: "stopped".to_string(),
+            connection: ConnectionRef {
+                connection_id: "a".to_string(),
+                generation: 1,
+            },
+            target: None,
+            started_at: "now".to_string(),
+            duration_ms: 1_000,
+            retention_ms: TRACE_RETENTION.as_millis() as u64,
+            capacity: 10,
+            events: vec![],
+            state: TraceState::Stopped,
+            started_ms: 0,
+            stopped_ms: Some(0),
+        });
+        session.insert_sandbox(Arc::new(SandboxHandle {
+            id: "closed".to_string(),
+            spec: SandboxSpec::default(),
+            created_at: "now".to_string(),
+            last_used_ms: AtomicU64::new(0),
+            confirmed_digest: None,
+            inner: AsyncMutex::new(SandboxInner {
+                sandbox: None,
+                status: SandboxStatus::Closed,
+                cleanup: Some(CleanupReport {
+                    process_reaped: true,
+                    directory_removed: true,
+                    notes: vec![],
+                }),
+                last_error: None,
+                closed_ms: Some(0),
+            }),
+        }));
+
+        let before = session.reap_at(1_000).await;
+        assert!(before.removed_traces.is_empty());
+        assert!(before.removed_sandboxes.is_empty());
+
+        let after = session
+            .reap_at(TRACE_RETENTION.as_millis() as u64 + CLOSED_RETENTION.as_millis() as u64 + 1)
+            .await;
+        assert_eq!(after.removed_traces, vec!["stopped".to_string()]);
+        assert_eq!(after.removed_sandboxes, vec!["closed".to_string()]);
+        assert!(session.trace("stopped").is_none());
+        assert!(session.sandbox("closed").is_none());
     }
 }

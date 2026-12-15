@@ -107,13 +107,34 @@ function lazy.plugin_record(plugin, dependents, errors_by_plugin)
     local internal = type(plugin._) == "table" and plugin._ or {}
     local dir = plugin.dir
     local dir_exists = dir ~= nil and vim.fn.isdirectory(dir) == 1
-    local flagged_loaded = internal.loaded ~= nil
-    local cached = package.loaded[plugin.name] ~= nil
+    -- A manager record may store `loaded = false`; only a true value proves
+    -- the manager finished loading the plugin.
+    local raw_loaded = internal.loaded
+    -- lazy.nvim stores a timestamp number (or true) once loaded; false and
+    -- nil are not load evidence.
+    local manager_loaded = raw_loaded ~= nil and raw_loaded ~= false
+    local manager_loaded_false = raw_loaded == false
+    -- The module cache is reported separately: a same-named module may be
+    -- cached without the plugin having completed setup.
+    local raw_module = rawget(package.loaded, plugin.name)
+    local module_state
+    if raw_module == nil then
+        module_state = "missing"
+    elseif raw_module == false then
+        module_state = "false"
+    else
+        module_state = "loaded"
+    end
+    local module_cached = module_state == "loaded"
     local flagged_installed = internal.installed == true
 
     local status
-    if flagged_loaded or cached then
+    if manager_loaded then
         status = "loaded"
+    elseif manager_loaded_false then
+        status = "not_loaded"
+    elseif module_cached then
+        status = "module_cached"
     elseif flagged_installed or dir_exists then
         status = "not_loaded"
     elseif dir ~= nil then
@@ -133,20 +154,24 @@ function lazy.plugin_record(plugin, dependents, errors_by_plugin)
         name = plugin.name,
         dir = dir,
         status = status,
+        status_basis = "manager loaded record first, module cache reported separately",
         enabled = plugin.enabled ~= false,
         declared_lazy = plugin.lazy == true,
         triggers = triggers,
         dependencies = lazy.dependency_names(plugin),
         dependents = dependents[plugin.name] or {},
         loaded_evidence = {
-            manager_loaded_flag = flagged_loaded,
-            package_loaded = cached,
+            manager_loaded_flag = manager_loaded,
+            manager_loaded_false = manager_loaded_false,
+            manager_loaded_value = raw_loaded == nil and vim.NIL or raw_loaded,
+            module_cache = module_state,
+            package_loaded = module_cached,
         },
         installed_evidence = {
             manager_installed_flag = flagged_installed,
             directory_exists = dir_exists,
         },
-        loaded_at = internal.loaded,
+        loaded_at = raw_loaded == nil and vim.NIL or raw_loaded,
         errors = errors_by_plugin[plugin.name] or {},
         source = "observed",
         basis = "lazy.core.config.plugins read from package.loaded",

@@ -248,27 +248,27 @@ async fn test_debug_get_messages_pages_and_keeps_unicode() -> TestResult {
 #[tokio::test]
 #[traced_test]
 async fn test_debug_inspect_keymap_reports_buffer_local_override() -> TestResult {
-    let live = live(&fixture("debug/config/init.lua")).await;
+    // AE1: setup lives in fixtures, so every MCP request is structured.
+    let _lock = test_lock();
 
-    lua(
-        &live,
-        "vim.cmd('edit main.go') \
-         vim.keymap.set('n', 'gd', '<Cmd>let g:local_gd = 1<CR>', { buffer = 0, desc = 'buffer-local gd' })",
-    )
-    .await;
+    let local_ipc = generate_random_ipc_path();
+    let _local_nvim = start_nvim(&local_ipc, &fixture("debug/ae1/local/init.lua")).await;
+    let service = mcp_service().await;
+    let local_id = connect(&service, &local_ipc).await;
+
     let position = call(
-        &live.service,
+        &service,
         "cursor_position",
-        json!({ "connection_id": live.id }),
+        json!({ "connection_id": local_id }),
     )
     .await?;
     let buffer = position["buffer_id"].as_u64().unwrap();
     let window = position["window_id"].clone();
 
     let keymap = call(
-        &live.service,
+        &service,
         "debug_inspect_keymap",
-        json!({ "connection_id": live.id, "mode": "n", "lhs": "gd", "buffer": buffer }),
+        json!({ "connection_id": local_id, "mode": "n", "lhs": "gd", "buffer": buffer }),
     )
     .await?;
     let effective = &keymap["data"]["effective"];
@@ -277,6 +277,7 @@ async fn test_debug_inspect_keymap_reports_buffer_local_override() -> TestResult
         "{effective}"
     );
     assert!(effective["scope"].as_str().unwrap().ends_with("main.go"));
+    assert_eq!(effective["desc"], json!("buffer-local gd"));
     assert_eq!(effective["source"], json!("observed"));
     assert!(effective["basis"].as_str().unwrap().contains("maparg"));
 
@@ -285,15 +286,14 @@ async fn test_debug_inspect_keymap_reports_buffer_local_override() -> TestResult
     assert_eq!(definitions.len(), 2);
     let global = find(definitions, |d| d["scope"] == json!("global"));
     assert_eq!(global["desc"], json!("global gd"));
-    assert!(global["rhs"].as_str().unwrap().contains("global gd"));
     let local = find(definitions, |d| d["scope"] != json!("global"));
     assert_eq!(local["desc"], json!("buffer-local gd"));
 
     // The second fact: no language server client is attached.
     let lsp = call(
-        &live.service,
+        &service,
         "debug_inspect_lsp",
-        json!({ "connection_id": live.id, "buffer": buffer }),
+        json!({ "connection_id": local_id, "buffer": buffer }),
     )
     .await?;
     assert_eq!(lsp["data"]["definition"]["available"], json!(false));
@@ -304,29 +304,35 @@ async fn test_debug_inspect_keymap_reports_buffer_local_override() -> TestResult
             .contains("no language server client is attached")
     );
 
-    // Removing the buffer-local mapping restores the global one.
-    lua(
-        &live,
-        &format!("vim.keymap.del('n', 'gd', {{ buffer = {buffer} }})"),
+    // The query never switched the current window.
+    let after = call(
+        &service,
+        "cursor_position",
+        json!({ "connection_id": local_id }),
     )
-    .await;
+    .await?;
+    assert_eq!(after["window_id"], window);
+
+    // A second fixture has only the global mapping: the restored state.
+    let global_ipc = generate_random_ipc_path();
+    let _global_nvim = start_nvim(&global_ipc, &fixture("debug/ae1/global/init.lua")).await;
+    let global_id = connect(&service, &global_ipc).await;
+    let global_pos = call(
+        &service,
+        "cursor_position",
+        json!({ "connection_id": global_id }),
+    )
+    .await?;
+    let global_buffer = global_pos["buffer_id"].as_u64().unwrap();
     let restored = call(
-        &live.service,
+        &service,
         "debug_inspect_keymap",
-        json!({ "connection_id": live.id, "mode": "n", "lhs": "gd", "buffer": buffer }),
+        json!({ "connection_id": global_id, "mode": "n", "lhs": "gd", "buffer": global_buffer }),
     )
     .await?;
     assert_eq!(restored["data"]["effective"]["scope"], json!("global"));
     assert_eq!(array(&restored["data"]["definitions"]).len(), 1);
-
-    // The query never switched the current window.
-    let after = call(
-        &live.service,
-        "cursor_position",
-        json!({ "connection_id": live.id }),
-    )
-    .await?;
-    assert_eq!(after["window_id"], window);
+    service.cancel().await?;
     Ok(())
 }
 
@@ -696,6 +702,50 @@ async fn test_debug_inspect_plugin_without_manager_reports_unknown_state() -> Te
         assert_eq!(plugin["status"], json!("unknown"), "{plugin}");
     }
     assert!(!array(&answer["warnings"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_inspect_plugin_reads_real_lazy_nvim_tables() -> TestResult {
+    let live = live(&fixture("debug/plugins/lazy-upstream/init.lua")).await;
+    let answer = call(
+        &live.service,
+        "debug_inspect_plugin",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert_eq!(answer["data"]["manager"]["name"], json!("lazy.nvim"));
+    assert_eq!(answer["data"]["manager"]["source"], json!("observed"));
+    let plugins = array(&answer["data"]["plugins"]);
+    let by_name = |name: &str| find(plugins, |p| p["name"] == json!(name)).clone();
+
+    // Real lazy.nvim sets `_.loaded` to a table (start/time) once loaded.
+    let loaded = by_name("dummy_loaded");
+    assert_eq!(loaded["status"], json!("loaded"), "{loaded}");
+    assert_eq!(
+        loaded["loaded_evidence"]["manager_loaded_flag"],
+        json!(true)
+    );
+    assert!(loaded["loaded_evidence"]["manager_loaded_value"].is_object());
+
+    // A lazy plugin that has not loaded has no `_.loaded` field.
+    let lazy = by_name("dummy_lazy");
+    assert_eq!(lazy["status"], json!("not_loaded"), "{lazy}");
+    assert_eq!(lazy["loaded_evidence"]["manager_loaded_flag"], json!(false));
+    assert_eq!(lazy["loaded_evidence"]["manager_loaded_value"], Value::Null);
+    assert_eq!(lazy["loaded_evidence"]["module_cache"], json!("missing"));
+
+    // A same-named module cache is reported separately and does not claim
+    // that lazy.nvim finished loading the plugin.
+    let cached = by_name("dummy_cached");
+    assert_eq!(cached["status"], json!("module_cached"), "{cached}");
+    assert_eq!(cached["loaded_evidence"]["module_cache"], json!("loaded"));
+    assert_eq!(cached["loaded_evidence"]["package_loaded"], json!(true));
+    assert_eq!(
+        cached["loaded_evidence"]["manager_loaded_flag"],
+        json!(false)
+    );
     Ok(())
 }
 
@@ -1273,6 +1323,7 @@ async fn test_debug_inspect_treesitter_reports_missing_parser_and_language() -> 
     )
     .await?;
     assert_eq!(missing["data"]["parser"]["available"], json!(false));
+    assert_eq!(missing["data"]["parser"]["source"], json!("unknown"));
     let parsers = array(&missing["data"]["parsers"]);
     assert_eq!(parsers[0]["language"], json!("definitely_missing_lang"));
     assert_eq!(parsers[0]["available"], json!(false));
@@ -1282,22 +1333,64 @@ async fn test_debug_inspect_treesitter_reports_missing_parser_and_language() -> 
         "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'local x = 1' }) vim.bo.filetype = 'lua'",
     )
     .await;
-    let lua = call(
+
+    // A read-only probe must not call get_parser/get_node or create a parser.
+    lua(
+        &live,
+        "vim.treesitter.get_parser = (function(orig) return function(...) _G.__ts_parser_calls = (_G.__ts_parser_calls or 0) + 1; return orig(...) end end)(vim.treesitter.get_parser)",
+    )
+    .await;
+    let lua_probe = call(
         &live.service,
         "debug_inspect_treesitter",
         json!({ "connection_id": live.id, "row": 0, "col": 6 }),
     )
     .await?;
-    assert_eq!(lua["data"]["parser"]["language"], json!("lua"));
-    let available = array(&lua["data"]["parsers"])
-        .iter()
-        .any(|parser| parser["language"] == json!("lua") && parser["available"] == json!(true));
-    if available {
-        // The node and captures come from the real parser.
-        assert_eq!(lua["data"]["node"]["type"], json!("identifier"));
-        assert!(!array(&lua["data"]["captures"]).is_empty(), "{lua}");
-        assert!(lua["data"]["highlighter"]["active"].is_boolean());
-    }
+    assert_eq!(lua_probe["data"]["parser"]["available"], json!(false));
+    assert_eq!(lua_probe["data"]["parser"]["source"], json!("unknown"));
+    assert!(
+        lua_probe["data"]["parser"]["basis"]
+            .as_str()
+            .unwrap()
+            .contains("never creates")
+    );
+    let highlight_probe = call(
+        &live.service,
+        "debug_inspect_highlight",
+        json!({ "connection_id": live.id, "row": 0, "col": 6 }),
+    )
+    .await?;
+    assert_eq!(
+        highlight_probe["data"]["treesitter"]["available"],
+        json!(false)
+    );
+    let counters = lua(
+        &live,
+        "return { calls = _G.__ts_parser_calls or 0, active = vim.treesitter.highlighter.active[0] ~= nil }",
+    )
+    .await;
+    assert_eq!(
+        counters["calls"],
+        json!(0),
+        "probes must not create a parser"
+    );
+    assert_eq!(counters["active"], json!(false));
+
+    // Once a real parser and highlighter are attached, the probe reports it.
+    lua(&live, "vim.treesitter.start(0, 'lua')").await;
+    let lua_data = call(
+        &live.service,
+        "debug_inspect_treesitter",
+        json!({ "connection_id": live.id, "row": 0, "col": 6 }),
+    )
+    .await?;
+    assert_eq!(lua_data["data"]["parser"]["available"], json!(true));
+    assert_eq!(lua_data["data"]["parser"]["language"], json!("lua"));
+    assert_eq!(lua_data["data"]["node"]["type"], json!("identifier"));
+    assert!(
+        !array(&lua_data["data"]["captures"]).is_empty(),
+        "{lua_data}"
+    );
 
     let outside = call(
         &live.service,
@@ -1593,4 +1686,302 @@ async fn lua_on(service: &Mcp, connection_id: &str, code: &str) -> Value {
     .await
     .expect("exec_lua");
     answer["result"].clone()
+}
+
+// =============================================================================
+// Review follow-up integration tests
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_trace_stop_retention_invalid_events_and_truncated_data() -> TestResult {
+    let live = live("NONE").await;
+
+    // Only known events are accepted.
+    let bad = call(
+        &live.service,
+        "debug_trace",
+        json!({
+            "connection_id": live.id,
+            "action": "start",
+            "events": ["NotARealNeovimEvent"]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad.contains("unknown or invalid event"), "{bad}");
+
+    let started = call(
+        &live.service,
+        "debug_trace",
+        json!({
+            "connection_id": live.id,
+            "action": "start",
+            "events": ["User"],
+            "user_pattern": "Big",
+            "retention_ms": 1000
+        }),
+    )
+    .await?;
+    let trace_id = started["data"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(started["data"]["trace"]["retention_ms"], json!(1000));
+
+    lua(
+        &live,
+        "vim.api.nvim_exec_autocmds('User', { pattern = 'Big', data = { blob = string.rep('x', 5000) } })",
+    )
+    .await;
+    let page = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "get", "trace_id": trace_id }),
+    )
+    .await?;
+    let data = page["data"]["events"][0]["data"].as_str().unwrap();
+    assert!(data.contains("truncated"), "{data}");
+    assert!(
+        data.len() < 2000,
+        "event data was not bounded: {}",
+        data.len()
+    );
+
+    // Stopping freezes the record; it stays readable until retention ends.
+    let stopped = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "stop", "trace_id": trace_id }),
+    )
+    .await?;
+    assert_eq!(stopped["data"]["stopped"]["retention_ms"], json!(1000));
+    let frozen = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "get", "trace_id": trace_id }),
+    )
+    .await?;
+    assert_eq!(array(&frozen["data"]["events"]).len(), 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let expired = call(
+        &live.service,
+        "debug_trace",
+        json!({ "connection_id": live.id, "action": "get", "trace_id": trace_id }),
+    )
+    .await?;
+    assert_eq!(expired["data"]["known"], json!(false), "{expired}");
+    assert_eq!(expired["data"]["retained"], json!(false), "{expired}");
+    assert!(array(&expired["data"]["events"]).is_empty());
+    let store_empty = lua(
+        &live,
+        &format!("return rawget(_G, '__nvim_mcp_debug_traces') and rawget(_G, '__nvim_mcp_debug_traces')['{trace_id}'] == nil"),
+    )
+    .await;
+    assert_eq!(store_empty, json!(true));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_trace_is_cleared_on_disconnect_across_sessions() -> TestResult {
+    let _lock = test_lock();
+    let ipc = generate_random_ipc_path();
+    let _nvim = start_nvim(&ipc, "NONE").await;
+    let service = mcp_service().await;
+    let id = connect(&service, &ipc).await;
+    let started = call(
+        &service,
+        "debug_trace",
+        json!({
+            "connection_id": id,
+            "action": "start",
+            "events": ["BufWritePre"]
+        }),
+    )
+    .await?;
+    let trace_id = started["data"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(&service, "disconnect", json!({ "connection_id": id })).await?;
+
+    // Reconnect to the same instance: the observer data was cleared.
+    let reconnected = connect(&service, &ipc).await;
+    let answer = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": reconnected,
+            "code": format!("return rawget(_G, '__nvim_mcp_debug_traces') and rawget(_G, '__nvim_mcp_debug_traces')['{trace_id}'] == nil"),
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(answer["result"], json!(true));
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_inspect_lsp_reads_only_the_log_tail() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        "local p = vim.lsp.get_log_path() \
+         vim.fn.mkdir(vim.fn.fnamemodify(p, ':h'), 'p') \
+         local f = assert(io.open(p, 'w')) \
+         for i = 1, 5000 do f:write(('line %04d %s\\n'):format(i, string.rep('x', 200))) end \
+         f:close()",
+    )
+    .await;
+    let answer = call(
+        &live.service,
+        "debug_inspect_lsp",
+        json!({ "connection_id": live.id, "log_tail": 5 }),
+    )
+    .await?;
+    let log = &answer["data"]["log"];
+    assert_eq!(log["available"], json!(true), "{answer}");
+    let lines = array(&log["lines"]);
+    assert_eq!(lines.len(), 5);
+    assert!(lines[4].as_str().unwrap().starts_with("line 5000"));
+    assert!(!array(&answer["warnings"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_inspect_keymap_reports_candidate_limit_warning() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        "vim.keymap.set('n', 'gd', '<Cmd>echo 1<CR>') \
+         for i = 1, 25 do \
+           local b = vim.api.nvim_create_buf(false, true) \
+           vim.api.nvim_buf_set_name(b, 'buf' .. i) \
+           vim.api.nvim_buf_call(b, function() vim.keymap.set('n', 'gd', '<Cmd>echo 2<CR>', { buffer = true }) end) \
+         end",
+    )
+    .await;
+    let answer = call(
+        &live.service,
+        "debug_inspect_keymap",
+        json!({ "connection_id": live.id, "mode": "n", "lhs": "gd" }),
+    )
+    .await?;
+    assert_eq!(array(&answer["data"]["candidates"]).len(), 20);
+    let warnings = array(&answer["warnings"]);
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("candidate list was limited")),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_http_session_close_releases_sandbox_and_bisect_jobs() -> TestResult {
+    use crate::server::integration_tests::{
+        http_post, parse_sse_events, setup_http_server_with_nvim,
+    };
+
+    let port = PORT_BASE + 202;
+    let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+    let (_server_handle, _nvim_guard, _connection_id) = setup_http_server_with_nvim(port).await?;
+    let client = reqwest::Client::new();
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+    let response = http_post(&client, &mcp_url, init.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string)
+        .ok_or("missing session id")?;
+    let _ = client
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session)
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string())
+        .send()
+        .await;
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "debug_sandbox",
+            "arguments": { "action": "create", "mode": "clean" }
+        }
+    })
+    .to_string();
+    let response = client
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    let mut created: Option<Value> = None;
+    for event in parse_sse_events(&text) {
+        for line in event.lines() {
+            if let Some(data) = line.strip_prefix("data: ").filter(|d| !d.trim().is_empty()) {
+                let message: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
+                let content = &message["result"]["content"][0]["text"];
+                if let Some(text) = content.as_str() {
+                    created = Some(serde_json::from_str(text).map_err(|e| e.to_string())?);
+                }
+            }
+        }
+    }
+    let created = created.expect("sandbox create response");
+    let pid = created["data"]["pid"].as_u64().unwrap() as u32;
+    let root = created["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        process_exists(pid)?,
+        "sandbox must be running before session close"
+    );
+
+    // Close the HTTP session.
+    let deleted = client
+        .delete(&mcp_url)
+        .header("mcp-session-id", &session)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        deleted.status().is_success() || deleted.status().as_u16() == 405,
+        "unexpected session delete status: {}",
+        deleted.status()
+    );
+
+    // Drop the test server task as well if DELETE is not implemented by the
+    // transport; either way the owning session must release the child.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if !process_exists(pid).unwrap_or(true) && !std::path::Path::new(&root).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "HTTP session close did not release the sandbox".to_string())?;
+    Ok(())
 }

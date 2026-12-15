@@ -10,6 +10,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Diagnostics review fixes**: trusted confirmation is bound to the plan
+  digest, sandbox copy destinations are validated inside the private
+  directory and runtime paths are passed without Ex interpolation, tracing
+  spans never record Lua payloads, trace frozen retention and disconnect
+  cleanup are bounded, sandbox destroy is cancellation-safe, read-only
+  treesitter/highlight probes never create parsers, bisect rejects load
+  errors and mismatched failure identities, responses including diffs and
+  warnings are bounded to 64 KiB, callback/plugin measurement is attributed
+  correctly, and connection records are replaced atomically.
+
 ### New Features
 
 - **Configuration and Plugin Diagnostics**: Added `debug_*` tools for finding

@@ -231,15 +231,28 @@ local function keymap(request)
 
         -- Visible candidates: the same key in other buffers.
         local seen = 0
+        local matched = 0
         for _, other in ipairs(vim.api.nvim_list_bufs()) do
-            if other ~= buf and vim.api.nvim_buf_is_valid(other) and seen < 20 then
+            if other ~= buf and vim.api.nvim_buf_is_valid(other) then
                 for _, map in ipairs(vim.api.nvim_buf_get_keymap(other, mode)) do
                     if normalize_lhs(map.lhs) == wanted then
-                        seen = seen + 1
-                        table.insert(data.candidates, mapping_record(map, buffer_scope(other), other, mode))
+                        matched = matched + 1
+                        if seen < 20 then
+                            seen = seen + 1
+                            table.insert(data.candidates, mapping_record(map, buffer_scope(other), other, mode))
+                        end
                     end
                 end
             end
+        end
+        if matched > seen then
+            table.insert(
+                warnings,
+                ("candidate list was limited to %d of %d mappings; narrow the query or inspect the buffers directly"):format(
+                    seen,
+                    matched
+                )
+            )
         end
     end
 

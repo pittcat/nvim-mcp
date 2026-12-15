@@ -23,10 +23,10 @@ use crate::server::core::NeovimMcpServer;
 
 use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
 use super::profile::{DEFAULT_SAMPLES, ProfileOptions, run_profile};
-use super::replay::{DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, Step, check_health, run_steps};
-use super::sandbox::{
-    CleanupReport, LaunchOptions, PluginSpec, Sandbox, SandboxMode, SandboxSpec, plan,
+use super::replay::{
+    DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health, run_steps,
 };
+use super::sandbox::{LaunchOptions, PluginSpec, Sandbox, SandboxMode, SandboxSpec, plan};
 use super::session::{ConnectionRef, SandboxHandle, SandboxStatus, TraceHandle, TraceState};
 use super::snapshot::{
     ALL_SECTIONS, build_snapshot, collect_from_client, collect_from_sandbox, diff_snapshots,
@@ -57,6 +57,21 @@ fn step_timeout(timeout_ms: Option<u64>) -> Duration {
             .map(|ms| ms.clamp(100, MAX_STEP_TIMEOUT.as_millis() as u64))
             .unwrap_or(DEFAULT_STEP_TIMEOUT.as_millis() as u64),
     )
+}
+
+/// Two runs agree only when every step has the same status, result and
+/// message and the same step stopped the run.
+fn runs_agree(a: &RunReport, b: &RunReport) -> bool {
+    a.completed == b.completed
+        && a.failed_index == b.failed_index
+        && a.steps.len() == b.steps.len()
+        && a.steps.iter().zip(b.steps.iter()).all(|(left, right)| {
+            left.index == right.index
+                && left.kind == right.kind
+                && left.status == right.status
+                && left.result == right.result
+                && left.message == right.message
+        })
 }
 
 /// Split one array field out of a probe result so it can be paged.
@@ -200,6 +215,8 @@ pub struct TraceRequest {
     pub user_pattern: Option<String>,
     /// Trace duration in milliseconds (default 30000, maximum 120000)
     pub duration_ms: Option<u64>,
+    /// How long a stopped trace stays readable in milliseconds (default 60000, maximum 120000)
+    pub retention_ms: Option<u64>,
     /// Maximum number of retained events (default 500, maximum 2000)
     pub capacity: Option<usize>,
     /// Only return events with a sequence number greater than this
@@ -333,6 +350,9 @@ pub struct BisectRequest {
     /// Maximum number of trials (default 32)
     pub budget: Option<usize>,
     pub timeout_ms: Option<u64>,
+    /// Required when the bisect changes the configuration the experiment was
+    /// confirmed for (for example a clean experiment, or a new plugin list).
+    pub confirm_trusted: Option<bool>,
 }
 
 impl NeovimMcpServer {
@@ -388,7 +408,7 @@ impl NeovimMcpServer {
         description = "Read-only: identify the target Neovim process, version, configuration root, working directory, window, buffer and available capabilities",
         annotations(title = "Debug: environment", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_get_environment(
         &self,
         Parameters(ConnectionOnlyRequest { connection_id }): Parameters<ConnectionOnlyRequest>,
@@ -408,7 +428,7 @@ impl NeovimMcpServer {
         description = "Read-only: page through the message history of the target Neovim, newest first, with the original text of multi-line messages and no guessed levels",
         annotations(title = "Debug: messages", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_get_messages(
         &self,
         Parameters(MessagesRequest {
@@ -437,7 +457,7 @@ impl NeovimMcpServer {
         description = "Read-only: show which mapping is effective for a mode and key in a window/buffer, and which global and buffer-local definitions are visible as candidates",
         annotations(title = "Debug: keymap", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_keymap(
         &self,
         Parameters(KeymapRequest {
@@ -474,7 +494,7 @@ impl NeovimMcpServer {
         description = "Read-only: show the effective value of an option for a window/buffer, its scope and where it was last set",
         annotations(title = "Debug: option", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_option(
         &self,
         Parameters(OptionRequest {
@@ -499,7 +519,7 @@ impl NeovimMcpServer {
         description = "Read-only: list autocommands of an event with their group, pattern, buffer and callback description; listing never runs a callback",
         annotations(title = "Debug: autocmd", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_autocmd(
         &self,
         Parameters(AutocmdRequest {
@@ -535,7 +555,7 @@ impl NeovimMcpServer {
         description = "Read-only: show the global and buffer-local definitions of a user command without executing it",
         annotations(title = "Debug: command", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_command(
         &self,
         Parameters(CommandRequest {
@@ -568,7 +588,7 @@ impl NeovimMcpServer {
         description = "Read-only: show runtimepath order, loaded scripts and module candidates; it never requires the module under investigation",
         annotations(title = "Debug: runtime", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_runtime(
         &self,
         Parameters(RuntimeRequest {
@@ -603,7 +623,7 @@ impl NeovimMcpServer {
         description = "Read-only: report plugin install, load and dependency state from an already loaded plugin manager table (lazy.nvim first); it never loads a plugin",
         annotations(title = "Debug: plugin", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_plugin(
         &self,
         Parameters(PluginRequest {
@@ -638,7 +658,7 @@ impl NeovimMcpServer {
         description = "Read-only: explain language server state for a buffer: attached clients, configuration root, capabilities, diagnostics and formatter candidates; it never starts a client or formats",
         annotations(title = "Debug: LSP", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_lsp(
         &self,
         Parameters(LspRequest {
@@ -662,7 +682,7 @@ impl NeovimMcpServer {
         description = "Read-only: report the treesitter language, parser availability, injections, node and captures at a zero-based line and byte column; it never installs a parser",
         annotations(title = "Debug: treesitter", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_treesitter(
         &self,
         Parameters(PositionRequest {
@@ -687,7 +707,7 @@ impl NeovimMcpServer {
         description = "Read-only: explain what highlights a position: syntax groups, treesitter captures, semantic tokens, extmarks, highlight links and per-window differences",
         annotations(title = "Debug: highlight", read_only_hint = true)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_inspect_highlight(
         &self,
         Parameters(PositionRequest {
@@ -709,10 +729,10 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_trace",
-        description = "Temporary observation: record autocommand events in the target Neovim for a limited time (start/get/stop/clear). It records observed events only and never infers how often a callback ran",
+        description = "Temporary observation: record whitelisted autocommand events in the target Neovim for a limited time (start/get/stop/clear). It records observed events only, truncates event payloads, freezes stopped records until their retention timer, clears target data on disconnect and reports clear failures",
         annotations(title = "Debug: trace", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_trace(
         &self,
         Parameters(TraceRequest {
@@ -723,6 +743,7 @@ impl NeovimMcpServer {
             buffer,
             user_pattern,
             duration_ms,
+            retention_ms,
             capacity,
             after,
             limit,
@@ -738,13 +759,18 @@ impl NeovimMcpServer {
                     "no generation recorded for connection {connection_id}"
                 ))
             })?;
-            let id = self.debug_session.next_id("trace");
+            let id = format!(
+                "{}-{}",
+                self.debug_session.id(),
+                self.debug_session.next_id("trace")
+            );
             let duration_ms = duration_ms
                 .unwrap_or(DEFAULT_TRACE_MS)
                 .clamp(1_000, MAX_TRACE_MS);
             let capacity = capacity
                 .unwrap_or(DEFAULT_TRACE_CAPACITY)
                 .clamp(1, MAX_TRACE_CAPACITY);
+            let retention_ms = retention_ms.unwrap_or(60_000).clamp(1_000, MAX_TRACE_MS);
             let (data, warnings) = run_probe(
                 client.as_ref(),
                 LUA_TRACE,
@@ -755,6 +781,7 @@ impl NeovimMcpServer {
                     "buffer": buffer,
                     "user_pattern": user_pattern,
                     "duration_ms": duration_ms,
+                    "retention_ms": retention_ms,
                     "capacity": capacity,
                 }),
                 DEFAULT_PROBE_TIMEOUT,
@@ -769,6 +796,7 @@ impl NeovimMcpServer {
                 target: client.target(),
                 started_at: now_rfc3339(),
                 duration_ms,
+                retention_ms,
                 capacity,
                 events: data
                     .get("events")
@@ -782,6 +810,7 @@ impl NeovimMcpServer {
                     .unwrap_or_default(),
                 state: TraceState::Active,
                 started_ms: self.debug_session.now_ms(),
+                stopped_ms: None,
             };
             let describe = handle.describe();
             self.debug_session.insert_trace(handle);
@@ -815,22 +844,59 @@ impl NeovimMcpServer {
         let target = target_value(&handle.connection.connection_id, handle.target.as_deref());
 
         if action == TraceAction::Clear {
-            if (handle.state == TraceState::Active || handle.state == TraceState::Stopped)
-                && let Ok(client) = self.get_connection(&handle.connection.connection_id)
-            {
-                let _ = run_probe(
-                    client.as_ref(),
-                    LUA_TRACE,
-                    &json!({ "op": "clear", "id": trace_id }),
-                    DEFAULT_PROBE_TIMEOUT,
-                )
-                .await;
+            let mut warnings = Vec::new();
+            if handle.state == TraceState::Active || handle.state == TraceState::Stopped {
+                match self.get_connection(&handle.connection.connection_id) {
+                    Ok(client) => {
+                        let (data, mut probe_warnings) = run_probe(
+                            client.as_ref(),
+                            LUA_TRACE,
+                            &json!({ "op": "clear", "id": trace_id }),
+                            DEFAULT_PROBE_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| {
+                            McpError::internal_error(
+                                format!("failed to clear trace '{trace_id}' on the target: {e}"),
+                                Some(json!({
+                                    "error_type": "trace_clear_failed",
+                                    "trace_id": trace_id,
+                                })),
+                            )
+                        })?;
+                        warnings.append(&mut probe_warnings);
+                        if data.get("cleared").and_then(Value::as_bool) != Some(true) {
+                            return Err(McpError::internal_error(
+                                format!("the target did not confirm clearing trace '{trace_id}'"),
+                                Some(json!({
+                                    "error_type": "trace_clear_failed",
+                                    "trace_id": trace_id,
+                                })),
+                            ));
+                        }
+                        if data.get("known").and_then(Value::as_bool) == Some(false) {
+                            warnings.push(format!(
+                                "trace '{trace_id}' was already released on the target"
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "target connection is gone: {e}; only the local record was removed"
+                        ));
+                    }
+                }
+            } else {
+                warnings.push(format!(
+                    "trace was already {}; only the local record was removed",
+                    handle.state.as_str()
+                ));
             }
             self.debug_session.remove_trace(&trace_id);
             return tool_result(envelope(
                 target,
                 json!({ "trace_id": trace_id, "cleared": true }),
-                Vec::new(),
+                warnings,
                 None,
             ));
         }
@@ -845,8 +911,11 @@ impl NeovimMcpServer {
                     DEFAULT_PROBE_TIMEOUT,
                 )
                 .await?;
-                self.debug_session
-                    .set_trace_state(&trace_id, TraceState::Stopped);
+                self.debug_session.set_trace_state(
+                    &trace_id,
+                    TraceState::Stopped,
+                    self.debug_session.now_ms(),
+                );
                 let describe = self.debug_session.trace(&trace_id).map(|h| h.describe());
                 return tool_result(envelope(
                     target,
@@ -883,8 +952,11 @@ impl NeovimMcpServer {
         let client = match self.get_connection(&handle.connection.connection_id) {
             Ok(client) => client,
             Err(e) => {
-                self.debug_session
-                    .set_trace_state(&trace_id, TraceState::Detached);
+                self.debug_session.set_trace_state(
+                    &trace_id,
+                    TraceState::Detached,
+                    self.debug_session.now_ms(),
+                );
                 return tool_result(envelope(
                     target,
                     json!({ "trace": handle.describe(), "events": [], "retained": false }),
@@ -901,6 +973,15 @@ impl NeovimMcpServer {
             DEFAULT_PROBE_TIMEOUT,
         )
         .await?;
+        if data.get("retained").and_then(Value::as_bool) == Some(false)
+            && handle.state != TraceState::Expired
+        {
+            self.debug_session.set_trace_state(
+                &trace_id,
+                TraceState::Expired,
+                self.debug_session.now_ms(),
+            );
+        }
         let (records, extra) = take_records(data, "events");
         let last_seq = records.last().and_then(|event| event.get("seq")).cloned();
         let mut extra = extra;
@@ -924,7 +1005,7 @@ impl NeovimMcpServer {
         description = "Temporary observation: capture normalized configuration state from a connection into session memory (create), list, diff or delete it. Snapshots stay comparable after the connection is gone",
         annotations(title = "Debug: snapshot", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_snapshot(
         &self,
         Parameters(SnapshotRequest {
@@ -951,6 +1032,7 @@ impl NeovimMcpServer {
                     ))
                 })?;
                 let target = target_value(&connection_id, client.target().as_deref());
+                let collection_started_at = now_rfc3339();
                 let collected =
                     collect_from_client(client.as_ref(), &sections, buffer, DEFAULT_PROBE_TIMEOUT)
                         .await;
@@ -964,6 +1046,7 @@ impl NeovimMcpServer {
                     },
                     client.target(),
                     collected,
+                    collection_started_at,
                     self.debug_session.now_ms(),
                 );
                 let describe = snapshot.describe();
@@ -1053,10 +1136,10 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_sandbox",
-        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy) and run or compare fixed steps in them. The working instance is not modified",
+        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy) and run or compare fixed steps in them. Copied configuration runs with your user permissions and requires confirm_trusted bound to the plan digest; steps may execute arbitrary Lua and Ex commands with side effects. The working instance is not modified",
         annotations(title = "Debug: sandbox", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_sandbox(
         &self,
         Parameters(SandboxRequest {
@@ -1125,17 +1208,25 @@ impl NeovimMcpServer {
                     })?;
                 let target = sandbox.target_value();
                 let pid = sandbox.pid;
+                let private_root = sandbox.root_path().map(|root| root.display().to_string());
                 let handle = SandboxHandle::new(
                     id.clone(),
                     spec,
                     sandbox,
                     now_rfc3339(),
                     self.debug_session.now_ms(),
+                    Some(plan.trust_digest.clone()),
                 );
                 self.debug_session.insert_sandbox(handle);
                 tool_result(envelope(
                     target,
-                    json!({ "experiment_id": id, "status": "ready", "pid": pid, "plan": plan }),
+                    json!({
+                        "experiment_id": id,
+                        "status": "ready",
+                        "pid": pid,
+                        "private_root": private_root,
+                        "plan": plan,
+                    }),
                     Vec::new(),
                     None,
                 ))
@@ -1149,25 +1240,25 @@ impl NeovimMcpServer {
             SandboxAction::Destroy => {
                 let id = experiment_id
                     .ok_or_else(|| invalid_params("experiment_id is required for destroy"))?;
-                let handle = self.debug_session.remove_sandbox(&id).ok_or_else(|| {
+                let handle = self.debug_session.sandbox(&id).ok_or_else(|| {
                     invalid(format!("unknown experiment: {id} (already destroyed?)"))
                 })?;
-                let mut inner = handle.inner.lock().await;
-                inner.status = SandboxStatus::Closing;
-                let cleanup = match inner.sandbox.as_mut() {
-                    Some(sandbox) => sandbox.destroy().await,
-                    None => CleanupReport::default(),
-                };
-                inner.sandbox = None;
-                inner.status = if cleanup.ok() {
+                let now = self.debug_session.now_ms();
+                handle.touch(now);
+                let cleanup = self
+                    .debug_session
+                    .close_sandbox_at(&handle, now)
+                    .await
+                    .unwrap_or_default();
+                let status = if cleanup.ok() {
+                    self.debug_session.remove_sandbox(&id);
                     SandboxStatus::Closed
                 } else {
                     SandboxStatus::CleanupFailed
                 };
-                inner.cleanup = Some(cleanup.clone());
                 tool_result(envelope(
                     json!({ "experiment_id": id }),
-                    json!({ "experiment_id": id, "status": inner.status.as_str(), "cleanup": cleanup }),
+                    json!({ "experiment_id": id, "status": status.as_str(), "cleanup": cleanup }),
                     Vec::new(),
                     None,
                 ))
@@ -1206,7 +1297,7 @@ impl NeovimMcpServer {
                         "run": report.to_json(),
                         "verdict": match verdict {
                             super::replay::Verdict::Pass => "pass",
-                            super::replay::Verdict::Fail => "fail",
+                            super::replay::Verdict::Fail(_) => "fail",
                             super::replay::Verdict::Invalid(_) => "invalid",
                         },
                     }),
@@ -1219,6 +1310,11 @@ impl NeovimMcpServer {
                     .ok_or_else(|| invalid_params("experiment_id is required for compare"))?;
                 let second = other_experiment_id
                     .ok_or_else(|| invalid_params("other_experiment_id is required for compare"))?;
+                if first == second {
+                    return Err(invalid_params(
+                        "experiment_id and other_experiment_id must name two different experiments",
+                    ));
+                }
                 let handle_a = self
                     .debug_session
                     .sandbox(&first)
@@ -1265,18 +1361,22 @@ impl NeovimMcpServer {
                             "kind": a.map(|s| s.kind).or(b.map(|s| s.kind)),
                             "status_a": status_a,
                             "status_b": status_b,
+                            "message_a": a.and_then(|s| s.message.clone()),
+                            "message_b": b.and_then(|s| s.message.clone()),
                             "differs": status_a != status_b
-                                || a.and_then(|s| s.result.clone()) != b.and_then(|s| s.result.clone()),
+                                || a.and_then(|s| s.result.clone()) != b.and_then(|s| s.result.clone())
+                                || a.and_then(|s| s.message.clone()) != b.and_then(|s| s.message.clone()),
                         })
                     })
                     .collect();
+                let agree = runs_agree(&report_a, &report_b);
                 tool_result(envelope(
                     json!({ "experiment_id": first, "other_experiment_id": second }),
                     json!({
                         "a": report_a.to_json(),
                         "b": report_b.to_json(),
                         "differences": differences,
-                        "agree": report_a.completed == report_b.completed,
+                        "agree": agree,
                     }),
                     Vec::new(),
                     None,
@@ -1287,10 +1387,10 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_reproduce_issue",
-        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons",
+        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
         annotations(title = "Debug: reproduce issue", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_reproduce_issue(
         &self,
         Parameters(ReproduceRequest {
@@ -1319,6 +1419,7 @@ impl NeovimMcpServer {
         let (target, before) = {
             let sandbox = inner.sandbox.as_mut().expect("checked above");
             let target = sandbox.target_value();
+            let started_at = now_rfc3339();
             let collected =
                 collect_from_sandbox(sandbox, &sections, None, DEFAULT_PROBE_TIMEOUT).await;
             (
@@ -1329,6 +1430,7 @@ impl NeovimMcpServer {
                     connection.clone(),
                     None,
                     collected,
+                    started_at,
                     0,
                 )
                 .0,
@@ -1342,9 +1444,19 @@ impl NeovimMcpServer {
         inner.status = SandboxStatus::Ready;
         let after = {
             let sandbox = inner.sandbox.as_mut().expect("checked above");
+            let started_at = now_rfc3339();
             let collected =
                 collect_from_sandbox(sandbox, &sections, None, DEFAULT_PROBE_TIMEOUT).await;
-            build_snapshot("after".to_string(), None, connection, None, collected, 0).0
+            build_snapshot(
+                "after".to_string(),
+                None,
+                connection,
+                None,
+                collected,
+                started_at,
+                0,
+            )
+            .0
         };
         let diffs = diff_snapshots(&before, &after);
         let mut warnings = Vec::new();
@@ -1360,7 +1472,7 @@ impl NeovimMcpServer {
                 "run": report.to_json(),
                 "verdict": match report.verdict() {
                     super::replay::Verdict::Pass => "pass",
-                    super::replay::Verdict::Fail => "fail",
+                    super::replay::Verdict::Fail(_) => "fail",
                     super::replay::Verdict::Invalid(_) => "invalid",
                 },
                 "snapshot_diff": {
@@ -1377,7 +1489,7 @@ impl NeovimMcpServer {
         description = "Runs configuration: run :checkhealth for one component in a separate child process and return its report, distinguishing a missing component from a report that contains errors",
         annotations(title = "Debug: check health", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_check_health(
         &self,
         Parameters(HealthRequest {
@@ -1402,11 +1514,23 @@ impl NeovimMcpServer {
             )
             .await?;
         let plan = plan(&spec).map_err(invalid_params)?;
-        if plan.executes_user_code && experiment_id.is_none() {
-            return Err(McpError::invalid_request(
-                "this mode runs caller-supplied configuration; create an experiment with confirm_trusted=true and pass its experiment_id",
-                Some(json!({ "error_type": "confirmation_required", "plan": plan })),
-            ));
+        if plan.executes_user_code {
+            let confirmed = match &experiment_id {
+                Some(id) => {
+                    self.debug_session
+                        .sandbox(id)
+                        .and_then(|handle| handle.confirmed_digest.clone())
+                        .as_deref()
+                        == Some(plan.trust_digest.as_str())
+                }
+                None => false,
+            };
+            if !confirmed {
+                return Err(McpError::invalid_request(
+                    "this mode runs caller-supplied configuration; create an experiment with confirm_trusted=true and pass its experiment_id",
+                    Some(json!({ "error_type": "confirmation_required", "plan": plan })),
+                ));
+            }
         }
         let report = check_health(&spec, &component, step_timeout(timeout_ms))
             .await
@@ -1430,10 +1554,10 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_profile",
-        description = "Runs configuration: measure start-up, Lua autocmd callback and Lua heap cost in fresh instrumented instances of an experiment; every number carries its samples, unit and measurement conditions",
+        description = "Runs configuration: measure start-up, Lua autocmd callback and Lua heap cost in fresh instrumented instances of an experiment; callback counts are keyed by registration, actual event and definition, timings are attributed to plugins from their paths (unknown when unmatched), and every number carries its samples, unit and measurement conditions",
         annotations(title = "Debug: profile", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_profile(
         &self,
         Parameters(ProfileRequest {
@@ -1478,10 +1602,10 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_bisect_plugins",
-        description = "Runs configuration: narrow a stable failure to a plugin combination with fresh instances per trial (start/status/cancel). It reports a verified local minimum or an explicit reason why it is undecided",
+        description = "Runs configuration: narrow a stable failure to a plugin combination with fresh instances per trial (start/status/cancel). Changing the confirmed configuration requires confirm_trusted; plugin load errors and failures on a different assertion invalidate a trial, and unfilterable configurations or unstable failure identities are reported as inconclusive",
         annotations(title = "Debug: bisect plugins", read_only_hint = false)
     )]
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn debug_bisect_plugins(
         &self,
         Parameters(BisectRequest {
@@ -1492,6 +1616,7 @@ impl NeovimMcpServer {
             steps,
             budget,
             timeout_ms,
+            confirm_trusted,
         }): Parameters<BisectRequest>,
     ) -> Result<CallToolResult, McpError> {
         self.debug_session.reap_idle().await;
@@ -1505,6 +1630,7 @@ impl NeovimMcpServer {
                     .sandbox(&experiment_id)
                     .ok_or_else(|| invalid(format!("unknown experiment: {experiment_id}")))?;
                 handle.touch(self.debug_session.now_ms());
+                let original_mode = handle.spec.mode;
                 let mut spec = handle.spec.clone();
                 spec.mode = Some(SandboxMode::Bisect);
                 if let Some(plugins) = plugins {
@@ -1515,18 +1641,60 @@ impl NeovimMcpServer {
                         "steps must contain at least one assert step",
                     ));
                 }
+                let spec_changed = spec.mode != handle.spec.mode
+                    || serde_json::to_value(&spec.plugins).ok()
+                        != serde_json::to_value(&handle.spec.plugins).ok();
+                let plan = plan(&spec);
+                let needs_confirmation = match &plan {
+                    Ok(plan) => {
+                        plan.executes_user_code
+                            && handle.confirmed_digest.as_deref()
+                                != Some(plan.trust_digest.as_str())
+                    }
+                    Err(_) => spec_changed,
+                };
+                if needs_confirmation && !confirm_trusted.unwrap_or(false) {
+                    let plan_value = match &plan {
+                        Ok(plan) => json!(plan),
+                        Err(error) => json!({ "error": error }),
+                    };
+                    return Err(McpError::invalid_request(
+                        format!(
+                            "starting bisect changes the configuration to mode bisect with {} plugin(s); review the plan and call again with confirm_trusted=true",
+                            spec.plugins.len()
+                        ),
+                        Some(json!({
+                            "error_type": "confirmation_required",
+                            "plan": plan_value,
+                        })),
+                    ));
+                }
                 let budget = budget.unwrap_or(DEFAULT_BUDGET).clamp(4, 512);
-                let runner = SandboxTrialRunner::new(spec, steps, step_timeout(timeout_ms));
                 let job = BisectJob::new(
                     self.debug_session.next_id("bisect"),
                     budget,
                     self.debug_session.now_ms(),
                 );
+                let runner = SandboxTrialRunner::new(spec, steps, step_timeout(timeout_ms))
+                    .with_cancel(job.subscribe_cancel());
+                if matches!(
+                    original_mode,
+                    Some(SandboxMode::UserConfig) | Some(SandboxMode::Custom)
+                ) {
+                    runner.mark_not_filterable(
+                        "the experiment configuration cannot be filtered into plugin trials",
+                    );
+                }
                 self.debug_session.insert_job(Arc::clone(&job));
                 let id = job.id.clone();
-                tokio::spawn(async move {
-                    run_bisect(&runner, &runner.spec.plugins, budget, &job).await;
-                });
+                let handle_task = {
+                    let runner = Arc::new(runner);
+                    let job = Arc::clone(&job);
+                    tokio::spawn(async move {
+                        run_bisect(runner.as_ref(), &runner.spec.plugins, budget, &job).await;
+                    })
+                };
+                self.debug_session.insert_job_handle(&id, handle_task);
                 tool_result(envelope(
                     json!({ "session_id": self.debug_session.id(), "experiment_id": experiment_id }),
                     json!({ "bisect_id": id, "status": "running", "budget": budget }),
@@ -1575,4 +1743,85 @@ impl NeovimMcpServer {
 /// Tool router with every debug entry point.
 pub fn build_debug_tool_router() -> ToolRouter<NeovimMcpServer> {
     NeovimMcpServer::debug_tool_router()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::debug::replay::StepStatus;
+
+    fn outcome(
+        index: usize,
+        status: StepStatus,
+        result: Value,
+        message: Option<&str>,
+    ) -> super::super::replay::StepOutcome {
+        super::super::replay::StepOutcome {
+            index,
+            kind: "assert",
+            status,
+            message: message.map(str::to_string),
+            result: Some(result),
+            duration_ms: 1,
+        }
+    }
+
+    fn report(
+        steps: Vec<super::super::replay::StepOutcome>,
+        completed: bool,
+        failed: Option<usize>,
+    ) -> RunReport {
+        RunReport {
+            steps,
+            completed,
+            failed_index: failed,
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_runs_agree_compares_every_step_result_and_message() {
+        let base = report(
+            vec![
+                outcome(0, StepStatus::Ok, json!(1), None),
+                outcome(1, StepStatus::Failed, json!({"actual": 2}), Some("m")),
+            ],
+            false,
+            Some(1),
+        );
+        let same = base.clone();
+        assert!(runs_agree(&base, &same));
+
+        let different_result = report(
+            vec![
+                outcome(0, StepStatus::Ok, json!(1), None),
+                outcome(1, StepStatus::Failed, json!({"actual": 3}), Some("m")),
+            ],
+            false,
+            Some(1),
+        );
+        assert!(!runs_agree(&base, &different_result));
+
+        let different_message = report(
+            vec![
+                outcome(0, StepStatus::Ok, json!(1), None),
+                outcome(1, StepStatus::Failed, json!({"actual": 2}), Some("other")),
+            ],
+            false,
+            Some(1),
+        );
+        assert!(!runs_agree(&base, &different_message));
+
+        let both_done_a = report(
+            vec![outcome(0, StepStatus::Ok, json!("a"), None)],
+            true,
+            None,
+        );
+        let both_done_b = report(
+            vec![outcome(0, StepStatus::Ok, json!("b"), None)],
+            true,
+            None,
+        );
+        assert!(!runs_agree(&both_done_a, &both_done_b));
+    }
 }

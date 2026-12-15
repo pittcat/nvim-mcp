@@ -65,16 +65,21 @@ fn encoded_len(value: &Value) -> usize {
     serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
 }
 
+fn truncate_string(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated {} bytes]", &s[..end], s.len() - end)
+}
+
 /// Shorten every long string and long array inside `value`.
 fn shorten(value: &Value, max_string: usize) -> Value {
     match value {
-        Value::String(s) if s.len() > max_string => {
-            let mut end = max_string.min(s.len());
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            Value::String(format!("{}…[truncated {} bytes]", &s[..end], s.len() - end))
-        }
+        Value::String(s) if s.len() > max_string => Value::String(truncate_string(s, max_string)),
         Value::Array(items) => {
             let mut out: Vec<Value> = items
                 .iter()
@@ -95,6 +100,122 @@ fn shorten(value: &Value, max_string: usize) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+/// Shrink a JSON value so its encoded size fits `budget`. Strings are cut on
+/// UTF-8 boundaries; arrays and objects drop whole items and record how many
+/// were dropped.
+fn truncate_to_budget(value: &Value, budget: usize) -> Value {
+    if encoded_len(value) <= budget {
+        return value.clone();
+    }
+    if budget == 0 {
+        return json!({"_truncated": true, "_bytes": encoded_len(value)});
+    }
+    match value {
+        Value::String(s) => {
+            let keep = budget.saturating_sub(64).max(1);
+            Value::String(truncate_string(s, keep))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            let mut used = 2usize;
+            for item in items {
+                if used + 32 >= budget {
+                    break;
+                }
+                let clipped = truncate_to_budget(item, budget - used - 32);
+                let size = encoded_len(&clipped) + 1;
+                if used + size > budget {
+                    break;
+                }
+                used += size;
+                out.push(clipped);
+            }
+            if out.len() < items.len() {
+                out.push(json!({ "_truncated_items": items.len() - out.len() }));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut used = 2usize;
+            for (key, item) in map {
+                let key_size = encoded_len(&Value::String(key.clone())) + 2;
+                if used + key_size + 32 >= budget {
+                    break;
+                }
+                let clipped = truncate_to_budget(item, budget - used - key_size - 32);
+                let size = key_size + encoded_len(&clipped) + 1;
+                if used + size > budget {
+                    continue;
+                }
+                used += size;
+                out.insert(key.clone(), clipped);
+            }
+            if out.len() < map.len() {
+                out.insert(
+                    "_truncated_fields".to_string(),
+                    json!(map.len() - out.len()),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Make sure the complete encoded envelope, including warnings and outer
+/// fields, stays within [`MAX_RESPONSE_BYTES`].
+pub fn fit_envelope(mut envelope: Value) -> Value {
+    let original = encoded_len(&envelope);
+    if original <= MAX_RESPONSE_BYTES {
+        return envelope;
+    }
+    let mut marker = format!(
+        "response was {original} bytes; data was shortened to fit {MAX_RESPONSE_BYTES} bytes"
+    );
+    if let Some(object) = envelope.as_object_mut()
+        && let Some(Value::Array(warnings)) = object.get_mut("warnings")
+    {
+        for warning in warnings.iter_mut() {
+            if let Value::String(text) = warning {
+                *text = truncate_string(text, 512);
+            }
+        }
+        warnings.push(Value::String(marker.clone()));
+    }
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let fixed = {
+        let mut probe = envelope.clone();
+        if let Some(object) = probe.as_object_mut() {
+            object.insert("data".to_string(), Value::Null);
+        }
+        encoded_len(&probe)
+    };
+    let budget = MAX_RESPONSE_BYTES.saturating_sub(fixed).saturating_sub(128);
+    let mut fitted = truncate_to_budget(&data, budget);
+    if encoded_len(&fitted) > budget {
+        fitted = json!({ "_truncated": true, "_bytes": encoded_len(&data) });
+    }
+    if let Some(object) = envelope.as_object_mut() {
+        object.insert("data".to_string(), fitted);
+    }
+    if encoded_len(&envelope) > MAX_RESPONSE_BYTES {
+        marker = format!(
+            "response was {original} bytes; data was replaced to fit {MAX_RESPONSE_BYTES} bytes"
+        );
+        if let Some(object) = envelope.as_object_mut() {
+            object.insert(
+                "data".to_string(),
+                json!({ "_truncated": true, "_bytes": encoded_len(&data) }),
+            );
+            if let Some(Value::Array(warnings)) = object.get_mut("warnings") {
+                warnings.push(Value::String(marker));
+            }
+        }
+    }
+    envelope
 }
 
 /// Result of bounding a record list.
@@ -181,35 +302,53 @@ pub fn envelope(target: Value, data: Value, warnings: Vec<String>, page: Option<
     })
 }
 
-/// Envelope for a list of records that was bounded by [`bound_records`].
+/// Envelope for a list of records. Records are dropped whole until the
+/// complete encoded envelope (outer fields, warnings and paging included)
+/// fits [`MAX_RESPONSE_BYTES`].
 pub fn paged_envelope(
     target: Value,
     key: &str,
     records: &[Value],
     cursor: usize,
     limit: usize,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
     extra: Value,
 ) -> Value {
-    let page = bound_records(records, cursor, limit);
-    if page.truncated_record {
-        warnings.push(format!(
-            "a record exceeded {MAX_RESPONSE_BYTES} bytes and was shortened"
-        ));
+    let limit = page_size(Some(limit));
+    let start = cursor.min(records.len());
+    let mut page = bound_records(records, start, limit);
+    loop {
+        let mut page_warnings = warnings.clone();
+        if page.truncated_record {
+            page_warnings.push(format!(
+                "a record exceeded {MAX_RESPONSE_BYTES} bytes and was shortened"
+            ));
+        }
+        if page.next_cursor.is_some() {
+            page_warnings
+                .push("more records are available; continue with page.next_cursor".to_string());
+        }
+        let mut data = extra.clone();
+        if let Some(object) = data.as_object_mut() {
+            object.insert(key.to_string(), Value::Array(page.records.clone()));
+        }
+        let built = envelope(
+            target.clone(),
+            data,
+            page_warnings,
+            Some(page.page_info(cursor, limit, records.len())),
+        );
+        if encoded_len(&built) <= MAX_RESPONSE_BYTES {
+            return built;
+        }
+        if page.records.len() > 1 {
+            page.records.pop();
+            let next = start + page.records.len();
+            page.next_cursor = (next < records.len()).then_some(next);
+            continue;
+        }
+        return fit_envelope(built);
     }
-    if page.next_cursor.is_some() {
-        warnings.push("more records are available; continue with page.next_cursor".to_string());
-    }
-    let mut data = extra;
-    if let Some(object) = data.as_object_mut() {
-        object.insert(key.to_string(), Value::Array(page.records.clone()));
-    }
-    envelope(
-        target,
-        data,
-        warnings,
-        Some(page.page_info(cursor, page_size(Some(limit)), records.len())),
-    )
 }
 
 pub fn target_value(connection_id: &str, target: Option<&str>) -> Value {
@@ -273,8 +412,10 @@ pub async fn run_probe(
     Ok((data, warnings))
 }
 
-/// Turn an envelope into the MCP tool result.
+/// Turn an envelope into the MCP tool result, enforcing the response size
+/// limit on every debug response.
 pub fn tool_result(envelope: Value) -> Result<CallToolResult, McpError> {
+    let envelope = fit_envelope(envelope);
     Ok(CallToolResult::success(vec![rmcp::model::Content::json(
         envelope,
     )?]))
@@ -363,5 +504,56 @@ mod tests {
         assert_eq!(env["page"]["total"], json!(3));
         assert!(!env["warnings"].as_array().unwrap().is_empty());
         assert!(env["collected_at"].as_str().unwrap().ends_with('Z'));
+    }
+    #[test]
+    fn test_paged_envelope_counts_outer_fields_and_truncated_warnings() {
+        let records: Vec<Value> = (0..20)
+            .map(|i| json!({ "seq": i, "text": "中".repeat(1200) }))
+            .collect();
+        let huge_warning = "警".repeat(20000);
+        let env = paged_envelope(
+            json!({ "connection_id": "c", "target": "t" }),
+            "events",
+            &records,
+            0,
+            50,
+            vec![huge_warning],
+            json!({ "note": "x".repeat(5000) }),
+        );
+        assert!(
+            encoded_len(&env) <= MAX_RESPONSE_BYTES,
+            "envelope was {} bytes",
+            encoded_len(&env)
+        );
+        let returned = env["data"]["events"].as_array().unwrap().len();
+        assert!(returned > 0 && returned < records.len());
+        assert_eq!(env["page"]["next_cursor"], json!(returned));
+    }
+
+    #[test]
+    fn test_fit_envelope_bounds_every_response_shape() {
+        let env = envelope(
+            json!({ "session_id": "s" }),
+            json!({
+                "sections": (0..100).map(|i| json!({
+                    "section": format!("s{i}"),
+                    "changed": [json!({ "key": "中".repeat(3000) })]
+                })).collect::<Vec<_>>(),
+            }),
+            vec!["w".repeat(10000)],
+            None,
+        );
+        let fitted = fit_envelope(env);
+        assert!(
+            encoded_len(&fitted) <= MAX_RESPONSE_BYTES,
+            "envelope was {} bytes",
+            encoded_len(&fitted)
+        );
+        let warnings = fitted["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("shortened"))
+        );
     }
 }

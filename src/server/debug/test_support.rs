@@ -109,33 +109,78 @@ pub fn find(items: &[Value], predicate: impl Fn(&Value) -> bool) -> &Value {
         .unwrap_or_else(|| panic!("no matching record in {items:?}"))
 }
 
-/// Number of running processes whose command line contains `token`.
-pub fn processes_with(token: &str) -> usize {
-    match std::process::Command::new("pgrep")
+/// Whether a process with this PID still exists. A detection failure is an
+/// error instead of being treated as "no process".
+pub fn process_exists(pid: u32) -> Result<bool, String> {
+    if std::path::Path::new("/proc").is_dir() {
+        return Ok(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+    let status = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map_err(|e| format!("cannot run kill -0 for pid {pid}: {e}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("kill -0 failed for pid {pid}: {status}")),
+    }
+}
+
+/// PIDs of running processes whose command line contains `token`. Detection
+/// command failures are reported instead of being treated as zero matches.
+pub fn processes_with(token: &str) -> Result<Vec<u32>, String> {
+    let proc_dir = std::path::Path::new("/proc");
+    if proc_dir.is_dir() {
+        let entries = std::fs::read_dir(proc_dir).map_err(|e| format!("cannot list /proc: {e}"))?;
+        let mut pids = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if text.contains(token) && pid != std::process::id() {
+                pids.push(pid);
+            }
+        }
+        return Ok(pids);
+    }
+    let output = std::process::Command::new("pgrep")
         .args(["-f", token])
         .output()
-    {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).lines().count()
-        }
-        _ => 0,
+        .map_err(|e| format!("cannot run pgrep: {e}"))?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(format!(
+            "pgrep failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect())
 }
 
 /// Number of private experiment directories currently in the temp directory.
 /// Test token directories are not counted.
-pub fn private_dirs() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    name.starts_with("nvim-mcp-dbg-") && !name.starts_with("nvim-mcp-dbg-test-")
-                })
-                .count()
-        })
-        .unwrap_or(0)
+pub fn private_dirs() -> Result<usize, String> {
+    let entries = std::fs::read_dir(std::env::temp_dir())
+        .map_err(|e| format!("cannot list temp directory: {e}"))?;
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("nvim-mcp-dbg-") && !name.starts_with("nvim-mcp-dbg-test-") {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Take the global test lock. A test that panicked while holding it does not

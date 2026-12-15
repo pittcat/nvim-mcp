@@ -5,7 +5,7 @@
 //! the conditions it was measured under.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rmcp::ErrorData as McpError;
@@ -90,7 +90,19 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn startup_report(path: &Path) -> Value {
+fn plugin_for_path(path: &str, plugin_roots: &[(String, PathBuf)]) -> String {
+    let mut best: Option<(usize, &str)> = None;
+    for (name, dir) in plugin_roots {
+        let dir = dir.to_string_lossy();
+        if path.starts_with(dir.as_ref()) && best.is_none_or(|(length, _)| dir.len() > length) {
+            best = Some((dir.len(), name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn startup_report(path: &Path, plugin_roots: &[(String, PathBuf)]) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     match parse_startuptime(&text) {
         Some(entries) => {
@@ -98,16 +110,49 @@ fn startup_report(path: &Path) -> Value {
                 .last()
                 .map(|entry| entry.since_start_ms)
                 .unwrap_or(0.0);
+            let mut by_plugin: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+            let entries_json: Vec<Value> = entries
+                .iter()
+                .map(|entry| {
+                    let plugin = plugin_for_path(&entry.name, plugin_roots);
+                    let slot = by_plugin.entry(plugin.clone()).or_default();
+                    slot.0 += entry.self_ms;
+                    slot.1 += 1;
+                    json!({
+                        "since_start_ms": entry.since_start_ms,
+                        "self_ms": entry.self_ms,
+                        "name": entry.name,
+                        "plugin": plugin,
+                    })
+                })
+                .collect();
+            let by_plugin_json: BTreeMap<String, Value> = by_plugin
+                .into_iter()
+                .map(|(plugin, (self_ms, count))| {
+                    let source = if plugin_is_known(&plugin) {
+                        "observed"
+                    } else {
+                        "unknown"
+                    };
+                    (
+                        plugin,
+                        json!({
+                            "self_ms": round3(self_ms),
+                            "entries": count,
+                            "unit": "ms",
+                            "source": source,
+                        }),
+                    )
+                })
+                .collect();
             json!({
                 "parsed": true,
                 "total_ms": round3(total),
                 "unit": "ms",
                 "scope": "time since process start until the last --startuptime entry",
-                "entries": entries.iter().map(|entry| json!({
-                    "since_start_ms": entry.since_start_ms,
-                    "self_ms": entry.self_ms,
-                    "name": entry.name,
-                })).collect::<Vec<_>>(),
+                "entries": entries_json,
+                "by_plugin": by_plugin_json,
+                "attribution_basis": "startup entry file path matched against copied plugin directories",
             })
         }
         None => json!({
@@ -117,6 +162,26 @@ fn startup_report(path: &Path) -> Value {
             "scope": "the --startuptime log could not be parsed; raw samples are kept",
             "raw": text.lines().take(200).collect::<Vec<_>>(),
         }),
+    }
+}
+
+fn plugin_is_known(name: &str) -> bool {
+    name != "unknown"
+}
+
+fn attribute_callbacks(callbacks: &mut Value, plugin_roots: &[(String, PathBuf)]) {
+    let Some(items) = callbacks.as_array_mut() else {
+        return;
+    };
+    for callback in items {
+        let definition = callback
+            .get("definition")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let plugin = plugin_for_path(definition, plugin_roots);
+        if let Some(object) = callback.as_object_mut() {
+            object.insert("plugin".to_string(), Value::String(plugin));
+        }
     }
 }
 
@@ -142,7 +207,7 @@ struct CallbackAggregate {
 }
 
 fn aggregate_callbacks(runs: &[Value]) -> Vec<Value> {
-    let mut by_event: BTreeMap<(String, String), CallbackAggregate> = BTreeMap::new();
+    let mut by_event: BTreeMap<(String, String, String), CallbackAggregate> = BTreeMap::new();
     for (index, run) in runs.iter().enumerate() {
         let Some(callbacks) = run.get("callbacks").and_then(Value::as_array) else {
             continue;
@@ -158,6 +223,11 @@ fn aggregate_callbacks(runs: &[Value]) -> Vec<Value> {
                     .get("pattern")
                     .and_then(Value::as_str)
                     .unwrap_or("")
+                    .to_string(),
+                callback
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
                     .to_string(),
             );
             let entry = by_event.entry(key).or_default();
@@ -178,10 +248,59 @@ fn aggregate_callbacks(runs: &[Value]) -> Vec<Value> {
     }
     by_event
         .into_iter()
-        .map(|((event, pattern), entry)| {
+        .map(|((event, pattern, plugin), entry)| {
             json!({
                 "event": event,
                 "pattern": pattern,
+                "plugin": plugin,
+                "plugin_source": if plugin == "unknown" { "unknown" } else { "observed" },
+                "count": entry.count,
+                "runs": entry.runs.len(),
+                "total_ms": round3(entry.total_ms),
+                "max_ms": round3(entry.max_ms),
+                "mean_ms": if entry.count > 0 { round3(entry.total_ms / entry.count as f64) } else { 0.0 },
+                "errors": entry.errors,
+                "unit": "ms",
+                "measured": "wall time around each Lua autocmd callback (uv.hrtime) in instrumented instances; plugin is attributed from the callback definition path",
+            })
+        })
+        .collect()
+}
+
+fn aggregate_callbacks_by_plugin(runs: &[Value]) -> Vec<Value> {
+    let mut by_plugin: BTreeMap<String, CallbackAggregate> = BTreeMap::new();
+    for (index, run) in runs.iter().enumerate() {
+        let Some(callbacks) = run.get("callbacks").and_then(Value::as_array) else {
+            continue;
+        };
+        for callback in callbacks {
+            let plugin = callback
+                .get("plugin")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let entry = by_plugin.entry(plugin).or_default();
+            entry.count += callback.get("count").and_then(Value::as_u64).unwrap_or(0);
+            entry.total_ms += callback
+                .get("total_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            entry.max_ms = entry.max_ms.max(
+                callback
+                    .get("max_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+            );
+            entry.errors += callback.get("errors").and_then(Value::as_u64).unwrap_or(0);
+            entry.runs.insert(index);
+        }
+    }
+    by_plugin
+        .into_iter()
+        .map(|(plugin, entry)| {
+            json!({
+                "plugin": plugin,
+                "source": if plugin == "unknown" { "unknown" } else { "observed" },
                 "count": entry.count,
                 "runs": entry.runs.len(),
                 "total_ms": round3(entry.total_ms),
@@ -209,10 +328,16 @@ pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result
     let instrument = want_callbacks || want_lua;
 
     let mut runs = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut seed: Option<tempfile::TempDir> = None;
+    let mut _seed_failed = false;
 
     for index in 0..samples {
-        let condition = if index == 0 { "cold" } else { "warm" };
+        let condition = if index == 0 || seed.is_none() {
+            "cold"
+        } else {
+            "warm"
+        };
         let launch = LaunchOptions {
             instrument,
             startuptime: want_startup,
@@ -271,7 +396,9 @@ pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result
                 "skipped_reason": data.get("skipped_reason"),
             });
             if want_callbacks {
-                run["callbacks"] = data.get("callbacks").cloned().unwrap_or(json!([]));
+                let mut callbacks = data.get("callbacks").cloned().unwrap_or(json!([]));
+                attribute_callbacks(&mut callbacks, &sandbox.plugin_roots);
+                run["callbacks"] = callbacks;
             }
             if want_lua {
                 let heap_after = data.get("heap_kb").cloned();
@@ -294,14 +421,28 @@ pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result
             run["startup"] = sandbox
                 .startuptime_path
                 .as_deref()
-                .map(startup_report)
+                .map(|path| startup_report(path, &sandbox.plugin_roots))
                 .unwrap_or(json!({ "parsed": false, "total_ms": Value::Null }));
         }
 
         if index == 0 && samples > 1 {
             seed = save_seed(&sandbox);
+            if seed.is_none() {
+                _seed_failed = true;
+                warnings.push(
+                    "the warm seed could not be saved; later samples ran with cold, empty XDG directories"
+                        .to_string(),
+                );
+            }
         }
-        run["cleanup"] = json!(sandbox.destroy().await);
+        let cleanup = sandbox.destroy().await;
+        if !cleanup.ok() {
+            warnings.push(format!(
+                "sample {index} cleanup was incomplete: {}",
+                json!(cleanup)
+            ));
+        }
+        run["cleanup"] = json!(cleanup);
         runs.push(run);
     }
 
@@ -334,13 +475,15 @@ pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result
         "collected_at": now_rfc3339(),
         "measures": options.measures,
         "instances": runs.len(),
+        "warnings": warnings,
         "startup": startup,
         "callbacks": if want_callbacks { Value::Array(aggregate_callbacks(&runs)) } else { Value::Null },
+        "callbacks_by_plugin": if want_callbacks { Value::Array(aggregate_callbacks_by_plugin(&runs)) } else { Value::Null },
         "runs": runs,
         "not_covered": [
             "callback timing only covers Lua callbacks registered through vim.api.nvim_create_autocmd",
             "string commands and callbacks registered before instrumentation are not timed",
-            "start-up time is not attributed to individual plugins",
+            "plugin attribution uses the callback definition path or --startuptime entry path; entries that do not match a copied plugin directory are reported as unknown",
         ],
     }))
 }

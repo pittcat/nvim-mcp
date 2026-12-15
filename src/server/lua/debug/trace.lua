@@ -14,6 +14,10 @@ local DEFAULT_EVENTS = {
     "InsertEnter",
     "InsertLeave",
 }
+local MAX_EVENTS = 64
+local MAX_DATA_BYTES = 1024
+-- How long a stopped trace stays readable before it is finally released.
+local FROZEN_RETENTION_MS = 60000
 
 local function opt(value)
     if value == nil or value == vim.NIL then
@@ -32,18 +36,26 @@ if type(store) ~= "table" then
     _G.__nvim_mcp_debug_traces = store
 end
 
-local function release_listeners(trace)
-    if trace.timer then
-        trace.timer:stop()
-        trace.timer:close()
-        trace.timer = nil
+local function close_timer(timer)
+    if timer then
+        timer:stop()
+        timer:close()
     end
+end
+
+local function release_listeners(trace)
+    close_timer(trace.timer)
+    trace.timer = nil
     pcall(vim.api.nvim_del_augroup_by_id, trace.group)
 end
 
 local function drop(trace)
     release_listeners(trace)
-    store[trace.id] = nil
+    close_timer(trace.retain_timer)
+    trace.retain_timer = nil
+    if store[trace.id] == trace then
+        store[trace.id] = nil
+    end
 end
 
 local function start(request)
@@ -55,8 +67,17 @@ local function start(request)
     if type(events) ~= "table" or #events == 0 then
         events = DEFAULT_EVENTS
     end
+    if #events > MAX_EVENTS then
+        return fail("invalid_params", ("at most %d events may be observed"):format(MAX_EVENTS))
+    end
+    for _, event in ipairs(events) do
+        if type(event) ~= "string" or event == "" then
+            return fail("invalid_params", "event names must be non-empty strings")
+        end
+    end
     local duration = math.min(math.max(tonumber(opt(request.duration_ms)) or 30000, 1000), 120000)
     local capacity = math.min(math.max(tonumber(opt(request.capacity)) or 500, 1), 2000)
+    local retention_ms = math.min(math.max(tonumber(opt(request.retention_ms)) or FROZEN_RETENTION_MS, 1000), 120000)
     local buffer = opt(request.buffer)
     if buffer ~= nil then
         buffer = math.floor(buffer)
@@ -79,6 +100,7 @@ local function start(request)
         stopped = false,
         started = vim.uv.hrtime(),
         duration_ms = duration,
+        retention_ms = retention_ms,
         observed = {},
     }
 
@@ -103,7 +125,16 @@ local function start(request)
             basis = "autocommand observer",
         }
         if args.data ~= nil then
-            entry.data = vim.inspect(args.data)
+            local ok, text = pcall(vim.inspect, args.data)
+            if not ok then
+                text = "<uninspectable>"
+            end
+            text = tostring(text)
+            if #text > MAX_DATA_BYTES then
+                local chars = math.max(1, math.floor(MAX_DATA_BYTES / 2))
+                text = vim.fn.strcharpart(text, 0, chars) .. "…[truncated]"
+            end
+            entry.data = text
         end
         table.insert(trace.events, entry)
         while #trace.events > trace.capacity do
@@ -120,11 +151,11 @@ local function start(request)
                 record(event, args)
             end,
         })
-        if ok then
-            table.insert(trace.observed, event)
-        else
-            table.insert(warnings, ("event not observed: %s (%s)"):format(tostring(event), tostring(err)))
+        if not ok then
+            pcall(vim.api.nvim_del_augroup_by_id, group)
+            return fail("invalid_params", "unknown or invalid event: " .. tostring(event) .. " (" .. tostring(err) .. ")")
         end
+        table.insert(trace.observed, event)
     end
 
     trace.timer = vim.uv.new_timer()
@@ -194,16 +225,33 @@ local function stop(request)
     end
     trace.stopped = true
     release_listeners(trace)
+    -- Frozen records have their own retention timer, independent of the
+    -- listener lifetime, so they are released even if nobody clears them.
+    close_timer(trace.retain_timer)
+    local retain = vim.uv.new_timer()
+    if retain then
+        retain:start(
+            trace.retention_ms,
+            0,
+            vim.schedule_wrap(function()
+                if store[trace.id] == trace then
+                    drop(trace)
+                end
+            end)
+        )
+        trace.retain_timer = retain
+    end
     return {
         data = {
             id = id,
             known = true,
             stopped = true,
             retained = true,
+            retention_ms = trace.retention_ms,
             total_seen = trace.seq,
             dropped = trace.dropped,
             source = "observed",
-            basis = "observer removed; the recorded page is frozen",
+            basis = "observer removed; the recorded page is frozen until its retention timer expires",
         },
         warnings = warnings,
     }

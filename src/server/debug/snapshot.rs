@@ -94,6 +94,9 @@ pub struct Snapshot {
     pub label: Option<String>,
     pub connection: ConnectionRef,
     pub target: Option<String>,
+    /// Start of the collection window.
+    pub collection_started_at: String,
+    /// End of the collection window.
     pub collected_at: String,
     pub sections: BTreeMap<String, Section>,
     pub bytes: usize,
@@ -130,6 +133,7 @@ impl Snapshot {
             "connection_id": self.connection.connection_id,
             "generation": self.connection.generation,
             "target": self.target,
+            "collection_started_at": self.collection_started_at,
             "collected_at": self.collected_at,
             "sections": sections,
             "bytes": self.bytes,
@@ -362,6 +366,28 @@ pub struct CollectedSection {
     pub warnings: Vec<String>,
 }
 
+fn collected_section(name: &str, data: &Value, warnings: Vec<String>) -> CollectedSection {
+    CollectedSection {
+        name: name.to_string(),
+        section: normalize_section(name, data),
+        warnings,
+    }
+}
+
+fn failed_section(name: &str, error: &str) -> CollectedSection {
+    CollectedSection {
+        name: name.to_string(),
+        section: Section {
+            partial: true,
+            uncomparable: vec![json!({
+                "reason": format!("collection failed: {error}"),
+            })],
+            ..Default::default()
+        },
+        warnings: vec![format!("section '{name}' could not be collected: {error}")],
+    }
+}
+
 /// Collect sections from a live connection.
 pub async fn collect_from_client(
     client: &dyn NeovimClientTrait,
@@ -376,25 +402,8 @@ pub async fn collect_from_client(
         }
         let params = json!({ "op": op, "buffer": buffer });
         match run_probe(client, lua, &params, timeout).await {
-            Ok((data, warnings)) => out.push(CollectedSection {
-                name: (*name).to_string(),
-                section: normalize_section(name, &data),
-                warnings,
-            }),
-            Err(e) => {
-                let section = Section {
-                    partial: true,
-                    uncomparable: vec![json!({
-                        "reason": format!("collection failed: {e}"),
-                    })],
-                    ..Default::default()
-                };
-                out.push(CollectedSection {
-                    name: (*name).to_string(),
-                    section,
-                    warnings: vec![format!("section '{name}' could not be collected: {e}")],
-                });
-            }
+            Ok((data, warnings)) => out.push(collected_section(name, &data, warnings)),
+            Err(e) => out.push(failed_section(name, &e.to_string())),
         }
     }
     out
@@ -415,20 +424,7 @@ pub async fn collect_from_sandbox(
         let params = json!({ "op": op, "buffer": buffer });
         match sandbox.eval(lua, &params, timeout).await {
             Ok(result) => match result.get("error") {
-                Some(error) => {
-                    let section = Section {
-                        partial: true,
-                        uncomparable: vec![json!({
-                            "reason": format!("collection failed: {}", error),
-                        })],
-                        ..Default::default()
-                    };
-                    out.push(CollectedSection {
-                        name: (*name).to_string(),
-                        section,
-                        warnings: vec![format!("section '{name}' could not be collected")],
-                    });
-                }
+                Some(error) => out.push(failed_section(name, &error.to_string())),
                 None => {
                     let data = result.get("data").cloned().unwrap_or(Value::Null);
                     let warnings = result
@@ -441,39 +437,24 @@ pub async fn collect_from_sandbox(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    out.push(CollectedSection {
-                        name: (*name).to_string(),
-                        section: normalize_section(name, &data),
-                        warnings,
-                    });
+                    out.push(collected_section(name, &data, warnings));
                 }
             },
-            Err(e) => {
-                let section = Section {
-                    partial: true,
-                    uncomparable: vec![json!({
-                        "reason": format!("collection failed: {e}"),
-                    })],
-                    ..Default::default()
-                };
-                out.push(CollectedSection {
-                    name: (*name).to_string(),
-                    section,
-                    warnings: vec![format!("section '{name}' could not be collected: {e}")],
-                });
-            }
+            Err(e) => out.push(failed_section(name, &e)),
         }
     }
     out
 }
 
-/// Build a snapshot from collected sections.
+/// Build a snapshot from collected sections. `started_at` is the collection
+/// window start; `collected_at` is set when the snapshot is built.
 pub fn build_snapshot(
     id: String,
     label: Option<String>,
     connection: ConnectionRef,
     target: Option<String>,
     collected: Vec<CollectedSection>,
+    started_at: String,
     now_ms: u64,
 ) -> (Snapshot, Vec<String>) {
     let mut warnings = Vec::new();
@@ -488,14 +469,28 @@ pub fn build_snapshot(
         }
         sections.insert(item.name, item.section);
     }
-    let bytes = serde_json::to_vec(&sections).map(|v| v.len()).unwrap_or(0);
+    let collected_at = now_rfc3339();
+    // The budget covers every retained field, not only the sections map.
+    let bytes = serde_json::to_vec(&json!({
+        "id": id,
+        "label": label,
+        "connection_id": connection.connection_id,
+        "generation": connection.generation,
+        "target": target,
+        "collection_started_at": started_at,
+        "collected_at": collected_at,
+        "sections": sections,
+    }))
+    .map(|v| v.len())
+    .unwrap_or(0);
     (
         Snapshot {
             id,
             label,
             connection,
             target,
-            collected_at: now_rfc3339(),
+            collection_started_at: started_at,
+            collected_at,
             sections,
             bytes,
             last_used: AtomicU64::new(now_ms),
@@ -517,7 +512,8 @@ mod tests {
                 generation: 1,
             },
             target: None,
-            collected_at: "2026-12-14T00:00:00Z".to_string(),
+            collection_started_at: "2026-12-14T00:00:00Z".to_string(),
+            collected_at: "2026-12-14T00:00:01Z".to_string(),
             sections: sections
                 .iter()
                 .map(|(name, section)| ((*name).to_string(), section.clone()))
@@ -715,5 +711,31 @@ mod tests {
                 "missing probe for {name}"
             );
         }
+    }
+    #[test]
+    fn test_snapshot_window_and_budget_include_label() {
+        let started = "2026-12-14T00:00:00.000Z".to_string();
+        let (snapshot, _) = build_snapshot(
+            "snap-1".to_string(),
+            Some("大标签".repeat(2000)),
+            ConnectionRef {
+                connection_id: "c".to_string(),
+                generation: 1,
+            },
+            Some("t".to_string()),
+            vec![CollectedSection {
+                name: "options".to_string(),
+                section: section(&[]),
+                warnings: Vec::new(),
+            }],
+            started.clone(),
+            0,
+        );
+        assert_eq!(snapshot.collection_started_at, started);
+        assert!(snapshot.collected_at.ends_with('Z'));
+        assert!(snapshot.bytes > "大标签".repeat(2000).len());
+        let described = snapshot.describe();
+        assert_eq!(described["collection_started_at"], json!(started));
+        assert_eq!(described["bytes"], json!(snapshot.bytes));
     }
 }
