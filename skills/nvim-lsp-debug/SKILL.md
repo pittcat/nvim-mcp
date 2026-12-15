@@ -1,0 +1,85 @@
+---
+name: nvim-lsp-debug
+description: Explain why a language server is not attached to a buffer, why go-to-definition or diagnostics fail, or which formatter would run, using the buffer's attached clients, root directory and capabilities. Use for LSP-specific faults. Use nvim-debug for keys, options, autocommands and highlights, and nvim-plugin-dev for reproducing a fix in isolation.
+---
+
+# Language server diagnostics
+
+This skill answers one question: what does the LSP layer of the current buffer
+actually look like, and which of its parts explains the failure? It never
+starts a client and never formats a file.
+
+Read `references/connection-safety.md` first.
+
+## Workflow
+
+1. **Pin the instance and buffer.** Call `debug_get_environment` and keep the
+   buffer ID and file type. Call `list_buffers` when the user did not name the
+   buffer.
+2. **Inspect the LSP state.** Call `debug_inspect_lsp` with `buffer` (buffer
+   ID) and no `log_tail` by default. Read:
+   - attached clients and their IDs;
+   - the configuration root for the buffer;
+   - command availability for each client;
+   - declared capabilities, especially `definition` and formatting;
+   - diagnostics and formatter candidates.
+3. **Classify the failure.** Distinguish:
+   - **not attached**: no client is attached to this buffer; the file type,
+     root directory or `FileType` autocommand is the likely cause;
+   - **command missing**: a client is configured but its executable is not
+     found; check `debug_inspect_runtime` and the client command path;
+   - **capability absent**: the attached client does not declare the
+     capability the user expects; the server may not support it;
+   - **diagnostics or formatter mismatch**: the client is present but the
+     result comes from another client or from no client.
+4. **Read the log only when needed.** When steps 2 and 3 are not enough, pass
+   `log_tail` (at most 200 lines). Only the last 64 KiB of the LSP log is
+   read; a larger file or fewer returned lines adds a warning. Summarize
+   instead of quoting unrelated paths.
+5. **Report.** Give the buffer, the attached client list, the root directory,
+   the capability evidence, the most likely cause class and the next check.
+   Say explicitly what remains unknown.
+
+## What not to do
+
+- Do not restart Neovim, restart the client or reinstall a server to "try
+  again". Those are user actions with side effects; propose them instead.
+- Do not run a formatter or a write command.
+- Do not treat an empty diagnostics list as proof that the server works; it
+  may mean no client is attached.
+- Do not read a full LSP log. Use `log_tail` and the warnings.
+- Do not switch the current window or buffer to make a probe easier.
+
+## Root and attachment evidence
+
+A client attaches to a buffer when the file type matches a configuration and
+the buffer lies under the configuration root. When the root is the wrong
+project, the client can attach with the wrong settings or not attach at all.
+Report the root returned by the probe and compare it with the project root
+from `debug_get_environment`.
+
+## Several clients
+
+More than one client may attach to the same buffer. Report each client
+separately and state which one supplies `definition`, diagnostics or the
+formatter. Do not merge capabilities from different clients.
+
+## Escalation
+
+- A key, option or autocommand fault that only looks LSP-related: use
+  `nvim-debug`.
+- A reproducible failure that needs a clean configuration: use
+  `nvim-plugin-dev` with an isolated experiment.
+- Startup or callback cost after the client is attached: use
+  `nvim-performance`.
+
+## Limits
+
+- The probe reports the current state; it cannot prove why an earlier
+  attachment failed after the fact.
+- Command availability is a local check; it does not prove that the server
+  starts successfully.
+- A missing capability is not automatically a bug in nvim-mcp; it may be the
+  server's design.
+- Client-side behavior that cannot be reproduced through the MCP tools is
+  reported as unverified.

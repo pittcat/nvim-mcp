@@ -1,0 +1,97 @@
+---
+name: nvim-debug
+description: Diagnose keys, options, commands, autocommands, runtime loading, plugin state, messages, Tree-sitter and highlights in a live Neovim instance, with the effective value and its source. Use for general editor behavior faults. Use nvim-lsp-debug for language server attachment, jump or formatting faults and nvim-performance for timing.
+---
+
+# General Neovim diagnostics
+
+This skill maps a symptom to a read-only probe, keeps the evidence and reports
+what could not be checked. It does not restart Neovim and does not change
+configuration.
+
+Read `references/connection-safety.md` first. Read
+`references/symptoms.md` for the symptom-to-probe table.
+
+## Workflow
+
+1. **Pin the instance.** Call `debug_get_environment`. Report the PID,
+   working directory, configuration root and entry, and the current buffer.
+2. **Read messages first.** Call `debug_get_messages` with a small `limit`.
+   Recent messages often name the failing plugin or command.
+3. **Select the probe.** Follow `references/symptoms.md`. Ask the narrowest
+   question that can confirm or reject the user's hypothesis.
+4. **Page and cite.** List answers carry `page.cursor`, `page.returned`,
+   `page.total` and `page.next_cursor`. Continue when the missing page
+   matters. Keep each record's `source` and `basis`; do not merge an
+   `inferred` record into an `observed` conclusion.
+5. **Report.** Give the effective value, where it was set, the evidence, the
+   evidence gaps and a concrete re-check step.
+
+## Probe choices
+
+| Symptom | Probe |
+| --- | --- |
+| Key does nothing or does the wrong thing | `debug_inspect_keymap` |
+| Option has an unexpected value | `debug_inspect_option` |
+| User command missing or redefined | `debug_inspect_command` |
+| Autocommand does not fire | `debug_inspect_autocmd` |
+| Module not found or old code loaded | `debug_inspect_runtime` |
+| Plugin not loaded, wrong version | `debug_inspect_plugin` |
+| Tree-sitter highlight or node looks wrong | `debug_inspect_treesitter` |
+| Wrong colour or highlight group | `debug_inspect_highlight` |
+| Message or startup error | `debug_get_messages` |
+| Compare two states | `debug_snapshot` |
+
+Mapping probes take a `mode` and `lhs`; pass `buffer` and `window` when the
+answer may be local. Option probes refuse a window and buffer that do not
+belong together. Listing probes never switch windows, run callbacks, execute
+commands or load modules.
+
+## Temporary observation
+
+Use `debug_trace` only when the static probes cannot answer whether an event
+fires:
+
+1. `action: "start"` with the smallest `events` list, an optional `buffer`,
+   `duration_ms` (default 30000, maximum 120000) and `capacity`.
+2. Reproduce the action once, then `action: "get"` with the returned
+   `trace_id`, following `page.next_cursor` as needed.
+3. `action: "stop"` to freeze the record. The frozen record is retained for
+   `retention_ms` and then released.
+4. `action: "clear"` when the record is no longer needed. Report a clear
+   failure instead of assuming cleanup.
+
+A trace records that an event fired, not how often a registered callback ran.
+Event payload text is truncated. A trace that reaches its duration without
+`stop` removes its listeners and data; disconnecting or replacing the
+connection clears every trace that shares it.
+
+Use `debug_snapshot` to compare configuration states: create a snapshot,
+change or restart, create another, then `action: "diff"`. Snapshots stay
+comparable after the connection is gone. Treat truncated sections and unnamed
+buffers listed as `uncomparable` as unknown, not as changes.
+
+## Escalation
+
+- Language server attachment, jump, diagnostics or formatter faults: switch to
+  `nvim-lsp-debug`.
+- Reproducing a failure in isolation or comparing plugin sets: switch to
+  `nvim-plugin-dev`.
+- Startup time or callback cost: switch to `nvim-performance`.
+
+## Output
+
+- The effective value and its definition location.
+- The probe and the `basis` for each claim.
+- Truncation, pagination and `warnings`.
+- The remaining hypothesis and the exact next check.
+
+## Limits
+
+- A static probe cannot prove that a callback ran; use `debug_trace`.
+- Plugin state comes from the loaded manager's own table; an unsupported
+  manager yields directory evidence with an unknown load state.
+- Highlight and Tree-sitter answers only use parsers already attached to the
+  buffer; the live instance is never modified to create one.
+- State clearly when a client-side behavior cannot be reproduced from the
+  MCP side.

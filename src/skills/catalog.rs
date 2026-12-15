@@ -1,0 +1,272 @@
+/// One file shipped inside a skill directory.
+pub struct SkillFile {
+    /// Path relative to the skill directory, using `/` separators.
+    pub relative_path: &'static str,
+    pub contents: &'static str,
+}
+
+/// A skill that can be listed, previewed and installed on its own.
+pub struct Skill {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub files: &'static [SkillFile],
+}
+
+const CONNECTION_SAFETY: &str = include_str!("../../skills/shared/connection-safety.md");
+const CONNECTION_SAFETY_PATH: &str = "references/connection-safety.md";
+
+pub const SKILLS: &[Skill] = &[
+    Skill {
+        name: "nvim-mcp",
+        summary: "Connect to the project Neovim instance and recover stale or empty connections",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-mcp/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "nvim-context",
+        summary: "Read the cursor, selection and unsaved buffer content from the editor",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-context/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "nvim-debug",
+        summary: "Diagnose keys, options, commands, events, plugins, Tree-sitter and highlights",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-debug/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: "references/symptoms.md",
+                contents: include_str!("../../skills/nvim-debug/references/symptoms.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "nvim-plugin-dev",
+        summary: "Reproduce and verify a plugin fix in an isolated instance",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "nvim-lsp-debug",
+        summary: "Explain LSP attachment, jump, diagnostics and formatter state",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-lsp-debug/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "nvim-performance",
+        summary: "Measure startup, callback and Lua cost and narrow plugin conflicts",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-performance/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+        ],
+    },
+    Skill {
+        name: "generate-safe-nvim-lua",
+        summary: "Generate conservative, template-first Lua for exec_lua",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/generate-safe-nvim-lua/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: "templates.json",
+                contents: include_str!("../../skills/generate-safe-nvim-lua/templates.json"),
+            },
+            SkillFile {
+                relative_path: "lint_rules.py",
+                contents: include_str!("../../skills/generate-safe-nvim-lua/lint_rules.py"),
+            },
+        ],
+    },
+    Skill {
+        name: "rewrite-unsafe-nvim-lua",
+        summary: "Rewrite unsafe or deprecated Neovim Lua into safe templates",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/rewrite-unsafe-nvim-lua/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: "lint_rules.py",
+                contents: include_str!("../../skills/rewrite-unsafe-nvim-lua/lint_rules.py"),
+            },
+        ],
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::SKILLS;
+
+    fn frontmatter_name(contents: &str) -> Option<&str> {
+        let mut lines = contents.lines();
+        if lines.next()? != "---" {
+            return None;
+        }
+        for line in lines {
+            if line == "---" {
+                break;
+            }
+            if let Some(name) = line.strip_prefix("name:") {
+                return Some(name.trim());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn names_are_unique_and_complete() {
+        let names: Vec<_> = SKILLS.iter().map(|skill| skill.name).collect();
+        let unique: HashSet<_> = names.iter().copied().collect();
+        assert_eq!(names.len(), 8);
+        assert_eq!(unique.len(), names.len());
+        for expected in [
+            "nvim-mcp",
+            "nvim-context",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-lsp-debug",
+            "nvim-performance",
+            "generate-safe-nvim-lua",
+            "rewrite-unsafe-nvim-lua",
+        ] {
+            assert!(unique.contains(expected), "missing skill {expected}");
+        }
+        assert!(!unique.contains("shared"), "shared files are not an entry");
+    }
+
+    #[test]
+    fn frontmatter_matches_directory_name() {
+        for skill in SKILLS {
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .expect("every skill ships SKILL.md");
+            assert_eq!(
+                frontmatter_name(skill_md.contents),
+                Some(skill.name),
+                "frontmatter name for {}",
+                skill.name
+            );
+        }
+    }
+
+    #[test]
+    fn file_paths_are_relative_and_unique() {
+        for skill in SKILLS {
+            let mut seen = HashSet::new();
+            for file in skill.files {
+                let path = std::path::Path::new(file.relative_path);
+                assert!(
+                    path.is_relative(),
+                    "{} has absolute path {}",
+                    skill.name,
+                    file.relative_path
+                );
+                assert!(
+                    !file.relative_path.contains(".."),
+                    "{} escapes its directory",
+                    skill.name
+                );
+                assert!(
+                    !file.relative_path.contains('\\'),
+                    "{} uses a non-portable separator",
+                    skill.name
+                );
+                assert!(
+                    seen.insert(file.relative_path),
+                    "{} duplicates {}",
+                    skill.name,
+                    file.relative_path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn files_have_content_and_summaries_are_set() {
+        for skill in SKILLS {
+            assert!(!skill.summary.trim().is_empty(), "{} summary", skill.name);
+            for file in skill.files {
+                assert!(
+                    !file.contents.trim().is_empty(),
+                    "{} ships empty {}",
+                    skill.name,
+                    file.relative_path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_safety_file_is_expanded_for_new_skills() {
+        for name in [
+            "nvim-mcp",
+            "nvim-context",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-lsp-debug",
+            "nvim-performance",
+        ] {
+            let skill = SKILLS
+                .iter()
+                .find(|skill| skill.name == name)
+                .expect("known skill");
+            assert!(
+                skill
+                    .files
+                    .iter()
+                    .any(|file| file.relative_path == "references/connection-safety.md"),
+                "{} lacks the shared safety reference",
+                name
+            );
+        }
+    }
+}

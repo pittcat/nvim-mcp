@@ -6,11 +6,7 @@ use std::{
 use rmcp::{RoleServer, service::RequestContext};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
-    fmt::layer,
-    layer::SubscriberExt,
-    registry::Registry,
-    util::SubscriberInitExt,
-    EnvFilter,
+    EnvFilter, fmt::layer, layer::SubscriberExt, registry::Registry, util::SubscriberInitExt,
 };
 
 /// Initialize logging - to stderr by default, or to file if log_path is specified
@@ -18,8 +14,7 @@ pub fn init_logging(
     log_path: Option<&PathBuf>,
     log_level: &str,
 ) -> Result<Option<WorkerGuard>, Box<dyn std::error::Error>> {
-    let env_filter = EnvFilter::from_default_env()
-        .add_directive(log_level.parse()?);
+    let env_filter = EnvFilter::from_default_env().add_directive(log_level.parse()?);
 
     match log_path {
         Some(path) => {
@@ -30,13 +25,12 @@ pub fn init_logging(
 
             let file_appender = tracing_appender::rolling::never(
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("nvim-mcp.log")),
+                path.file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("nvim-mcp.log")),
             );
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-            let fmt_layer = layer()
-                .with_ansi(false)
-                .with_writer(non_blocking);
+            let fmt_layer = layer().with_ansi(false).with_writer(non_blocking);
 
             Registry::default().with(env_filter).with(fmt_layer).init();
 
@@ -44,8 +38,7 @@ pub fn init_logging(
         }
         None => {
             // Default: log to stderr
-            let fmt_layer = layer()
-                .with_ansi(true);
+            let fmt_layer = layer().with_ansi(true);
 
             Registry::default().with(env_filter).with(fmt_layer).init();
 

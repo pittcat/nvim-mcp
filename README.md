@@ -82,6 +82,26 @@ claude mcp add -s local nvim -- nvim-mcp --log-file . \
 claude "list @nvim-connections://"
 ```
 
+### 3. Install the agent skills (optional)
+
+The binary ships eight agent skills and installs them without the source tree
+or the network:
+
+```bash
+# List the eight entries and their purpose
+nvim-mcp skills list
+
+# Install everything for Codex
+nvim-mcp skills install --dir "$HOME/.agents/skills"
+
+# Preview one entry for Claude Code
+nvim-mcp skills install nvim-debug --dir "$HOME/.claude/skills" --dry-run
+```
+
+Remove `--dry-run` to write. The [Offline setup guide](docs/skills/setup.md)
+covers the Neovim plugin, Codex and Claude Code registration, connection
+verification and troubleshooting.
+
 ## Documentation
 
 For detailed information, see:
@@ -90,6 +110,8 @@ For detailed information, see:
   and transport modes
 - **[Tools Reference](docs/tools.md)**: Complete reference for the built-in MCP tools
 - **[Resources](docs/resources.md)**: MCP resources and URI schemes
+- **[Offline Setup](docs/skills/setup.md)**: Skill installation, client
+  registration and connection verification
 - **[Development](docs/development.md)**: Development setup, testing,
   and contributing
 

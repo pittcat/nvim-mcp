@@ -16,6 +16,8 @@ include = [
   "/build.rs",
   "/docs/instructions.md",
   "/docs/tools/",
+  "/docs/skills/",
+  "/skills/",
   "/.packaged-commit",
   "/Cargo.toml",
   "/Cargo.lock",

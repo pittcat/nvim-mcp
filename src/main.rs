@@ -1,11 +1,9 @@
+mod skills;
+
 use std::{path::PathBuf, str::FromStr, sync::OnceLock};
 
-use clap::Parser;
-use hyper::{
-    Request,
-    body::Incoming,
-    service::service_fn,
-};
+use clap::{Args, Parser, Subcommand};
+use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder,
@@ -22,9 +20,9 @@ use tracing::{error, info, warn};
 
 use nvim_mcp::{
     NeovimMcpServer, auto_connect_current_project_targets, auto_connect_single_target,
-    http_transport,
-    logging::init_logging,
+    http_transport, logging::init_logging,
 };
+use skills::{INSTALL_AFTER_HELP, SETUP_GUIDE, SKILLS_LONG_HELP, TOP_LEVEL_LONG_HELP};
 
 static LONG_VERSION: OnceLock<String> = OnceLock::new();
 
@@ -47,7 +45,6 @@ fn long_version() -> &'static str {
         })
         .as_str()
 }
-
 
 #[derive(Clone, Debug)]
 enum ConnectBehavior {
@@ -97,8 +94,11 @@ impl FromStr for ConnectBehavior {
 }
 
 #[derive(Parser)]
-#[command(version, long_version=long_version(), about, long_about = None)]
+#[command(version, long_version=long_version(), about = "MCP server for Neovim", long_about = TOP_LEVEL_LONG_HELP)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Path to the log file. If not specified, logs to stderr
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -112,17 +112,88 @@ struct Cli {
     http_port: Option<u16>,
 
     /// HTTP server bind address (default: 127.0.0.1)
-    #[arg(long, default_value = "127.0.0.1")]
-    http_host: String,
+    #[arg(long)]
+    http_host: Option<String>,
 
     /// Connection mode: 'manual', 'auto', or specific target (TCP address/socket path)
-    #[arg(long, default_value = "manual")]
-    connect: ConnectBehavior,
+    #[arg(long)]
+    connect: Option<ConnectBehavior>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List and install the bundled agent skills
+    #[command(long_about = SKILLS_LONG_HELP)]
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
+    /// Print the offline setup guide for Neovim and MCP clients
+    #[command(long_about = SETUP_GUIDE)]
+    Setup,
+}
+
+#[derive(Subcommand)]
+enum SkillsCommand {
+    /// List the bundled skills and their purpose
+    List,
+    /// Install skill files into a directory
+    #[command(after_help = INSTALL_AFTER_HELP)]
+    Install(InstallArgs),
+}
+
+#[derive(Args)]
+struct InstallArgs {
+    /// Skill names to install; omit to install all eight
+    #[arg(value_name = "NAME")]
+    names: Vec<String>,
+
+    /// Target skills directory (required)
+    #[arg(long, value_name = "DIR", required = true)]
+    dir: PathBuf,
+
+    /// Show the plan without writing anything
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Replace conflicting files of the selected skills
+    #[arg(long)]
+    force: bool,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    // Management subcommands never start the server. Reject explicit service
+    // arguments so a mixed invocation cannot look like both actions ran.
+    if let Some(command) = cli.command {
+        if cli.log_file.is_some()
+            || cli.http_port.is_some()
+            || cli.http_host.is_some()
+            || cli.connect.is_some()
+        {
+            return Err(
+                "--log-file, --http-port, --http-host and --connect cannot be used with a management subcommand"
+                    .into(),
+            );
+        }
+        match command {
+            Commands::Skills { command } => run_skills(command)?,
+            Commands::Setup => print!("{SETUP_GUIDE}"),
+        }
+        return Ok(());
+    }
 
     // Initialize logging only for HTTP server mode (not stdio mode)
     // In stdio mode, logs would interfere with the MCP protocol on stdin/stdout
@@ -142,12 +213,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
+fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        SkillsCommand::List => {
+            for skill in skills::catalog::SKILLS {
+                println!("{}\t{}", skill.name, skill.summary);
+            }
+            Ok(())
+        }
+        SkillsCommand::Install(args) => run_install(args),
+    }
+}
+
+fn run_install(args: InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let plan = skills::install::plan(&args.names, &args.dir)?;
+    print!("{}", skills::install::render_plan(&plan, args.force));
+
+    if !plan.conflicts.is_empty() && !args.force {
+        return Err(skills::install::InstallError::Conflicts {
+            dir: plan.dir.clone(),
+            conflicts: plan.conflicts.clone(),
+        }
+        .into());
+    }
+
+    if args.dry_run {
+        println!("dry run: no files written");
+        return Ok(());
+    }
+
+    let report = skills::install::execute(&plan, args.force);
+    print!("{}", skills::install::render_report(&report));
+
+    if let Some(failure) = report.failure {
+        return Err(format!(
+            "installation failed at {}: {}",
+            failure.path.display(),
+            failure.message
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let connect_mode = cli.connect.to_string();
-    let server = NeovimMcpServer::with_connect_mode(Some(connect_mode.clone()));
+    let connect = cli.connect.unwrap_or(ConnectBehavior::Manual);
+    let server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()));
 
     // Handle connection mode
-    let connection_ids = match cli.connect {
+    let connection_ids = match connect {
         ConnectBehavior::Auto => {
             match auto_connect_current_project_targets(&server).await {
                 Ok(connections) => {
@@ -194,7 +308,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(port) = cli.http_port {
         // HTTP server mode
-        let addr = format!("{}:{}", cli.http_host, port);
+        let http_host = cli.http_host.unwrap_or_else(|| "127.0.0.1".to_string());
+        let addr = format!("{}:{}", http_host, port);
         info!("Starting HTTP server on {}", addr);
 
         // Configure session manager with appropriate settings for multi-client scenarios:
@@ -239,9 +354,12 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     info!(context_id = %context_id, "HTTP request: {} {} from {}", method, uri, peer_addr);
 
                     async move {
-                        let response = http_transport::handle_request(service.clone(), request).await;
+                        let response =
+                            http_transport::handle_request(service.clone(), request).await;
                         match &response {
-                            Ok(response) => info!(context_id = %context_id, "HTTP response: {}", response.status()),
+                            Ok(response) => {
+                                info!(context_id = %context_id, "HTTP response: {}", response.status())
+                            }
                             Err(error) => warn!(context_id = %context_id, "HTTP error: {}", error),
                         }
                         response

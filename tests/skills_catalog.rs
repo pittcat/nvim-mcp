@@ -1,0 +1,107 @@
+use std::{collections::HashSet, fs, path::PathBuf, process::Command};
+
+const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
+
+fn source_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills")
+}
+
+fn source_skill_names() -> HashSet<String> {
+    fs::read_dir(source_root())
+        .expect("read source skills directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "shared")
+        .collect()
+}
+
+fn installed_names(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|line| {
+            let (name, summary) = line.split_once('\t').expect("name<TAB>summary");
+            assert!(!name.is_empty(), "empty skill name");
+            assert!(!summary.trim().is_empty(), "empty summary for {name}");
+            name.to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn lists_eight_unique_skills_outside_the_source_tree() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let output = Command::new(BIN)
+        .args(["skills", "list"])
+        .current_dir(temp.path())
+        .env("HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .output()
+        .expect("run skills list");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let names = installed_names(&stdout);
+    assert_eq!(names.len(), 8, "listed: {names:?}");
+    let unique: HashSet<_> = names.iter().cloned().collect();
+    assert_eq!(unique.len(), 8);
+    assert!(!unique.contains("shared"), "shared is not an entry");
+
+    let source = source_skill_names();
+    assert_eq!(unique, source, "list and source directories differ");
+}
+
+#[test]
+fn every_source_skill_has_matching_frontmatter() {
+    for name in source_skill_names() {
+        let skill_md = source_root().join(&name).join("SKILL.md");
+        assert!(skill_md.is_file(), "{} lacks SKILL.md", name);
+        let contents = fs::read_to_string(&skill_md).unwrap();
+        let declared = frontmatter_name(&contents);
+        assert_eq!(
+            declared.as_deref(),
+            Some(name.as_str()),
+            "{name} frontmatter"
+        );
+        assert!(
+            contents.contains("references/connection-safety.md")
+                || name.starts_with("generate-")
+                || name.starts_with("rewrite-"),
+            "{name} must reference the shared safety file"
+        );
+    }
+}
+
+#[test]
+fn catalog_does_not_depend_on_the_current_directory() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let nested = temp.path().join("empty").join("working").join("dir");
+    fs::create_dir_all(&nested).unwrap();
+    let output = Command::new(BIN)
+        .args(["skills", "list"])
+        .current_dir(&nested)
+        .output()
+        .expect("run skills list");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 8);
+}
+
+fn frontmatter_name(contents: &str) -> Option<String> {
+    let mut lines = contents.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    for line in lines {
+        if line == "---" {
+            break;
+        }
+        if let Some(name) = line.strip_prefix("name:") {
+            return Some(name.trim().to_string());
+        }
+    }
+    None
+}

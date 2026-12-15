@@ -1,0 +1,341 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
+
+const NEW_SKILLS: [&str; 6] = [
+    "nvim-mcp",
+    "nvim-context",
+    "nvim-debug",
+    "nvim-plugin-dev",
+    "nvim-lsp-debug",
+    "nvim-performance",
+];
+
+fn source_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills")
+}
+
+fn skill_names() -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(source_root())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "shared")
+        .collect();
+    names.sort();
+    names
+}
+
+fn run(args: &[&str], cwd: &Path) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", cwd)
+        .output()
+        .expect("run nvim-mcp")
+}
+
+fn install(dir: &Path, extra: &[&str]) -> Output {
+    let mut args = vec!["skills", "install", "--dir", dir.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    run(&args, dir.parent().unwrap_or(Path::new(".")))
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn assert_ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "status: {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        stdout(output),
+        stderr(output)
+    );
+}
+
+fn relative_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
+    let source = source_root().join(skill);
+    let mut files: Vec<(PathBuf, PathBuf)> = relative_files(&source)
+        .into_iter()
+        .map(|relative| (relative.clone(), source.join(relative)))
+        .collect();
+    if NEW_SKILLS.contains(&skill) {
+        files.push((
+            PathBuf::from("references/connection-safety.md"),
+            source_root().join("shared").join("connection-safety.md"),
+        ));
+    }
+    files
+}
+
+#[test]
+fn full_install_is_byte_identical_in_a_directory_with_spaces_and_chinese() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("my skills 中文");
+    assert_ok(&install(&target, &[]));
+
+    let mut installed: Vec<_> = fs::read_dir(&target)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    installed.sort();
+    assert_eq!(installed, skill_names());
+
+    for skill in skill_names() {
+        for (relative, source) in expected_installed(&skill) {
+            let installed = target.join(&skill).join(&relative);
+            assert!(installed.is_file(), "missing {}", installed.display());
+            assert_eq!(
+                fs::read(&installed).unwrap(),
+                fs::read(&source).unwrap(),
+                "{} differs from {}",
+                installed.display(),
+                source.display()
+            );
+        }
+    }
+
+    let nvim_context = fs::read_to_string(target.join("nvim-context").join("SKILL.md")).unwrap();
+    assert!(nvim_context.contains("references/connection-safety.md"));
+    assert!(target.join("nvim-mcp").join("references").is_dir());
+    assert!(
+        target
+            .join("nvim-debug")
+            .join("references")
+            .join("symptoms.md")
+            .is_file()
+    );
+}
+
+#[test]
+fn single_and_multiple_installs_keep_other_skills_absent() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let only = temp.path().join("only");
+    let output = run(
+        &[
+            "skills",
+            "install",
+            "nvim-context",
+            "nvim-context",
+            "--dir",
+            only.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_ok(&output);
+    assert!(only.join("nvim-context").join("SKILL.md").is_file());
+    assert!(!only.join("nvim-mcp").exists());
+
+    let partial = temp.path().join("partial");
+    let output = run(
+        &[
+            "skills",
+            "install",
+            "nvim-mcp",
+            "generate-safe-nvim-lua",
+            "--dir",
+            partial.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_ok(&output);
+    assert!(
+        partial
+            .join("nvim-mcp")
+            .join("references")
+            .join("connection-safety.md")
+            .is_file()
+    );
+    assert!(
+        partial
+            .join("generate-safe-nvim-lua")
+            .join("lint_rules.py")
+            .is_file()
+    );
+    assert!(!partial.join("nvim-debug").exists());
+}
+
+#[test]
+fn conflict_blocks_every_write_and_force_preserves_user_files() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    assert_ok(&install(&target, &[]));
+
+    let modified = target.join("generate-safe-nvim-lua").join("lint_rules.py");
+    fs::write(&modified, "user edit\n").unwrap();
+    let extra = target.join("nvim-mcp").join("notes.md");
+    fs::write(&extra, "keep me\n").unwrap();
+    let deleted = target.join("nvim-context").join("SKILL.md");
+    fs::remove_file(&deleted).unwrap();
+    let sentinel = temp.path().join("sentinel");
+    fs::write(&sentinel, "outside\n").unwrap();
+
+    let blocked = install(&target, &[]);
+    assert!(!blocked.status.success());
+    let text = stdout(&blocked);
+    assert!(text.contains("conflict"), "{text}");
+    assert!(text.contains("1 conflict"), "{text}");
+    assert_eq!(fs::read_to_string(&modified).unwrap(), "user edit\n");
+    assert!(!deleted.exists(), "blocked batch wrote a missing file");
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "keep me\n");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "outside\n");
+    assert!(!has_temporary_files(&target));
+
+    let forced = install(&target, &["--force"]);
+    assert_ok(&forced);
+    assert!(stdout(&forced).contains("replaced"));
+    assert_eq!(
+        fs::read_to_string(&modified).unwrap(),
+        fs::read_to_string(
+            source_root()
+                .join("generate-safe-nvim-lua")
+                .join("lint_rules.py")
+        )
+        .unwrap()
+    );
+    assert!(deleted.is_file());
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "keep me\n");
+    assert!(!has_temporary_files(&target));
+}
+
+#[test]
+fn reinstall_skips_identical_files_without_touching_them() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    assert_ok(&install(&target, &[]));
+    let watched = target.join("nvim-debug").join("SKILL.md");
+    let before = fs::metadata(&watched).unwrap().modified().unwrap();
+
+    let again = install(&target, &[]);
+    assert_ok(&again);
+    let text = stdout(&again);
+    assert!(text.contains("skipped"), "{text}");
+    assert!(text.contains("0 create"), "{text}");
+    assert!(text.contains("0 replace"), "{text}");
+    let after = fs::metadata(&watched).unwrap().modified().unwrap();
+    assert_eq!(before, after, "reinstall rewrote {}", watched.display());
+}
+
+#[test]
+fn force_preview_lists_replacements_without_writing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    assert_ok(&install(&target, &[]));
+    let modified = target.join("nvim-mcp").join("SKILL.md");
+    fs::write(&modified, "changed\n").unwrap();
+    let before = fs::metadata(&modified).unwrap().modified().unwrap();
+
+    let preview = install(&target, &["--force", "--dry-run"]);
+    assert_ok(&preview);
+    let text = stdout(&preview);
+    assert!(text.contains("replace"), "{text}");
+    assert!(text.contains("dry run: no files written"), "{text}");
+    assert_eq!(fs::read_to_string(&modified).unwrap(), "changed\n");
+    assert_eq!(fs::metadata(&modified).unwrap().modified().unwrap(), before);
+}
+
+#[test]
+fn directory_that_is_a_file_fails_without_touching_it() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("occupied");
+    fs::write(&target, "not a directory\n").unwrap();
+    let output = install(&target, &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("is not a directory"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "not a directory\n");
+}
+
+#[test]
+fn empty_and_path_like_names_fail() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    for name in ["../escape", "nested/name", ".", ".."] {
+        let output = run(
+            &["skills", "install", name, "--dir", target.to_str().unwrap()],
+            temp.path(),
+        );
+        assert!(!output.status.success(), "accepted {name}");
+        assert!(!target.exists(), "wrote for {name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_subpath_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = temp.path().join("skills");
+    let skill = target.join("nvim-debug");
+    fs::create_dir_all(&skill).unwrap();
+    symlink(&outside, skill.join("references")).unwrap();
+
+    let output = run(
+        &[
+            "skills",
+            "install",
+            "nvim-debug",
+            "--dir",
+            target.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("symbolic link"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+fn has_temporary_files(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                stack.push(entry.path());
+            } else if name.contains(".nvim-mcp-tmp") {
+                return true;
+            }
+        }
+    }
+    false
+}

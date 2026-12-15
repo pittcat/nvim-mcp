@@ -117,6 +117,32 @@ nvim-mcp --http-port 8080 --http-host 127.0.0.1
 - `--http-port <PORT>`: Enable HTTP server mode on the specified port
 - `--http-host <HOST>`: HTTP server bind address (defaults to 127.0.0.1)
 
+## Bundled Agent Skills
+
+The binary embeds eight agent skills and can list and install them offline.
+Management subcommands print their result and exit; they never start the
+server.
+
+```bash
+# Eight names and their purpose
+nvim-mcp skills list
+
+# Install all entries into a Codex skills directory
+nvim-mcp skills install --dir "$HOME/.agents/skills"
+
+# Preview a single entry for Claude Code
+nvim-mcp skills install nvim-debug --dir "$HOME/.claude/skills" --dry-run
+```
+
+Remove `--dry-run` to write. `--force` replaces only same-named regular files
+of the selected skills and preserves extra files. Each entry is installed as
+`DIR/<name>/SKILL.md` plus its references. The directory is required and may
+be relative or absolute.
+
+`nvim-mcp setup` (or `nvim-mcp setup --help`) prints the offline guide for
+the Neovim plugin, Codex and Claude Code registration, connection verification
+and troubleshooting. See [Offline Setup](skills/setup.md).
+
 ## Usage Workflows
 
 Once both the MCP server and Neovim are running, here are the available workflows:
