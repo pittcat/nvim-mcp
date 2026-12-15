@@ -19,8 +19,8 @@ use rmcp::{
 use tracing::{error, info, warn};
 
 use nvim_mcp::{
-    NeovimMcpServer, auto_connect_current_project_targets, auto_connect_single_target,
-    http_transport, logging::init_logging,
+    NeovimMcpServer, TargetKind, auto_connect_current_project_targets, auto_connect_single_target,
+    classify_target, http_transport, logging::init_logging,
 };
 use skills::{INSTALL_AFTER_HELP, SETUP_GUIDE, SKILLS_LONG_HELP, TOP_LEVEL_LONG_HELP};
 
@@ -70,25 +70,26 @@ impl FromStr for ConnectBehavior {
         match s {
             "manual" => Ok(ConnectBehavior::Manual),
             "auto" => Ok(ConnectBehavior::Auto),
-            target => {
-                // Validate TCP address format
-                if target.parse::<std::net::SocketAddr>().is_ok() {
-                    return Ok(ConnectBehavior::SpecificTarget(target.to_string()));
+            target => match classify_target(target) {
+                // A TCP address (IPv4 or bracketed IPv6 with a port) is valid
+                // as-is; the connection attempt reports whether it is live.
+                TargetKind::Tcp => Ok(ConnectBehavior::SpecificTarget(target.to_string())),
+                // A path target must be an absolute socket/pipe path whose
+                // parent directory exists.
+                TargetKind::Path => {
+                    let path = std::path::Path::new(target);
+                    if path.is_absolute()
+                        && (path.exists() || path.parent().is_some_and(|p| p.exists()))
+                    {
+                        Ok(ConnectBehavior::SpecificTarget(target.to_string()))
+                    } else {
+                        Err(format!(
+                            "Invalid target: '{}'. Must be 'manual', 'auto', TCP address (e.g., '127.0.0.1:6666'), or absolute socket path",
+                            target
+                        ))
+                    }
                 }
-
-                // Validate file path (socket/pipe)
-                let path = std::path::Path::new(target);
-                if path.is_absolute()
-                    && (path.exists() || path.parent().is_some_and(|p| p.exists()))
-                {
-                    return Ok(ConnectBehavior::SpecificTarget(target.to_string()));
-                }
-
-                Err(format!(
-                    "Invalid target: '{}'. Must be 'manual', 'auto', TCP address (e.g., '127.0.0.1:6666'), or absolute socket path",
-                    target
-                ))
-            }
+            },
         }
     }
 }
@@ -268,16 +269,14 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()));
 
     // Handle connection mode
-    let connection_ids = match connect {
+    match connect {
         ConnectBehavior::Auto => {
             match auto_connect_current_project_targets(&server).await {
+                Ok(connections) if connections.is_empty() => {
+                    info!("No Neovim instances found for current project");
+                }
                 Ok(connections) => {
-                    if connections.is_empty() {
-                        info!("No Neovim instances found for current project");
-                    } else {
-                        info!("Auto-connected to {} project instances", connections.len());
-                    }
-                    connections
+                    info!("Auto-connected to {} project instances", connections.len());
                 }
                 Err(failures) => {
                     warn!("Auto-connection failed for all {} targets", failures.len());
@@ -285,33 +284,23 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         warn!("  {target}: {error}");
                     }
                     // Continue serving - manual connections still possible
-                    vec![]
                 }
             }
         }
         ConnectBehavior::SpecificTarget(target) => {
-            match auto_connect_single_target(&server, &target).await {
-                Ok(id) => {
-                    info!("Connected to specific target {} with ID {}", target, id);
-                    vec![id]
-                }
-                Err(e) => return Err(format!("Failed to connect to {}: {}", target, e).into()),
+            if let Err(e) = auto_connect_single_target(&server, &target).await {
+                return Err(format!("Failed to connect to {}: {}", target, e).into());
             }
+            info!("Connected to specific target {target}");
         }
         ConnectBehavior::Manual => {
             info!("Manual connection mode - use get_targets and connect tools");
-            vec![]
         }
-    };
-
-    if !connection_ids.is_empty() {
-        server
-            .discover_and_register_lua_tools()
-            .await
-            .inspect_err(|e| {
-                error!("Error setting up Lua tools: {}", e);
-            })?;
     }
+
+    // Custom Lua tools are discovered only on an explicit `connect` /
+    // `connect_tcp` call (see setup_new_client), never during startup
+    // auto-connect, so a mere scan never loads plugins or registers tools.
 
     if let Some(port) = cli.http_port {
         // HTTP server mode

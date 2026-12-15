@@ -8,7 +8,10 @@ pub mod test_utils;
 
 pub use server::{
     NeovimMcpServer,
-    core::{ConnectionRecord, auto_connect_current_project_targets, auto_connect_single_target},
+    core::{
+        ConnectionRecord, TargetKind, auto_connect_current_project_targets,
+        auto_connect_single_target, classify_target,
+    },
 };
 
 pub type Result<T> = std::result::Result<T, ServerError>;

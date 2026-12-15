@@ -1526,3 +1526,113 @@ async fn test_http_closed_channel_resume_returns_recoverable_error()
 
     Ok(())
 }
+
+/// Two Neovim instances for the same project root must not cross-wire: each
+/// `connect` + `exec_lua` pair must land on the process that owns the socket.
+#[tokio::test]
+#[traced_test]
+async fn test_same_root_two_instances_route_to_correct_pid()
+-> Result<(), Box<dyn std::error::Error>> {
+    info!("Testing same-root two-instance PID routing");
+
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    // Plugin-style socket names for the current project root (git root), with
+    // numeric PID tails so `find_targets_for_current_project` would match them.
+    let escaped_root = std::env::current_dir()?.to_string_lossy().replace('/', "%");
+    let socket_a = format!("/tmp/nvim-mcp.{escaped_root}.910001.sock");
+    let socket_b = format!("/tmp/nvim-mcp.{escaped_root}.910002.sock");
+
+    let mut child_a = setup_neovim_instance_socket(&socket_a).await;
+    let mut child_b = setup_neovim_instance_socket(&socket_b).await;
+
+    let service = create_mcp_service!();
+
+    // Connect each socket explicitly.
+    let mut args_a = Map::new();
+    args_a.insert("target".to_string(), Value::String(socket_a.clone()));
+    let result_a = service
+        .call_tool(call_tool_req("connect", Some(args_a)))
+        .await?;
+    let id_a = result_a
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let id_a: serde_json::Value = serde_json::from_str(&id_a)?;
+    let id_a = id_a["connection_id"].as_str().unwrap().to_string();
+
+    let mut args_b = Map::new();
+    args_b.insert("target".to_string(), Value::String(socket_b.clone()));
+    let result_b = service
+        .call_tool(call_tool_req("connect", Some(args_b)))
+        .await?;
+    let id_b = result_b
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let id_b: serde_json::Value = serde_json::from_str(&id_b)?;
+    let id_b = id_b["connection_id"].as_str().unwrap().to_string();
+
+    // Read each instance's own PID via `vim.fn.getpid()`.
+    let getpid = |id: &str| {
+        let mut args = Map::new();
+        args.insert("connection_id".to_string(), Value::String(id.to_string()));
+        args.insert(
+            "code".to_string(),
+            Value::String("return vim.fn.getpid()".to_string()),
+        );
+        args.insert("format".to_string(), Value::String("json".to_string()));
+        args
+    };
+
+    let pid_a = service
+        .call_tool(call_tool_req("exec_lua", Some(getpid(&id_a))))
+        .await?;
+    let pid_a_text = pid_a
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let pid_a: serde_json::Value = serde_json::from_str(&pid_a_text)?;
+    let pid_a = pid_a["result"].as_u64().unwrap();
+
+    let pid_b = service
+        .call_tool(call_tool_req("exec_lua", Some(getpid(&id_b))))
+        .await?;
+    let pid_b_text = pid_b
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let pid_b: serde_json::Value = serde_json::from_str(&pid_b_text)?;
+    let pid_b = pid_b["result"].as_u64().unwrap();
+
+    assert_eq!(
+        pid_a,
+        child_a.id() as u64,
+        "socket a should route to child a"
+    );
+    assert_eq!(
+        pid_b,
+        child_b.id() as u64,
+        "socket b should route to child b"
+    );
+
+    service.cancel().await?;
+    let _ = child_a.kill();
+    let _ = child_a.wait();
+    let _ = child_b.kill();
+    let _ = child_b.wait();
+    let _ = std::fs::remove_file(&socket_a);
+    let _ = std::fs::remove_file(&socket_b);
+
+    info!("Same-root two-instance PID routing test completed successfully");
+
+    Ok(())
+}

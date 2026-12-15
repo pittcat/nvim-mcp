@@ -28,6 +28,43 @@ pub struct ConnectionRecord {
     pub generation: u64,
 }
 
+/// How a connection target string should be dialed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A local Unix socket path (or Windows named pipe).
+    Path,
+    /// A TCP address such as `127.0.0.1:6666` or `[::1]:6666`.
+    Tcp,
+}
+
+/// Classify a target string as a TCP address or a local path.
+///
+/// Bracketed IPv6 addresses (`[::1]:6666`) and bare IPv4 with a port parse as
+/// `SocketAddr`; anything else is treated as a local path.
+pub fn classify_target(target: &str) -> TargetKind {
+    if target.parse::<std::net::SocketAddr>().is_ok() {
+        TargetKind::Tcp
+    } else {
+        TargetKind::Path
+    }
+}
+
+/// Dial `target` using whichever transport its string implies.
+pub async fn connect_target(target: &str) -> Result<SharedNeovimClient, NeovimError> {
+    match classify_target(target) {
+        TargetKind::Tcp => {
+            let mut client = crate::neovim::NeovimClient::<tokio::net::TcpStream>::default();
+            client.connect_tcp(target).await?;
+            Ok(Arc::new(client))
+        }
+        TargetKind::Path => {
+            let mut client = crate::neovim::NeovimClient::default();
+            client.connect_path(target).await?;
+            Ok(Arc::new(client))
+        }
+    }
+}
+
 impl From<NeovimError> for McpError {
     fn from(err: NeovimError) -> Self {
         let kind = err.kind();
@@ -512,21 +549,50 @@ fn escape_path(path: &str) -> String {
     path.trim().replace("/", "%")
 }
 
-/// Find nvim-mcp socket targets for the current project only
-/// Returns sockets that match the current project's escaped path
+/// Split a plugin socket filename stem into its escaped project root and PID.
+///
+/// The plugin names sockets `nvim-mcp.<escaped_root>.<pid>.sock`. The PID is
+/// the trailing all-digit component; the escaped root is everything before it
+/// (and may itself contain dots and digits, e.g. `/a/b.c` → `%a%b.c`).
+/// Returns `None` when the filename does not end in a numeric PID.
+fn split_plugin_socket_name(file_name: &str) -> Option<(&str, &str)> {
+    let stem = file_name.strip_prefix("nvim-mcp.")?.strip_suffix(".sock")?;
+    let (escaped_root, pid) = stem.rsplit_once('.')?;
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((escaped_root, pid))
+}
+
+/// Whether a plugin socket filename belongs to `escaped_project_root`.
+///
+/// The comparison is exact over the whole escaped root so a project at `/a`
+/// never matches `/a.other`, and `a/b` never matches `a.other/b`.
+fn socket_belongs_to_project(file_name: &str, escaped_project_root: &str) -> bool {
+    split_plugin_socket_name(file_name)
+        .is_some_and(|(escaped_root, _pid)| escaped_root == escaped_project_root)
+}
+
+/// Find nvim-mcp socket targets for the current project only.
+///
+/// Globs every plugin socket and keeps only the ones whose escaped root is
+/// exactly the current project root. This deliberately avoids embedding the
+/// project path into the glob pattern, which previously let `/a` match
+/// `/a.other` through the trailing `*`.
 pub fn find_targets_for_current_project() -> Vec<String> {
     let current_project_root = get_current_project_root();
     let escaped_project_root = escape_path(&current_project_root);
 
     let temp_dir = get_temp_dir();
-    let pattern = format!("{temp_dir}/nvim-mcp.{escaped_project_root}.*.sock");
+    let pattern = format!("{temp_dir}/nvim-mcp.*.sock");
 
     match glob::glob(&pattern) {
-        Ok(paths) => filter_live_socket_targets(
-            paths
-                .filter_map(|entry| entry.ok())
-                .map(|path| path.to_string_lossy().to_string()),
-        ),
+        Ok(paths) => filter_live_socket_targets(paths.filter_map(|entry| {
+            let path = entry.ok()?;
+            let file_name = path.file_name()?.to_str()?;
+            socket_belongs_to_project(file_name, &escaped_project_root)
+                .then(|| path.to_string_lossy().to_string())
+        })),
         Err(e) => {
             warn!(
                 "Glob error while searching for Neovim sockets with pattern '{}': {}",
@@ -537,28 +603,73 @@ pub fn find_targets_for_current_project() -> Vec<String> {
     }
 }
 
+/// Whether two absolute paths refer to the same root directory.
+fn same_path_root(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Read the instance's current working directory over an established channel.
+async fn instance_working_directory(client: &dyn NeovimClientTrait) -> Option<String> {
+    match client.execute_lua("return vim.fn.getcwd()").await {
+        Ok(value) => value.as_str().map(|s| s.to_string()),
+        Err(_) => None,
+    }
+}
+
 /// Connect to a single target and return the connection ID
 /// Reusable for both auto-connect and specific target modes
 pub async fn auto_connect_single_target(
     server: &NeovimMcpServer,
     target: &str,
 ) -> Result<String, NeovimError> {
+    auto_connect_single_target_with(server, target, None).await
+}
+
+/// Connect to a single target, optionally verifying its working directory.
+///
+/// `expected_working_dir`, when set, is compared against the instance's live
+/// `getcwd()` before the client is installed. This resolves escaped-root
+/// collisions: `/a/b` and `/a%b` both escape to `%a%b`, so the filename alone
+/// cannot disambiguate them.
+pub async fn auto_connect_single_target_with(
+    server: &NeovimMcpServer,
+    target: &str,
+    expected_working_dir: Option<&str>,
+) -> Result<String, NeovimError> {
     let connection_id = server.generate_shorter_connection_id(target);
 
-    // Check if already connected (connection replacement logic)
     let old_client = server
         .nvim_clients
         .get(&connection_id)
         .map(|entry| entry.value().client.clone());
+    if let Some(old_client) = old_client.as_ref()
+        && let Some(existing_target) = old_client.target()
+        && existing_target == target
+        && old_client.is_alive()
+    {
+        debug!("Already connected to {target} with ID {connection_id}");
+        return Ok(connection_id);
+    }
+
+    let client = connect_target(target).await?;
+
+    if let Some(expected) = expected_working_dir
+        && !instance_working_directory(client.as_ref())
+            .await
+            .is_some_and(|cwd| same_path_root(&cwd, expected))
+    {
+        let _ = client.disconnect().await;
+        return Err(NeovimError::Connection(format!(
+            "target {target} working directory does not match {expected}"
+        )));
+    }
+
+    server.install_client(&connection_id, client);
+
     if let Some(old_client) = old_client {
-        if let Some(existing_target) = old_client.target()
-            && existing_target == target
-            && old_client.is_alive()
-        {
-            debug!("Already connected to {target} with ID {connection_id}");
-            return Ok(connection_id); // Already connected to same target
-        }
-        // Different target, disconnect old one
         debug!("Disconnecting old connection for {target}");
         server
             .stop_traces_on_client(&connection_id, old_client.as_ref())
@@ -566,11 +677,6 @@ pub async fn auto_connect_single_target(
         let _ = old_client.disconnect().await;
     }
 
-    // Import NeovimClient here to avoid circular imports
-    let mut client = crate::neovim::NeovimClient::default();
-    client.connect_path(target).await?;
-
-    server.install_client(&connection_id, Arc::new(client));
     debug!("Successfully connected to {target} with ID {connection_id}");
     Ok(connection_id)
 }
@@ -597,7 +703,7 @@ pub async fn auto_connect_current_project_targets(
     let mut failed_connections = Vec::new();
 
     for target in project_targets {
-        match auto_connect_single_target(server, &target).await {
+        match auto_connect_single_target_with(server, &target, Some(&current_project)).await {
             Ok(connection_id) => {
                 successful_connections.push(connection_id);
                 info!("Auto-connected to project Neovim instance: {target}");
@@ -628,6 +734,71 @@ mod tests {
         DocumentIdentifier, NeovimError, Position,
         client::{BufferInfo, NavigateResult, Notification},
     };
+
+    /// Distinct numeric tail per call, so each test socket ends in a unique PID.
+    fn next_test_pid() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(900_000_000);
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn test_classify_target_distinguishes_tcp_from_path() {
+        assert_eq!(classify_target("127.0.0.1:6666"), TargetKind::Tcp);
+        assert_eq!(classify_target("192.168.1.1:9000"), TargetKind::Tcp);
+        assert_eq!(classify_target("[::1]:6666"), TargetKind::Tcp);
+        assert_eq!(classify_target("[2001:db8::1]:8080"), TargetKind::Tcp);
+        assert_eq!(classify_target("localhost:8080"), TargetKind::Path);
+        assert_eq!(classify_target("/tmp/nvim.sock"), TargetKind::Path);
+        assert_eq!(classify_target("\\\\.\\pipe\\nvim"), TargetKind::Path);
+    }
+
+    #[test]
+    fn test_split_plugin_socket_name_parses_escaped_root_and_pid() {
+        assert_eq!(
+            split_plugin_socket_name("nvim-mcp.%home%me.12345.sock"),
+            Some(("%home%me", "12345"))
+        );
+        // The escaped root may contain dots and digits; only the trailing
+        // all-digit component is the PID.
+        assert_eq!(
+            split_plugin_socket_name("nvim-mcp.%a%b.c.d1.42.sock"),
+            Some(("%a%b.c.d1", "42"))
+        );
+        // Brackets in a project path stay in the escaped root.
+        assert_eq!(
+            split_plugin_socket_name("nvim-mcp.%home%[x].7.sock"),
+            Some(("%home%[x]", "7"))
+        );
+        // A trailing component that is not a pure number is not a PID.
+        assert_eq!(split_plugin_socket_name("nvim-mcp.%a%b.live.sock"), None);
+        assert_eq!(split_plugin_socket_name("other.sock"), None);
+    }
+
+    #[test]
+    fn test_socket_belongs_to_project_matches_exact_escaped_root() {
+        // `/a` must not match `/a.other`.
+        assert!(socket_belongs_to_project("nvim-mcp.%a.123.sock", "%a"));
+        assert!(!socket_belongs_to_project(
+            "nvim-mcp.%a.other.123.sock",
+            "%a"
+        ));
+        assert!(!socket_belongs_to_project(
+            "nvim-mcp.%a.other.123.sock",
+            "%a.other.123"
+        ));
+        // `/a/b` must not match `/a/other/b` via the old trailing `*` glob.
+        assert!(socket_belongs_to_project("nvim-mcp.%a%b.9.sock", "%a%b"));
+        assert!(!socket_belongs_to_project(
+            "nvim-mcp.%a%other%b.9.sock",
+            "%a%b"
+        ));
+        // Escaped-root collision: `/a/b` and `/a%b` both escape to `%a%b`.
+        // The filename alone cannot disambiguate; auto-connect verifies live.
+        assert_eq!(escape_path("/a/b"), "%a%b");
+        assert_eq!(escape_path("/a%b"), "%a%b");
+        assert!(socket_belongs_to_project("nvim-mcp.%a%b.9.sock", "%a%b"));
+    }
 
     struct StubClient {
         target: String,
@@ -842,10 +1013,11 @@ mod tests {
     fn test_find_targets_for_current_project_filters_stale_sockets() {
         use std::os::unix::net::UnixListener;
 
-        let suffix = crate::test_utils::generate_random_id();
+        let live_pid = next_test_pid();
+        let stale_pid = next_test_pid();
         let escaped_project_root = escape_path(&get_current_project_root());
-        let live_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{suffix}-live.sock");
-        let stale_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{suffix}-stale.sock");
+        let live_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{live_pid}.sock");
+        let stale_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{stale_pid}.sock");
 
         let live_listener =
             UnixListener::bind(&live_socket).expect("Should create live test socket");
@@ -855,7 +1027,10 @@ mod tests {
 
         let matching_targets: Vec<_> = find_targets_for_current_project()
             .into_iter()
-            .filter(|target| target.contains(&suffix))
+            .filter(|target| {
+                target.ends_with(&format!(".{live_pid}.sock"))
+                    || target.ends_with(&format!(".{stale_pid}.sock"))
+            })
             .collect();
 
         assert!(
@@ -876,6 +1051,56 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn test_find_targets_for_current_project_matches_exact_root_only() {
+        use std::os::unix::net::UnixListener;
+
+        let escaped_project_root = escape_path(&get_current_project_root());
+        let pid_a = next_test_pid();
+        let pid_b = next_test_pid();
+
+        // A second project whose escaped root is a suffix/extension of the
+        // current project's root must not be picked up.
+        let other_root = format!("{escaped_project_root}.other");
+        let exact_a = format!("/tmp/nvim-mcp.{escaped_project_root}.{pid_a}.sock");
+        let exact_b = format!("/tmp/nvim-mcp.{escaped_project_root}.{pid_b}.sock");
+        let other = format!("/tmp/nvim-mcp.{other_root}.{pid_a}.sock");
+
+        let listener_a = UnixListener::bind(&exact_a).expect("bind exact a");
+        let listener_b = UnixListener::bind(&exact_b).expect("bind exact b");
+        let listener_other = UnixListener::bind(&other).expect("bind other");
+
+        let mut found: Vec<_> = find_targets_for_current_project()
+            .into_iter()
+            .filter(|target| {
+                target.ends_with(&format!(".{pid_a}.sock"))
+                    || target.ends_with(&format!(".{pid_b}.sock"))
+            })
+            .collect();
+        found.sort();
+
+        assert!(
+            found.contains(&exact_a),
+            "same-root socket for PID a should be discovered"
+        );
+        assert!(
+            found.contains(&exact_b),
+            "same-root socket for PID b should be discovered"
+        );
+        assert!(
+            !found.contains(&other),
+            "extended root '{other_root}' must not match '{escaped_project_root}'"
+        );
+
+        drop(listener_a);
+        drop(listener_b);
+        drop(listener_other);
+        let _ = std::fs::remove_file(&exact_a);
+        let _ = std::fs::remove_file(&exact_b);
+        let _ = std::fs::remove_file(&other);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn test_auto_connect_current_project_targets_skips_stale_sockets()
@@ -884,10 +1109,11 @@ mod tests {
 
         let _lock = crate::test_utils::NEOVIM_TEST_MUTEX.lock().unwrap();
 
-        let suffix = crate::test_utils::generate_random_id();
+        let live_pid = next_test_pid();
+        let stale_pid = next_test_pid();
         let escaped_project_root = escape_path(&get_current_project_root());
-        let live_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{suffix}-live.sock");
-        let stale_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{suffix}-stale.sock");
+        let live_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{live_pid}.sock");
+        let stale_socket = format!("/tmp/nvim-mcp.{escaped_project_root}.{stale_pid}.sock");
 
         let stale_listener =
             UnixListener::bind(&stale_socket).expect("Should create stale test socket");
@@ -910,7 +1136,10 @@ mod tests {
                     .clone()
                     .or_else(|| entry.value().client.target())
             })
-            .filter(|target| target.contains(&suffix))
+            .filter(|target| {
+                target.ends_with(&format!(".{live_pid}.sock"))
+                    || target.ends_with(&format!(".{stale_pid}.sock"))
+            })
             .collect();
 
         assert!(

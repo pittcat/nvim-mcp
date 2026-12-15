@@ -11,7 +11,7 @@ use rmcp::{
 };
 use tracing::instrument;
 
-use super::core::{NeovimMcpServer, find_get_all_targets};
+use super::core::{NeovimMcpServer, connect_target, find_get_all_targets};
 use super::lua_tools;
 use crate::{
     logging::{connection_context_id, preview_text, request_context_id},
@@ -214,11 +214,10 @@ impl NeovimMcpServer {
             let _ = old_client.disconnect().await;
         }
 
-        let mut client = NeovimClient::default();
-        client.connect_path(&path).await?;
+        // Dispatch to the path or TCP transport based on the target string.
+        let client = connect_target(&path).await?;
 
-        self.setup_new_client(&connection_id, Arc::new(client), &ctx)
-            .await?;
+        self.setup_new_client(&connection_id, client, &ctx).await?;
 
         tracing::debug!(context_id = %context_id, "Connected successfully");
 
