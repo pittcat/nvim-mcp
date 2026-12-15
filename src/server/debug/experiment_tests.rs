@@ -319,7 +319,12 @@ async fn test_debug_sandbox_start_failure_and_hang_leave_nothing_behind() -> Tes
     std::fs::write(hang.path().join("init.lua"), BUSY_INIT)?;
     let timed_out = create(
         &service,
-        json!({ "mode": "user_config", "config_path": hang.path(), "confirm_trusted": true }),
+        json!({
+            "mode": "user_config",
+            "config_path": hang.path(),
+            "confirm_trusted": true,
+            "startup_timeout_ms": 1000
+        }),
     )
     .await
     .unwrap_err();
@@ -1596,3 +1601,297 @@ async fn test_debug_profile_attributes_callbacks_to_plugins() -> TestResult {
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// U1: sandbox environment fidelity, network boundary, startup timeout and TTL
+// =============================================================================
+
+async fn list_experiments(service: &Mcp) -> Result<Vec<Value>, ToolError> {
+    let listed = call(service, "debug_sandbox", json!({ "action": "list" })).await?;
+    Ok(listed["data"]["experiments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_seeds_host_data_and_reports_network_boundary() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let seed = fixture("debug/data-seed");
+
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": fixture("debug/user-lazy"),
+            "seed_data_from": seed
+        }),
+    )
+    .await?;
+    let plan = &plan["data"]["plan"];
+    assert_eq!(plan["network_allowed"], json!(false));
+    assert!(
+        plan["network_boundary"]
+            .as_str()
+            .unwrap()
+            .contains("best-effort offline")
+    );
+    assert_eq!(plan["plugins"]["detected"], json!(2));
+    assert_eq!(plan["plugins"]["missing"], json!(["missing-plugin"]));
+    let sources = array(&plan["data_sources"]);
+    assert!(sources.iter().any(|s| s["kind"] == json!("seed_copy")));
+    assert!(
+        plan["seed_data_from"]
+            .as_str()
+            .unwrap()
+            .ends_with("debug/data-seed")
+    );
+    assert!(
+        plan["risks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("missing-plugin")),
+        "{plan}"
+    );
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": fixture("debug/user-lazy"),
+            "seed_data_from": seed,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["network_allowed"], json!(false));
+    assert_eq!(created["data"]["plan"]["plugins"]["detected"], json!(2));
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The copied data directory is private and its plugin loads offline.
+    let run = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "return vim.g.user_lazy_plugin_loaded" },
+            { "type": "lua", "code": "return vim.fn.stdpath('data')" }
+        ]),
+    )
+    .await?;
+    assert_eq!(step_status(&run["data"]["run"], 0), "ok");
+    assert_eq!(
+        run["data"]["run"]["steps"][0]["result"]["returned"],
+        json!("seed-a")
+    );
+    let data_path = run["data"]["run"]["steps"][1]["result"]["returned"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(data_path.contains("nvim-mcp-dbg-"), "{data_path}");
+    assert!(
+        std::path::Path::new(&data_path)
+            .join("lazy/fake-a")
+            .is_dir()
+    );
+    // The seed source is untouched.
+    assert!(!std::path::Path::new(&seed).join("fake-a").exists());
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_without_data_dir_warns_about_missing_plugins() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "user_config",
+            "config_path": fixture("debug/config")
+        }),
+    )
+    .await?;
+    let risks = array(&plan["data"]["plan"]["risks"]);
+    assert!(
+        risks.iter().any(|risk| {
+            risk.as_str()
+                .unwrap()
+                .contains("No host data directory was provided")
+        }),
+        "{risks:?}"
+    );
+    assert_eq!(plan["data"]["plan"]["plugins"]["detected"], json!(0));
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_offline_blocks_git_clone_with_evidence() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let config = token_dir("offline-git");
+    std::fs::write(
+        config.path().join("init.lua"),
+        r#"
+local target = vim.fn.stdpath("data") .. "/cloned"
+local output = vim.fn.system({ "git", "clone", "https://example.invalid/repo.git", target })
+io.stderr:write(output .. "\n")
+vim.cmd("cquit 1")
+"#,
+    )?;
+    let failed = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": config.path(),
+            "confirm_trusted": true,
+            "startup_timeout_ms": 8000
+        }),
+    )
+    .await
+    .unwrap_err();
+    let data = failed.data.expect("structured error");
+    assert_eq!(data["error_type"], json!("sandbox_start_failed"));
+    assert_eq!(data["cleanup"]["process_reaped"], json!(true));
+    assert_eq!(data["cleanup"]["directory_removed"], json!(true));
+    let message = failed.message;
+    assert!(
+        message.contains("Network is disabled") && message.contains("allow_network=false"),
+        "{message}"
+    );
+    assert!(
+        message.to_lowercase().contains("git clone")
+            || message.to_lowercase().contains("failed to connect")
+            || message.to_lowercase().contains("proxy"),
+        "{message}"
+    );
+    assert!(data["log_tail"].as_str().is_some());
+    assert_eq!(data["residual_pid"], Value::Null);
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_startup_timeout_reports_structured_failure() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let hang = token_dir("timeout-structured");
+    std::fs::write(hang.path().join("init.lua"), BUSY_INIT)?;
+    let started = std::time::Instant::now();
+    let failed = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": hang.path(),
+            "confirm_trusted": true,
+            "startup_timeout_ms": 700
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout budget was not honored"
+    );
+    let data = failed.data.expect("structured error");
+    assert_eq!(data["error_type"], json!("sandbox_start_failed"));
+    assert_eq!(data["stage"], json!("handshake"));
+    assert!(data["pid"].as_u64().unwrap() > 0);
+    assert_eq!(data["residual_pid"], Value::Null);
+    assert_eq!(data["cleanup"]["process_reaped"], json!(true));
+    assert_eq!(data["cleanup"]["directory_removed"], json!(true));
+    assert!(data.as_object().unwrap().contains_key("log_tail"), "{data}");
+    assert!(
+        failed.message.to_lowercase().contains("timeout")
+            || failed.message.contains("did not complete"),
+        "{}",
+        failed.message
+    );
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_sandbox_ttl_list_remaining_renew_and_expire() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "minimal",
+            "ttl_ms": 800
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid = created["data"]["pid"].as_u64().unwrap() as u32;
+    let root = created["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first_list = list_experiments(&service).await?;
+    let first = find(&first_list, |e| e["experiment_id"] == json!(id));
+    let remaining_before = first["remaining_ms"].as_u64().unwrap();
+    assert!(remaining_before > 0, "{first}");
+    assert_eq!(first["status"], json!("ready"));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before_run_list = list_experiments(&service).await?;
+    let before_run = find(&before_run_list, |e| e["experiment_id"] == json!(id));
+    let remaining_before_run = before_run["remaining_ms"].as_u64().unwrap();
+    assert!(
+        remaining_before_run < remaining_before,
+        "idle time should reduce the remaining lifetime"
+    );
+    let renewed = run(
+        &service,
+        &id,
+        json!([{ "type": "lua", "code": "return 1" }]),
+    )
+    .await?;
+    assert_eq!(step_status(&renewed["data"]["run"], 0), "ok");
+    let second_list = list_experiments(&service).await?;
+    let second = find(&second_list, |e| e["experiment_id"] == json!(id));
+    let remaining_after = second["remaining_ms"].as_u64().unwrap();
+    assert!(
+        remaining_after > remaining_before_run,
+        "touch should renew the sandbox: before_run={remaining_before_run} after={remaining_after}"
+    );
+
+    // Let the sandbox idle past its TTL; the next list triggers reaping.
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    let expired_list = list_experiments(&service).await?;
+    let expired = find(&expired_list, |e| e["experiment_id"] == json!(id));
+    assert_eq!(expired["status"], json!("expired"), "{expired}");
+    assert_eq!(expired["expired"], json!(true));
+    assert_eq!(expired["reclaimed"], json!(true));
+    assert_eq!(expired["remaining_ms"], json!(0));
+    assert!(!process_exists(pid)?, "expired child must be reaped");
+    assert!(
+        !std::path::Path::new(&root).exists(),
+        "expired private directory must be removed"
+    );
+    service.cancel().await?;
+    Ok(())
+}
+

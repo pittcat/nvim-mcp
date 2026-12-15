@@ -286,6 +286,18 @@ pub struct SandboxRequest {
     pub steps: Vec<Step>,
     /// Per-step deadline in milliseconds
     pub timeout_ms: Option<u64>,
+    /// Host XDG data directory copied into the private XDG data directory
+    #[serde(default)]
+    pub seed_data_from: Option<PathBuf>,
+    /// Host data directories linked read-only into the search path
+    #[serde(default)]
+    pub data_dirs: Vec<PathBuf>,
+    /// Allow network access (default false)
+    pub allow_network: Option<bool>,
+    /// Startup deadline in milliseconds (default 60000, maximum 180000)
+    pub startup_timeout_ms: Option<u64>,
+    /// Idle lifetime in milliseconds (default 900000)
+    pub ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -397,6 +409,7 @@ impl NeovimMcpServer {
             files,
             plugins,
             label: None,
+            ..Default::default()
         })
     }
 }
@@ -1155,6 +1168,11 @@ impl NeovimMcpServer {
             confirm_trusted,
             steps,
             timeout_ms,
+            seed_data_from,
+            data_dirs,
+            allow_network,
+            startup_timeout_ms,
+            ttl_ms,
         }): Parameters<SandboxRequest>,
     ) -> Result<CallToolResult, McpError> {
         self.debug_session.reap_idle().await;
@@ -1169,6 +1187,11 @@ impl NeovimMcpServer {
                     files,
                     plugins,
                     label,
+                    seed_data_from,
+                    data_dirs,
+                    allow_network,
+                    startup_timeout_ms,
+                    ttl_ms,
                 };
                 let plan = plan(&spec).map_err(invalid_params)?;
                 if action == SandboxAction::Plan {
@@ -1202,6 +1225,9 @@ impl NeovimMcpServer {
                             Some(json!({
                                 "error_type": "sandbox_start_failed",
                                 "stage": e.stage,
+                                "log_tail": e.log_tail,
+                                "pid": e.pid,
+                                "residual_pid": e.residual_pid,
                                 "cleanup": e.cleanup,
                             })),
                         )
@@ -1225,6 +1251,8 @@ impl NeovimMcpServer {
                         "status": "ready",
                         "pid": pid,
                         "private_root": private_root,
+                        "network_allowed": plan.network_allowed,
+                        "ttl_ms": plan.ttl_ms,
                         "plan": plan,
                     }),
                     Vec::new(),
@@ -1540,6 +1568,9 @@ impl NeovimMcpServer {
                     Some(json!({
                         "error_type": "sandbox_start_failed",
                         "stage": e.stage,
+                        "log_tail": e.log_tail,
+                        "pid": e.pid,
+                        "residual_pid": e.residual_pid,
                         "cleanup": e.cleanup,
                     })),
                 )

@@ -20,8 +20,21 @@ use crate::server::lua_tools::convert_nvim_value_to_json;
 /// The Neovim executable used for experiments. Fixed on purpose: it is not
 /// taken from the request.
 pub const NVIM_BIN: &str = "nvim";
-/// Time allowed for the child to accept an RPC connection.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default time allowed for the child to start up and finish the RPC
+/// handshake (R3).
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound for the startup timeout.
+pub const MAX_STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
+/// Minimum startup timeout, kept low so tests can exercise failures quickly.
+pub const MIN_STARTUP_TIMEOUT_MS: u64 = 100;
+/// Default idle lifetime of a sandbox record (R4).
+pub const DEFAULT_SANDBOX_TTL_MS: u64 = 15 * 60 * 1000;
+/// Minimum idle lifetime.
+pub const MIN_SANDBOX_TTL_MS: u64 = 100;
+/// Maximum idle lifetime (24 hours).
+pub const MAX_SANDBOX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Unreachable proxy used by the best-effort offline boundary (KTD3).
+pub const OFFLINE_PROXY: &str = "http://127.0.0.1:9";
 /// Time allowed for a graceful quit before the child is killed.
 pub const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Environment variable that keeps the nvim-mcp plugin from starting its own
@@ -129,7 +142,7 @@ impl SandboxMode {
 pub struct PluginSpec {
     /// Name used in reports and dependency lists.
     pub name: String,
-    /// Local directory to copy and prepend to `runtimepath`.
+    /// Local directory to copy or link and prepend to `runtimepath`.
     pub dir: PathBuf,
     /// Lua module to `require` after the directory is on `runtimepath`.
     /// Defaults to `name`.
@@ -163,6 +176,45 @@ pub struct SandboxSpec {
     pub plugins: Vec<PluginSpec>,
     #[serde(default)]
     pub label: Option<String>,
+    /// Host XDG data directory copied into the private XDG data directory
+    /// (user_config, custom). Changes do not write back.
+    #[serde(default)]
+    pub seed_data_from: Option<PathBuf>,
+    /// Host data directories added to the search path without copying.
+    #[serde(default)]
+    pub data_dirs: Vec<PathBuf>,
+    /// Whether the sandbox may use the network. Defaults to false (D1).
+    #[serde(default)]
+    pub allow_network: Option<bool>,
+    /// Startup deadline in milliseconds (default 60000, maximum 180000).
+    #[serde(default)]
+    pub startup_timeout_ms: Option<u64>,
+    /// Idle lifetime of the sandbox in milliseconds (default 900000).
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
+impl SandboxSpec {
+    pub fn startup_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.startup_timeout_ms
+                .unwrap_or(DEFAULT_STARTUP_TIMEOUT.as_millis() as u64)
+                .clamp(
+                    MIN_STARTUP_TIMEOUT_MS,
+                    MAX_STARTUP_TIMEOUT.as_millis() as u64,
+                ),
+        )
+    }
+
+    pub fn ttl_ms(&self) -> u64 {
+        self.ttl_ms
+            .unwrap_or(DEFAULT_SANDBOX_TTL_MS)
+            .clamp(MIN_SANDBOX_TTL_MS, MAX_SANDBOX_TTL_MS)
+    }
+
+    pub fn allow_network(&self) -> bool {
+        self.allow_network.unwrap_or(false)
+    }
 }
 
 /// Per-launch options that are not part of the stored spec.
@@ -181,18 +233,46 @@ pub struct LaunchOptions {
     pub profile_measures: Vec<String>,
 }
 
+/// One directory brought into the sandbox and how it was brought in.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DataSource {
+    /// `seed_copy` (copied into private XDG) or `data_dir_link` (read-only
+    /// search path) or `plugin_link`.
+    pub kind: &'static str,
+    pub path: String,
+}
+
+/// What the plan found for installed plugins.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct PluginInventory {
+    pub detected: usize,
+    pub missing: Vec<String>,
+    pub source_dirs: Vec<String>,
+}
+
 /// What a launch will execute and what it cannot prevent.
 #[derive(Debug, Clone, Serialize)]
 pub struct SandboxPlan {
     pub mode: SandboxMode,
     pub entry: Option<String>,
     pub copied: Vec<String>,
+    pub linked: Vec<String>,
     pub executes_user_code: bool,
     pub risks: Vec<String>,
     /// Digest of the exact entry, plugins and dependencies this plan allows.
     /// `confirm_trusted` is bound to this value, so changing any input
     /// requires a new confirmation.
     pub trust_digest: String,
+    pub data_sources: Vec<DataSource>,
+    pub seed_data_from: Option<String>,
+    pub data_dirs: Vec<String>,
+    pub network_allowed: bool,
+    /// How the network boundary is implemented. It is best-effort and is
+    /// not a security isolation boundary.
+    pub network_boundary: String,
+    pub plugins: PluginInventory,
+    pub startup_timeout_ms: u64,
+    pub ttl_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -212,7 +292,11 @@ impl CleanupReport {
 pub struct SandboxError {
     pub stage: &'static str,
     pub message: String,
+    /// Last lines of the child's log, when the launch had started one.
+    pub log_tail: Option<String>,
     pub cleanup: CleanupReport,
+    pub pid: Option<u32>,
+    pub residual_pid: Option<u32>,
 }
 
 impl std::fmt::Display for SandboxError {
@@ -274,10 +358,121 @@ fn ensure_within(root: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Find a lazy.nvim layout under a data directory. Returns the `lazy`
+/// directory and the lock file when present.
+fn find_lazy_layout(dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let mut candidates = vec![
+        (dir.join("lazy"), dir.join("lazy-lock.json")),
+        (
+            dir.join("nvim").join("lazy"),
+            dir.join("nvim").join("lazy-lock.json"),
+        ),
+    ];
+    if dir.file_name().and_then(|n| n.to_str()) == Some("lazy") && dir.is_dir() {
+        candidates.insert(0, (dir.to_path_buf(), dir.join("lazy-lock.json")));
+    }
+    for (lazy, lock) in candidates {
+        if lazy.is_dir() {
+            return Some((lazy, lock.is_file().then_some(lock)));
+        }
+    }
+    None
+}
+
+/// Directories below a lazy root, sorted by name.
+fn lazy_plugin_dirs(lazy: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(lazy)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+/// Read lazy-lock.json and report declared plugins whose directory is absent.
+fn missing_lazy_plugins(lazy: &Path, lock: Option<&Path>) -> Vec<String> {
+    let Some(lock) = lock else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(lock) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut missing: Vec<String> = map
+        .keys()
+        .filter(|name| !name.contains('/') && !lazy.join(name).is_dir())
+        .cloned()
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// Plugin directories made available read-only by a `data_dirs` entry.
+fn linked_data_plugin_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let resolved = absolute(dir)?;
+    if !resolved.is_dir() {
+        return Err(format!(
+            "data dir is not a directory: {}",
+            resolved.display()
+        ));
+    }
+    if let Some((lazy, _)) = find_lazy_layout(&resolved) {
+        let dirs = lazy_plugin_dirs(&lazy);
+        if !dirs.is_empty() {
+            return Ok(dirs);
+        }
+    }
+    Ok(vec![resolved])
+}
+
+fn inspect_plugin_inventory(
+    seed: Option<&Path>,
+    data_dirs: &[PathBuf],
+) -> Result<PluginInventory, String> {
+    let mut inventory = PluginInventory::default();
+    if let Some(seed) = seed {
+        let resolved = absolute(seed)?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "seed_data_from is not a directory: {}",
+                resolved.display()
+            ));
+        }
+        if let Some((lazy, lock)) = find_lazy_layout(&resolved) {
+            let dirs = lazy_plugin_dirs(&lazy);
+            inventory.source_dirs.push(lazy.display().to_string());
+            inventory.detected += dirs.len();
+            inventory
+                .missing
+                .extend(missing_lazy_plugins(&lazy, lock.as_deref()));
+        } else {
+            inventory.source_dirs.push(resolved.display().to_string());
+        }
+    }
+    for dir in data_dirs {
+        let dirs = linked_data_plugin_dirs(dir)?;
+        let resolved = absolute(dir)?;
+        inventory.source_dirs.push(resolved.display().to_string());
+        inventory.detected += dirs.len();
+    }
+    inventory.missing.sort();
+    inventory.missing.dedup();
+    Ok(inventory)
+}
+
 fn trust_digest(
     mode: SandboxMode,
     entry: Option<&str>,
     copied: &[String],
+    linked: &[String],
     spec: &SandboxSpec,
 ) -> String {
     let plugins: Vec<serde_json::Value> = spec
@@ -296,7 +491,13 @@ fn trust_digest(
         "mode": mode.as_str(),
         "entry": entry,
         "copied": copied,
+        "linked": linked,
         "plugins": plugins,
+        "seed_data_from": spec.seed_data_from.as_ref().and_then(|p| p.canonicalize().ok()).map(|p| p.display().to_string()),
+        "data_dirs": spec.data_dirs.iter().filter_map(|p| p.canonicalize().ok()).map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "allow_network": spec.allow_network(),
+        "startup_timeout_ms": spec.startup_timeout().as_millis() as u64,
+        "ttl_ms": spec.ttl_ms(),
     });
     blake3::hash(payload.to_string().as_bytes())
         .to_hex()
@@ -307,6 +508,8 @@ fn trust_digest(
 pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
     let mode = spec.mode.ok_or("mode is required")?;
     let mut copied = Vec::new();
+    let mut linked = Vec::new();
+    let mut data_sources = Vec::new();
     let entry;
 
     match mode {
@@ -401,23 +604,112 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
         copied.push(resolved.display().to_string());
     }
 
+    if let Some(seed) = &spec.seed_data_from {
+        let resolved = absolute(seed)?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "seed_data_from is not a directory: {}",
+                resolved.display()
+            ));
+        }
+        data_sources.push(DataSource {
+            kind: "seed_copy",
+            path: resolved.display().to_string(),
+        });
+    }
+    for dir in &spec.data_dirs {
+        let resolved = absolute(dir)?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "data dir is not a directory: {}",
+                resolved.display()
+            ));
+        }
+        linked.push(resolved.display().to_string());
+        data_sources.push(DataSource {
+            kind: "data_dir_link",
+            path: resolved.display().to_string(),
+        });
+    }
+
+    let plugin_inventory =
+        inspect_plugin_inventory(spec.seed_data_from.as_deref(), &spec.data_dirs)?;
+    let mut inventory = plugin_inventory;
+    if mode == SandboxMode::Custom {
+        inventory.detected += spec.plugin_dirs.len();
+    }
+    if mode == SandboxMode::Bisect {
+        inventory.detected += spec.plugins.len();
+    }
+
+    let allow_network = spec.allow_network();
+    let network_boundary = if allow_network {
+        "host environment network settings are inherited (network allowed)".to_string()
+    } else {
+        format!(
+            "best-effort offline: http_proxy/https_proxy/all_proxy and GIT_* point at {OFFLINE_PROXY}; no_network is not a security boundary"
+        )
+    };
+
     let mut risks = vec![
         "The experiment runs with the current user's system permissions.".to_string(),
-        "The working instance is not modified, but the copied configuration runs as your user: it may download, write absolute paths or register its own MCP servers.".to_string(),
+        "The working instance is not modified, but the copied configuration runs as your user: it may write absolute paths or register its own MCP servers.".to_string(),
         "Only the child process and the private directory created by this server are cleaned up.".to_string(),
+        format!(
+            "Network access is {} ({network_boundary}).",
+            if allow_network { "ALLOWED" } else { "DISABLED" }
+        ),
     ];
+    if !allow_network {
+        risks.push(
+            "Network blocking is best-effort environment configuration and is not a security boundary; a process can still open sockets directly.".to_string(),
+        );
+    }
     if !mode.executes_user_code() {
         risks.push("This mode runs no caller-supplied configuration.".to_string());
     }
+    if matches!(mode, SandboxMode::UserConfig | SandboxMode::Custom)
+        && spec.seed_data_from.is_none()
+        && spec.data_dirs.is_empty()
+    {
+        risks.push(
+            "No host data directory was provided (seed_data_from or data_dirs): lazy.nvim and similar managers may find no installed plugins and try to download them; report missing plugins explicitly instead of treating this as a generic startup failure."
+                .to_string(),
+        );
+    }
+    if !inventory.missing.is_empty() {
+        risks.push(format!(
+            "Plugins declared in lazy-lock.json but missing from the data directory: {}",
+            inventory.missing.join(", ")
+        ));
+    }
 
-    let trust_digest = trust_digest(mode, entry.as_deref(), &copied, spec);
+    let trust_digest = trust_digest(mode, entry.as_deref(), &copied, &linked, spec);
     Ok(SandboxPlan {
         mode,
         entry,
         copied,
+        linked,
         executes_user_code: mode.executes_user_code(),
         risks,
         trust_digest,
+        data_sources,
+        seed_data_from: spec
+            .seed_data_from
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.display().to_string()),
+        data_dirs: spec
+            .data_dirs
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .map(|p| p.display().to_string())
+            .collect(),
+        network_allowed: allow_network,
+        network_boundary,
+        plugins: inventory,
+        startup_timeout_ms: spec.startup_timeout().as_millis() as u64,
+        ttl_ms: spec.ttl_ms(),
     })
 }
 
@@ -513,12 +805,15 @@ fn copy_inner(
 struct Pending {
     child: Option<Child>,
     root: Option<tempfile::TempDir>,
+    pid: Option<u32>,
 }
 
 impl Pending {
-    /// Kill and reap the child, then remove the private directory.
-    fn abort(mut self) -> CleanupReport {
+    /// Kill and reap the child, then remove the private directory. Returns the
+    /// cleanup report and the PID that could not be reaped, if any.
+    fn abort(mut self) -> (CleanupReport, Option<u32>) {
         let mut report = CleanupReport::default();
+        let pid = self.pid;
         if let Some(mut child) = self.child.take() {
             if let Err(e) = child.kill() {
                 report.notes.push(format!("kill failed: {e}"));
@@ -538,7 +833,12 @@ impl Pending {
         } else {
             report.directory_removed = true;
         }
-        report
+        let residual_pid = if report.process_reaped && report.directory_removed {
+            None
+        } else {
+            pid
+        };
+        (report, residual_pid)
     }
 }
 
@@ -560,8 +860,8 @@ pub struct Sandbox {
     pub pid: u32,
     pub root: Option<tempfile::TempDir>,
     pub startuptime_path: Option<PathBuf>,
-    /// Plugin name -> copied directory inside this sandbox, used to attribute
-    /// start-up and callback timings to plugins.
+    /// Plugin name -> directory inside this sandbox (or the linked source
+    /// directory), used to attribute start-up, callback timings and reloads.
     pub plugin_roots: Vec<(String, PathBuf)>,
     client: NeovimClient<Connection>,
     child: Option<Child>,
@@ -637,7 +937,10 @@ impl Sandbox {
         let plan = plan(spec).map_err(|message| SandboxError {
             stage: "plan",
             message,
+            log_tail: None,
             cleanup: CleanupReport::default(),
+            pid: None,
+            residual_pid: None,
         })?;
         let root = tempfile::Builder::new()
             .prefix("nvim-mcp-dbg-")
@@ -645,21 +948,104 @@ impl Sandbox {
             .map_err(|e| SandboxError {
                 stage: "prepare",
                 message: format!("cannot create private directory: {e}"),
+                log_tail: None,
                 cleanup: CleanupReport::default(),
+                pid: None,
+                residual_pid: None,
             })?;
         let mut pending = Pending {
             child: None,
             root: Some(root),
+            pid: None,
         };
         match launch(id, spec, options, plan, &mut pending).await {
             Ok(sandbox) => Ok(sandbox),
-            Err((stage, message)) => Err(SandboxError {
-                stage,
-                message,
-                cleanup: pending.abort(),
-            }),
+            Err((stage, message)) => {
+                let log_tail = pending
+                    .root
+                    .as_ref()
+                    .map(|root| read_tail(&root.path().join("nvim.log"), 40))
+                    .filter(|tail| !tail.is_empty());
+                let pid = pending.pid;
+                let (cleanup, residual_pid) = pending.abort();
+                Err(SandboxError {
+                    stage,
+                    message,
+                    log_tail,
+                    cleanup,
+                    pid,
+                    residual_pid,
+                })
+            }
         }
     }
+}
+
+fn apply_network_boundary(envs: &mut Vec<(String, String)>, allow_network: bool) {
+    if allow_network {
+        return;
+    }
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        envs.push((key.to_string(), OFFLINE_PROXY.to_string()));
+    }
+    envs.push(("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()));
+    envs.push(("GIT_CONFIG_COUNT".to_string(), "1".to_string()));
+    envs.push(("GIT_CONFIG_KEY_0".to_string(), "http.proxy".to_string()));
+    envs.push(("GIT_CONFIG_VALUE_0".to_string(), OFFLINE_PROXY.to_string()));
+    #[cfg(unix)]
+    envs.push(("GIT_SSH_COMMAND".to_string(), "/bin/false".to_string()));
+    envs.push(("GIT_HTTP_LOW_SPEED_LIMIT".to_string(), "1".to_string()));
+    envs.push(("GIT_HTTP_LOW_SPEED_TIME".to_string(), "1".to_string()));
+}
+
+fn is_network_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    [
+        "git clone",
+        "cloning",
+        "could not resolve",
+        "temporary failure",
+        "network is unreachable",
+        "failed to connect",
+        "unable to access",
+        "proxy",
+        "git@github",
+        "https://",
+        "http://",
+        "curl:",
+        "wget",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn describe_startup_failure(base: &str, tail: &str, plan: &SandboxPlan) -> String {
+    let mut message = format!("{base}. Log tail:\n{tail}");
+    if !plan.plugins.missing.is_empty() {
+        message.push_str(&format!(
+            "\nPlugins declared in lazy-lock.json but missing from the data directory: {}",
+            plan.plugins.missing.join(", ")
+        ));
+    }
+    if !plan.network_allowed {
+        let evidence: Vec<&str> = tail.lines().filter(|line| is_network_line(line)).collect();
+        if !evidence.is_empty() {
+            message.push_str(
+                "\nNetwork is disabled (allow_network=false; best-effort offline). Log evidence:\n",
+            );
+            message.push_str(&evidence.join("\n"));
+        }
+    }
+    message
 }
 
 async fn launch(
@@ -689,6 +1075,22 @@ async fn launch(
         copy_to_private(seed, &root_path.join("xdg"), seed, &root_path)
             .map_err(|message| ("prepare", format!("cannot seed XDG directories: {message}")))?;
     }
+    if let Some(seed) = &spec.seed_data_from {
+        let source = absolute(seed).map_err(|message| ("prepare", message))?;
+        let destination = if source.join("nvim").is_dir() && !source.join("lazy").is_dir() {
+            xdg_data.clone()
+        } else {
+            xdg_data.join("nvim")
+        };
+        std::fs::create_dir_all(&destination).map_err(|e| {
+            (
+                "prepare",
+                format!("cannot create {}: {e}", destination.display()),
+            )
+        })?;
+        copy_to_private(&source, &destination, &source, &root_path)
+            .map_err(|message| ("prepare", format!("cannot seed XDG data: {message}")))?;
+    }
 
     let mut args: Vec<String> = vec!["--headless".into(), "-n".into(), "-i".into(), "NONE".into()];
     let mut pre_cmds: Vec<String> = Vec::new();
@@ -704,7 +1106,9 @@ async fn launch(
 
     let mut prepare = || -> Result<(), String> {
         match mode {
-            SandboxMode::Clean => args.push("--clean".into()),
+            SandboxMode::Clean => {
+                args.push("--clean".into());
+            }
             SandboxMode::Minimal => {
                 let init = root_path.join("minimal-init.lua");
                 std::fs::write(&init, MINIMAL_INIT)
@@ -766,7 +1170,8 @@ async fn launch(
                     let dir_name = format!("plugin-{index}");
                     let dest = plugins_root.join(&dir_name);
                     copy_to_private(&source, &dest, &source, &root_path)?;
-                    plugin_roots.push((plugin.name.clone(), dest.clone()));
+                    let final_dir = dest;
+                    plugin_roots.push((plugin.name.clone(), final_dir.clone()));
                     if options
                         .enabled_plugins
                         .iter()
@@ -774,7 +1179,7 @@ async fn launch(
                     {
                         list.push(serde_json::json!({
                             "name": plugin.name,
-                            "dir": dest.display().to_string(),
+                            "dir": final_dir.display().to_string(),
                             "module": plugin.module_name(),
                         }));
                     }
@@ -807,6 +1212,12 @@ async fn launch(
             }
         }
 
+        for dir in &spec.data_dirs {
+            for plugin_dir in linked_data_plugin_dirs(dir)? {
+                let resolved = absolute(&plugin_dir)?;
+                runtime_paths.push(resolved.display().to_string());
+            }
+        }
         for file in spec.files.iter() {
             let source = absolute(file)?;
             let name = source
@@ -877,6 +1288,8 @@ async fn launch(
         .open(&log_path)
         .map_err(|e| ("spawn", format!("cannot open {}: {e}", log_path.display())))?;
 
+    apply_network_boundary(&mut envs, plan.network_allowed);
+
     let mut command = Command::new(NVIM_BIN);
     command
         .args(&args)
@@ -887,7 +1300,7 @@ async fn launch(
         .env_remove("NVIM")
         .env_remove("NVIM_LISTEN_ADDRESS")
         .env_remove("NVIM_APPNAME");
-    for (key, value) in envs {
+    for (key, value) in &envs {
         command.env(key, value);
     }
 
@@ -896,9 +1309,11 @@ async fn launch(
         .map_err(|e| ("spawn", format!("cannot start {NVIM_BIN}: {e}")))?;
     let pid = child.id();
     pending.child = Some(child);
+    pending.pid = Some(pid);
 
     // Wait for the RPC socket, giving up early when the child exits.
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let startup_timeout = spec.startup_timeout();
+    let deadline = Instant::now() + startup_timeout;
     loop {
         #[cfg(unix)]
         let reachable = std::os::unix::net::UnixStream::connect(&socket).is_ok();
@@ -911,20 +1326,28 @@ async fn launch(
         if let Some(child) = pending.child.as_mut()
             && let Ok(Some(status)) = child.try_wait()
         {
-            let tail = read_tail(&log_path, 20);
+            let tail = read_tail(&log_path, 40);
             pending.child = None;
             return Err((
                 "handshake",
-                format!("Neovim exited with {status} before listening. Log tail:\n{tail}"),
+                describe_startup_failure(
+                    &format!("Neovim exited with {status} before listening"),
+                    &tail,
+                    &plan,
+                ),
             ));
         }
         if Instant::now() >= deadline {
-            let tail = read_tail(&log_path, 20);
+            let tail = read_tail(&log_path, 40);
             return Err((
                 "handshake",
-                format!(
-                    "Neovim did not listen within {} s. Log tail:\n{tail}",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                describe_startup_failure(
+                    &format!(
+                        "Neovim did not listen within {} ms",
+                        startup_timeout.as_millis()
+                    ),
+                    &tail,
+                    &plan,
                 ),
             ));
         }
@@ -933,12 +1356,16 @@ async fn launch(
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        let tail = read_tail(&log_path, 20);
+        let tail = read_tail(&log_path, 40);
         return Err((
             "handshake",
-            format!(
-                "Neovim did not complete the RPC handshake within {} s. Log tail:\n{tail}",
-                HANDSHAKE_TIMEOUT.as_secs()
+            describe_startup_failure(
+                &format!(
+                    "Neovim did not complete the RPC handshake within {} ms",
+                    startup_timeout.as_millis()
+                ),
+                &tail,
+                &plan,
             ),
         ));
     }
@@ -946,14 +1373,24 @@ async fn launch(
     let mut client = NeovimClient::default();
     match tokio::time::timeout(remaining, client.connect_path(&socket.to_string_lossy())).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(("handshake", format!("RPC connect failed: {e}"))),
-        Err(_) => {
-            let tail = read_tail(&log_path, 20);
+        Ok(Err(e)) => {
+            let tail = read_tail(&log_path, 40);
             return Err((
                 "handshake",
-                format!(
-                    "Neovim did not complete the RPC handshake within {} s. Log tail:\n{tail}",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                describe_startup_failure(&format!("RPC connect failed: {e}"), &tail, &plan),
+            ));
+        }
+        Err(_) => {
+            let tail = read_tail(&log_path, 40);
+            return Err((
+                "handshake",
+                describe_startup_failure(
+                    &format!(
+                        "Neovim did not complete the RPC handshake within {} ms",
+                        startup_timeout.as_millis()
+                    ),
+                    &tail,
+                    &plan,
                 ),
             ));
         }
@@ -962,12 +1399,16 @@ async fn launch(
     let remaining = deadline.saturating_duration_since(Instant::now());
     let info = if remaining.is_zero() {
         let _ = client.disconnect().await;
-        let tail = read_tail(&log_path, 20);
+        let tail = read_tail(&log_path, 40);
         return Err((
             "handshake",
-            format!(
-                "Neovim did not complete the RPC handshake within {} s. Log tail:\n{tail}",
-                HANDSHAKE_TIMEOUT.as_secs()
+            describe_startup_failure(
+                &format!(
+                    "Neovim did not complete the RPC handshake within {} ms",
+                    startup_timeout.as_millis()
+                ),
+                &tail,
+                &plan,
             ),
         ));
     } else {
@@ -984,16 +1425,24 @@ async fn launch(
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 let _ = client.disconnect().await;
-                return Err(("handshake", format!("RPC handshake failed: {e}")));
+                let tail = read_tail(&log_path, 40);
+                return Err((
+                    "handshake",
+                    describe_startup_failure(&format!("RPC handshake failed: {e}"), &tail, &plan),
+                ));
             }
             Err(_) => {
                 let _ = client.disconnect().await;
-                let tail = read_tail(&log_path, 20);
+                let tail = read_tail(&log_path, 40);
                 return Err((
                     "handshake",
-                    format!(
-                        "Neovim did not complete the RPC handshake within {} s. Log tail:\n{tail}",
-                        HANDSHAKE_TIMEOUT.as_secs()
+                    describe_startup_failure(
+                        &format!(
+                            "Neovim did not complete the RPC handshake within {} ms",
+                            startup_timeout.as_millis()
+                        ),
+                        &tail,
+                        &plan,
                     ),
                 ));
             }

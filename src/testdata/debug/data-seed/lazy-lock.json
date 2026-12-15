@@ -1,0 +1,5 @@
+{
+  "fake-a": { "branch": "main", "commit": "0000000" },
+  "fake-b": { "branch": "main", "commit": "0000000" },
+  "missing-plugin": { "branch": "main", "commit": "0000000" }
+}

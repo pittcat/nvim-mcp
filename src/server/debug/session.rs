@@ -123,6 +123,8 @@ pub enum SandboxStatus {
     Closing,
     Closed,
     CleanupFailed,
+    /// The sandbox exceeded its idle lifetime and was reclaimed.
+    Expired,
 }
 
 impl SandboxStatus {
@@ -134,6 +136,7 @@ impl SandboxStatus {
             SandboxStatus::Closing => "closing",
             SandboxStatus::Closed => "closed",
             SandboxStatus::CleanupFailed => "cleanup_failed",
+            SandboxStatus::Expired => "expired",
         }
     }
 }
@@ -413,6 +416,7 @@ impl DebugSession {
     }
 
     pub fn list_sandboxes(&self) -> Vec<serde_json::Value> {
+        let now = self.elapsed_ms();
         let mut list: Vec<_> = self
             .sandboxes
             .iter()
@@ -423,12 +427,28 @@ impl DebugSession {
                     .try_lock()
                     .map(|inner| inner.status)
                     .unwrap_or(SandboxStatus::Running);
+                let ttl_ms = handle.spec.ttl_ms();
+                let last_used = handle.last_used_ms.load(Ordering::SeqCst);
+                let alive = matches!(
+                    status,
+                    SandboxStatus::Starting | SandboxStatus::Ready | SandboxStatus::Running
+                );
+                let remaining_ms = if alive {
+                    last_used.saturating_add(ttl_ms).saturating_sub(now)
+                } else {
+                    0
+                };
                 serde_json::json!({
                     "experiment_id": handle.id,
                     "mode": handle.spec.mode,
                     "label": handle.spec.label,
                     "created_at": handle.created_at,
                     "status": status.as_str(),
+                    "ttl_ms": ttl_ms,
+                    "remaining_ms": remaining_ms,
+                    "expired": status == SandboxStatus::Expired,
+                    "reclaimed": matches!(status, SandboxStatus::Expired | SandboxStatus::Closed | SandboxStatus::CleanupFailed),
+                    "network_allowed": handle.spec.allow_network(),
                 })
             })
             .collect();
@@ -524,17 +544,33 @@ impl DebugSession {
             .sandboxes
             .iter()
             .filter(|entry| {
-                now.saturating_sub(entry.value().last_used_ms.load(Ordering::SeqCst)) > idle_ms
+                let handle = entry.value();
+                let ttl_ms = handle.spec.ttl_ms();
+                now.saturating_sub(handle.last_used_ms.load(Ordering::SeqCst)) > ttl_ms
             })
             .map(|entry| Arc::clone(entry.value()))
             .collect();
         for handle in stale_sandboxes {
             let had_sandbox = {
                 let inner = handle.inner.lock().await;
-                inner.sandbox.is_some()
+                // A sandbox that is actively running a tool call is not idle;
+                // never reclaim it silently while an edit is in progress.
+                if matches!(
+                    inner.status,
+                    SandboxStatus::Running | SandboxStatus::Starting | SandboxStatus::Closing
+                ) {
+                    false
+                } else {
+                    inner.sandbox.is_some()
+                }
             };
             if had_sandbox {
-                self.close_sandbox_at(&handle, now).await;
+                let cleanup = self.close_sandbox_at(&handle, now).await;
+                let mut inner = handle.inner.lock().await;
+                if cleanup.as_ref().is_some_and(CleanupReport::ok) {
+                    inner.status = SandboxStatus::Expired;
+                }
+                drop(inner);
                 report.destroyed_sandboxes.push(handle.id.clone());
             }
         }
@@ -694,6 +730,8 @@ impl SandboxHandle {
             "mode": self.spec.mode,
             "label": self.spec.label,
             "created_at": self.created_at,
+            "ttl_ms": self.spec.ttl_ms(),
+            "network_allowed": self.spec.allow_network(),
         })
     }
 }
