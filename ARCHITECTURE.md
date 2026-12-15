@@ -16,7 +16,7 @@ nvim-mcp 是一个基于 Rust 的 MCP (Model Context Protocol) 服务器，作�
 │                           nvim-mcp Server (Rust)                            │
 │  ┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐  │
 │  │   Static Tools      │  │   Hybrid Router     │  │  Dynamic Tools      │  │
-│  │   (32 tools)        │  │   (tool routing)    │  │  (Lua-discovered)   │  │
+│  │   (内置工具)         │  │   (tool routing)    │  │  (Lua-discovered)   │  │
 │  └─────────────────────┘  └─────────────────────┘  └─────────────────────┘  │
 │  ┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐  │
 │  │   Connection Mgr    │  │   Resources         │  │  Auto Discovery     │  │
@@ -474,3 +474,56 @@ cargo run -- --connect manual
 # 然后通过 get_targets 查看所有可用连接
 # 再调用 connect 连接特定目标
 ```
+
+---
+
+## 11. 诊断子系统（`src/server/debug/`）
+
+`debug_*` 入口用于查明哪条配置生效、插件为何异常，并在独立实例中复现故障。
+所有入口共用同一证据信封：`target`、`collected_at`、`data`、`warnings`、
+`page`。记录带 `source`（`observed` / `inferred` / `unknown`）和依据
+`basis`；Lua 探针先投影字段，Rust 再按每页 50 条、上限 200 条和 64 KiB
+截断整条记录。
+
+### KTD3 连接可共享，记录归会话
+
+- 连接表 `nvim_clients` 在所有服务会话间共享；追踪、快照、实验实例和
+  bisect 任务保存在每个会话私有的 `DebugSession` 中。
+- `server_for_http_session()` 为新 HTTP 会话新建记录表；同一会话的克隆和
+  恢复沿用原表。stdio 每次启动一个会话。
+- 每个连接 ID 有代次计数（`connection_generations`）。句柄记录创建时的
+  代次，同址重连后旧句柄失效。
+- 调试工具跨 await 只持有可克隆的客户端句柄（`Arc<dyn NeovimClientTrait>`）。
+
+### KTD4 追踪留在 Neovim，快照留在 Rust
+
+- 追踪是 Neovim 内的限时观察组和定时器，RPC 中断后由 Lua 到期自行清理。
+- 快照保存规范化后的数据于会话内存，源连接断开后仍可比较；空闲 15 分钟
+  过期，每会话合计 16 MiB，超额拒绝。
+- 配对键为规范文件路径、作用域和定义标识；重复项按多重集处理；未命名
+  缓冲区与被截断的分区归入 `uncomparable`，不报告虚假删除。
+
+### KTD5 实验由 Rust 持有子进程
+
+- 每个实验实例使用私有目录（工作目录、XDG 目录、RPC 套接字），不进入
+  普通连接发现。
+- 可执行文件固定为 `nvim`；清除继承的 `NVIM`、`NVIM_LISTEN_ADDRESS`、
+  `NVIM_APPNAME`；设置 `NVIM_MCP_DISABLE=1`，本项目插件不会在实验中启动
+  自己的 RPC 服务。
+- 只清理本服务创建的子进程和私有目录，不使用调用方传入的 PID 或路径。
+- `user_config`、`custom`、`bisect` 模式执行调用方提供的配置，需显式
+  `confirm_trusted`；复制输入时拒绝越界符号链接。
+
+### KTD6 只在实验进程插桩
+
+- 回调计时与 LuaJIT 采样通过 `--cmd luafile instrument.lua` 在配置加载前
+  安装，只存在于复现进程；生产实例只看现有信息。
+- 已有钩子冲突时跳过并报告。
+
+### 可信环境限制
+
+- 临时实例执行受信任配置，仍有当前用户的系统权限。复制的配置可能自行
+  下载、写绝对路径或注册自己的 MCP 服务，复制目录无法阻止这些副作用。
+- 既有任意 Lua 执行能力要求所有客户端可信；新增调试入口不改变这一点。
+- 不自动修改用户配置，不联网安装插件，不保留常驻全量日志；消息与 LSP
+  日志只在请求时返回。

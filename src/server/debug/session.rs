@@ -1,0 +1,704 @@
+//! Session-scoped ownership for debug resources (KTD3, KTD4).
+//!
+//! Connections are shared between sessions, but traces, snapshots, sandboxes
+//! and jobs are private to the session that created them. A server clone (for
+//! example an HTTP session that is resumed) keeps the same records; a new HTTP
+//! session gets a new table.
+//!
+//! Records refer to a connection through [`ConnectionRef`], which stores the
+//! connection generation. A handle made for an earlier connection to the same
+//! address stops resolving once that connection is replaced.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use rmcp::ErrorData as McpError;
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::bisect::BisectJob;
+use super::sandbox::{CleanupReport, Sandbox, SandboxSpec};
+use super::snapshot::Snapshot;
+
+/// Idle time after which a record is released.
+pub const IDLE_EXPIRY: Duration = Duration::from_secs(15 * 60);
+/// Total bytes of snapshots a session may hold.
+pub const SESSION_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Grace period after a trace duration before the handle is marked expired.
+const TRACE_GRACE: Duration = Duration::from_secs(30);
+
+/// Identifies one connection generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRef {
+    pub connection_id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceState {
+    Active,
+    Stopped,
+    Expired,
+    /// The target connection went away before the trace was stopped.
+    Detached,
+}
+
+impl TraceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceState::Active => "active",
+            TraceState::Stopped => "stopped",
+            TraceState::Expired => "expired",
+            TraceState::Detached => "detached",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TraceHandle {
+    pub id: String,
+    pub connection: ConnectionRef,
+    pub target: Option<String>,
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub capacity: usize,
+    pub events: Vec<String>,
+    pub state: TraceState,
+    /// Session clock value when the trace was started.
+    pub(crate) started_ms: u64,
+}
+
+impl TraceHandle {
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "trace_id": self.id,
+            "connection_id": self.connection.connection_id,
+            "generation": self.connection.generation,
+            "target": self.target,
+            "started_at": self.started_at,
+            "duration_ms": self.duration_ms,
+            "capacity": self.capacity,
+            "events": self.events,
+            "state": self.state.as_str(),
+        })
+    }
+}
+
+pub struct SandboxHandle {
+    pub id: String,
+    pub spec: SandboxSpec,
+    pub created_at: String,
+    pub last_used_ms: AtomicU64,
+    pub inner: AsyncMutex<SandboxInner>,
+}
+
+pub struct SandboxInner {
+    pub sandbox: Option<Sandbox>,
+    pub status: SandboxStatus,
+    pub cleanup: Option<CleanupReport>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxStatus {
+    Starting,
+    Ready,
+    Running,
+    Closing,
+    Closed,
+    CleanupFailed,
+}
+
+impl SandboxStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxStatus::Starting => "starting",
+            SandboxStatus::Ready => "ready",
+            SandboxStatus::Running => "running",
+            SandboxStatus::Closing => "closing",
+            SandboxStatus::Closed => "closed",
+            SandboxStatus::CleanupFailed => "cleanup_failed",
+        }
+    }
+}
+
+/// What a session reaper released.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReapReport {
+    pub expired_traces: Vec<String>,
+    pub removed_snapshots: Vec<String>,
+    pub destroyed_sandboxes: Vec<String>,
+    pub removed_jobs: Vec<String>,
+}
+
+impl ReapReport {
+    pub fn is_empty(&self) -> bool {
+        self.expired_traces.is_empty()
+            && self.removed_snapshots.is_empty()
+            && self.destroyed_sandboxes.is_empty()
+            && self.removed_jobs.is_empty()
+    }
+}
+
+pub struct DebugSession {
+    id: String,
+    epoch: Instant,
+    counter: AtomicU64,
+    snapshot_bytes: AtomicUsize,
+    traces: DashMap<String, TraceHandle>,
+    snapshots: DashMap<String, Arc<Snapshot>>,
+    sandboxes: DashMap<String, Arc<SandboxHandle>>,
+    jobs: DashMap<String, Arc<BisectJob>>,
+}
+
+impl std::fmt::Debug for DebugSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebugSession")
+            .field("id", &self.id)
+            .field("traces", &self.traces.len())
+            .field("snapshots", &self.snapshots.len())
+            .field("sandboxes", &self.sandboxes.len())
+            .field("jobs", &self.jobs.len())
+            .finish()
+    }
+}
+
+impl DebugSession {
+    /// Create a session with an empty record table.
+    pub fn new() -> Arc<Self> {
+        static INSTANCE: AtomicU64 = AtomicU64::new(0);
+        let seed = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default(),
+            INSTANCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let id = crate::server::core::b3sum(&seed)[..8].to_string();
+
+        let session = Arc::new(Self {
+            id,
+            epoch: Instant::now(),
+            counter: AtomicU64::new(0),
+            snapshot_bytes: AtomicUsize::new(0),
+            traces: DashMap::new(),
+            snapshots: DashMap::new(),
+            sandboxes: DashMap::new(),
+            jobs: DashMap::new(),
+        });
+
+        // The reaper only keeps a weak reference, so it ends with the session.
+        // Without a runtime (plain unit tests) records are reaped lazily.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&session);
+            handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(session) = weak.upgrade() else {
+                        break;
+                    };
+                    session.reap_idle().await;
+                }
+            });
+        }
+
+        session
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn next_id(&self, prefix: &str) -> String {
+        format!(
+            "{prefix}-{:04}",
+            self.counter.fetch_add(1, Ordering::Relaxed) + 1
+        )
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Milliseconds since the session was created; the session's clock for
+    /// idle accounting.
+    pub fn now_ms(&self) -> u64 {
+        self.elapsed_ms()
+    }
+
+    // ----- traces -----
+
+    pub fn insert_trace(&self, handle: TraceHandle) {
+        self.traces.insert(handle.id.clone(), handle);
+    }
+
+    /// Read a copy of a trace handle, so callers never hold the table across
+    /// an await point.
+    pub fn trace(&self, trace_id: &str) -> Option<TraceHandle> {
+        self.traces.get(trace_id).map(|entry| entry.value().clone())
+    }
+
+    /// Change the state of a trace. Returns false when the trace is unknown.
+    pub fn set_trace_state(&self, trace_id: &str, state: TraceState) -> bool {
+        match self.traces.get_mut(trace_id) {
+            Some(mut handle) => {
+                handle.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove_trace(&self, trace_id: &str) -> bool {
+        self.traces.remove(trace_id).is_some()
+    }
+
+    pub fn list_traces(&self) -> Vec<serde_json::Value> {
+        self.traces
+            .iter()
+            .map(|entry| entry.value().describe())
+            .collect()
+    }
+
+    /// Mark every active trace of a connection as detached. The Lua side
+    /// removes its observers when the trace expires.
+    pub fn detach_traces(&self, connection_id: &str) -> Vec<String> {
+        let mut detached = Vec::new();
+        for mut entry in self.traces.iter_mut() {
+            if entry.connection.connection_id == connection_id && entry.state == TraceState::Active
+            {
+                entry.state = TraceState::Detached;
+                detached.push(entry.id.clone());
+            }
+        }
+        detached
+    }
+
+    // ----- snapshots -----
+
+    /// Bytes currently held by snapshots.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.snapshot_bytes.load(Ordering::SeqCst)
+    }
+
+    /// Reserve budget for a snapshot. Fails when the session budget is exceeded.
+    pub fn reserve_snapshot_bytes(&self, bytes: usize) -> Result<(), McpError> {
+        let mut current = self.snapshot_bytes.load(Ordering::SeqCst);
+        loop {
+            if current + bytes > SESSION_BUDGET_BYTES {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "session snapshot budget exceeded: {current} of {SESSION_BUDGET_BYTES} bytes in use, {bytes} more requested"
+                    ),
+                    Some(serde_json::json!({
+                        "error_type": "snapshot_budget_exceeded",
+                        "in_use_bytes": current,
+                        "budget_bytes": SESSION_BUDGET_BYTES,
+                    })),
+                ));
+            }
+            match self.snapshot_bytes.compare_exchange(
+                current,
+                current + bytes,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Store a snapshot, reserving its bytes first. A snapshot that does not
+    /// fit the session budget is refused and not stored, so the byte counter
+    /// always matches the stored snapshots.
+    pub fn insert_snapshot(&self, snapshot: Arc<Snapshot>) -> Result<(), McpError> {
+        self.reserve_snapshot_bytes(snapshot.bytes)?;
+        self.snapshots.insert(snapshot.id.clone(), snapshot);
+        Ok(())
+    }
+
+    pub fn snapshot(&self, snapshot_id: &str) -> Option<Arc<Snapshot>> {
+        self.snapshots
+            .get(snapshot_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn list_snapshots(&self) -> Vec<serde_json::Value> {
+        let mut list: Vec<_> = self
+            .snapshots
+            .iter()
+            .map(|entry| entry.value().describe())
+            .collect();
+        list.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        list
+    }
+
+    /// Delete a snapshot. Deleting twice is a no-op and reports false.
+    pub fn delete_snapshot(&self, snapshot_id: &str) -> bool {
+        match self.snapshots.remove(snapshot_id) {
+            Some((_, snapshot)) => {
+                self.snapshot_bytes
+                    .fetch_sub(snapshot.bytes, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // ----- sandboxes -----
+
+    pub fn insert_sandbox(&self, handle: Arc<SandboxHandle>) {
+        self.sandboxes.insert(handle.id.clone(), handle);
+    }
+
+    pub fn sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
+        self.sandboxes
+            .get(experiment_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn remove_sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
+        self.sandboxes
+            .remove(experiment_id)
+            .map(|(_, handle)| handle)
+    }
+
+    pub fn list_sandboxes(&self) -> Vec<serde_json::Value> {
+        let mut list: Vec<_> = self
+            .sandboxes
+            .iter()
+            .map(|entry| {
+                let handle = entry.value();
+                let status = handle
+                    .inner
+                    .try_lock()
+                    .map(|inner| inner.status)
+                    .unwrap_or(SandboxStatus::Running);
+                serde_json::json!({
+                    "experiment_id": handle.id,
+                    "mode": handle.spec.mode,
+                    "label": handle.spec.label,
+                    "created_at": handle.created_at,
+                    "status": status.as_str(),
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a["experiment_id"]
+                .as_str()
+                .cmp(&b["experiment_id"].as_str())
+        });
+        list
+    }
+
+    // ----- jobs -----
+
+    pub fn insert_job(&self, job: Arc<BisectJob>) {
+        self.jobs.insert(job.id.clone(), job);
+    }
+
+    pub fn job(&self, job_id: &str) -> Option<Arc<BisectJob>> {
+        self.jobs.get(job_id).map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn remove_job(&self, job_id: &str) -> bool {
+        self.jobs.remove(job_id).is_some()
+    }
+
+    // ----- expiry -----
+
+    /// Release records that have been idle for too long. Running it twice in
+    /// a row releases nothing the second time.
+    pub async fn reap_idle(&self) -> ReapReport {
+        self.reap_at(self.elapsed_ms()).await
+    }
+
+    /// Release records that are idle at session clock value `now`.
+    pub async fn reap_at(&self, now: u64) -> ReapReport {
+        let idle_ms = IDLE_EXPIRY.as_millis() as u64;
+        let mut report = ReapReport::default();
+
+        for mut entry in self.traces.iter_mut() {
+            if entry.state == TraceState::Active
+                && now > entry.started_ms + entry.duration_ms + TRACE_GRACE.as_millis() as u64
+            {
+                entry.state = TraceState::Expired;
+                report.expired_traces.push(entry.id.clone());
+            }
+        }
+
+        let stale_snapshots: Vec<String> = self
+            .snapshots
+            .iter()
+            .filter(|entry| now.saturating_sub(entry.value().last_used_ms()) > idle_ms)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for id in stale_snapshots {
+            if self.delete_snapshot(&id) {
+                report.removed_snapshots.push(id);
+            }
+        }
+
+        let stale_sandboxes: Vec<Arc<SandboxHandle>> = self
+            .sandboxes
+            .iter()
+            .filter(|entry| {
+                now.saturating_sub(entry.value().last_used_ms.load(Ordering::SeqCst)) > idle_ms
+            })
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for handle in stale_sandboxes {
+            let mut inner = handle.inner.lock().await;
+            if inner.sandbox.is_some() {
+                inner.status = SandboxStatus::Closing;
+                let cleanup = match inner.sandbox.as_mut() {
+                    Some(sandbox) => sandbox.destroy().await,
+                    None => CleanupReport::default(),
+                };
+                inner.sandbox = None;
+                inner.status = if cleanup.ok() {
+                    SandboxStatus::Closed
+                } else {
+                    SandboxStatus::CleanupFailed
+                };
+                inner.cleanup = Some(cleanup);
+                report.destroyed_sandboxes.push(handle.id.clone());
+            }
+        }
+
+        let stale_jobs: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|entry| {
+                entry.value().is_finished()
+                    && now.saturating_sub(entry.value().last_used_ms()) > idle_ms
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        for id in stale_jobs {
+            if self.remove_job(&id) {
+                report.removed_jobs.push(id);
+            }
+        }
+
+        report
+    }
+
+    /// Release everything. Used when a session is torn down explicitly.
+    pub async fn shutdown(&self) -> ReapReport {
+        let mut report = ReapReport::default();
+
+        for entry in self.traces.iter() {
+            report.expired_traces.push(entry.key().clone());
+        }
+        self.traces.clear();
+
+        let snapshot_ids: Vec<String> = self.snapshots.iter().map(|e| e.key().clone()).collect();
+        for id in snapshot_ids {
+            if self.delete_snapshot(&id) {
+                report.removed_snapshots.push(id);
+            }
+        }
+
+        let sandboxes: Vec<Arc<SandboxHandle>> = self
+            .sandboxes
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for handle in sandboxes {
+            let mut inner = handle.inner.lock().await;
+            if let Some(mut sandbox) = inner.sandbox.take() {
+                inner.status = SandboxStatus::Closing;
+                let cleanup = sandbox.destroy().await;
+                inner.status = if cleanup.ok() {
+                    SandboxStatus::Closed
+                } else {
+                    SandboxStatus::CleanupFailed
+                };
+                inner.cleanup = Some(cleanup);
+                report.destroyed_sandboxes.push(handle.id.clone());
+            }
+        }
+
+        let job_ids: Vec<String> = self.jobs.iter().map(|e| e.key().clone()).collect();
+        for id in job_ids {
+            if self.remove_job(&id) {
+                report.removed_jobs.push(id);
+            }
+        }
+
+        report
+    }
+}
+
+impl SandboxHandle {
+    pub fn new(
+        id: String,
+        spec: SandboxSpec,
+        sandbox: Sandbox,
+        created_at: String,
+        now_ms: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            spec,
+            created_at,
+            last_used_ms: AtomicU64::new(now_ms),
+            inner: AsyncMutex::new(SandboxInner {
+                sandbox: Some(sandbox),
+                status: SandboxStatus::Ready,
+                cleanup: None,
+                last_error: None,
+            }),
+        })
+    }
+
+    pub fn touch(&self, now_ms: u64) {
+        self.last_used_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "experiment_id": self.id,
+            "mode": self.spec.mode,
+            "label": self.spec.label,
+            "created_at": self.created_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::debug::snapshot::{Section, Snapshot};
+
+    fn snapshot(id: &str, bytes: usize, last_used_ms: u64) -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            id: id.to_string(),
+            label: None,
+            connection: ConnectionRef {
+                connection_id: "conn".to_string(),
+                generation: 1,
+            },
+            target: None,
+            collected_at: "2026-12-14T00:00:00Z".to_string(),
+            sections: std::collections::BTreeMap::from([(
+                "options".to_string(),
+                Section::default(),
+            )]),
+            bytes,
+            last_used: AtomicU64::new(last_used_ms),
+        })
+    }
+
+    #[test]
+    fn test_new_session_has_private_empty_tables() {
+        let a = DebugSession::new();
+        let b = DebugSession::new();
+        assert_ne!(a.id(), b.id());
+        assert!(a.list_snapshots().is_empty());
+        assert!(b.list_traces().is_empty());
+        assert_eq!(a.next_id("trace"), "trace-0001");
+        assert_eq!(a.next_id("trace"), "trace-0002");
+        assert_eq!(b.next_id("trace"), "trace-0001");
+    }
+
+    #[test]
+    fn test_snapshot_budget_is_enforced_and_released() {
+        let session = DebugSession::new();
+        session
+            .insert_snapshot(snapshot("s1", SESSION_BUDGET_BYTES - 10, 0))
+            .unwrap();
+        assert_eq!(session.snapshot_bytes(), SESSION_BUDGET_BYTES - 10);
+        // The next snapshot does not fit and must not be stored.
+        assert!(session.insert_snapshot(snapshot("s2", 11, 0)).is_err());
+        assert!(session.snapshot("s2").is_none());
+        assert_eq!(session.snapshot_bytes(), SESSION_BUDGET_BYTES - 10);
+        assert!(session.delete_snapshot("s1"));
+        assert!(!session.delete_snapshot("s1"));
+        assert_eq!(session.snapshot_bytes(), 0);
+        session
+            .insert_snapshot(snapshot("s3", SESSION_BUDGET_BYTES, 0))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_detach_traces_only_touches_active_traces_of_the_connection() {
+        let session = DebugSession::new();
+        let make = |id: &str, connection: &str, state| TraceHandle {
+            id: id.to_string(),
+            connection: ConnectionRef {
+                connection_id: connection.to_string(),
+                generation: 1,
+            },
+            target: None,
+            started_at: "now".to_string(),
+            duration_ms: 1000,
+            capacity: 10,
+            events: vec!["BufWritePre".to_string()],
+            state,
+            started_ms: 0,
+        };
+        session.insert_trace(make("t1", "a", TraceState::Active));
+        session.insert_trace(make("t2", "a", TraceState::Stopped));
+        session.insert_trace(make("t3", "b", TraceState::Active));
+
+        let detached = session.detach_traces("a");
+        assert_eq!(detached, vec!["t1".to_string()]);
+        assert_eq!(session.trace("t1").unwrap().state, TraceState::Detached);
+        assert_eq!(session.trace("t2").unwrap().state, TraceState::Stopped);
+        assert_eq!(session.trace("t3").unwrap().state, TraceState::Active);
+        assert!(session.detach_traces("a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reap_idle_is_idempotent() {
+        let session = DebugSession::new();
+        let idle_ms = IDLE_EXPIRY.as_millis() as u64;
+        session.insert_snapshot(snapshot("old", 10, 0)).unwrap();
+        session
+            .insert_snapshot(snapshot("new", 10, idle_ms))
+            .unwrap();
+
+        let first = session.reap_at(idle_ms + 1).await;
+        assert_eq!(first.removed_snapshots, vec!["old".to_string()]);
+        let second = session.reap_at(idle_ms + 1).await;
+        assert!(second.is_empty());
+        assert!(session.snapshot("new").is_some());
+        assert_eq!(session.snapshot_bytes(), 10);
+
+        let shutdown = session.shutdown().await;
+        assert_eq!(shutdown.removed_snapshots, vec!["new".to_string()]);
+        assert_eq!(session.snapshot_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_trace_expiry_marks_instead_of_removing() {
+        let session = DebugSession::new();
+        session.insert_trace(TraceHandle {
+            id: "t".to_string(),
+            connection: ConnectionRef {
+                connection_id: "a".to_string(),
+                generation: 1,
+            },
+            target: None,
+            started_at: "now".to_string(),
+            duration_ms: 1_000,
+            capacity: 10,
+            events: vec![],
+            state: TraceState::Active,
+            started_ms: 0,
+        });
+        // Still inside its duration plus the grace period.
+        assert!(session.reap_at(30_000).await.expired_traces.is_empty());
+        let report = session.reap_at(60_000).await;
+        assert_eq!(report.expired_traces, vec!["t".to_string()]);
+        assert_eq!(session.trace("t").unwrap().state, TraceState::Expired);
+        // A second pass has nothing left to expire.
+        assert!(session.reap_at(60_000).await.expired_traces.is_empty());
+    }
+}

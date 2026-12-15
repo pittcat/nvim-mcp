@@ -96,7 +96,7 @@ impl DynamicTool for LuaToolConfig {
 
     async fn call(
         &self,
-        client: dashmap::mapref::one::Ref<'_, String, Box<dyn NeovimClientTrait + Send>>,
+        client: crate::server::core::SharedNeovimClient,
         arguments: serde_json::Value,
     ) -> Result<CallToolResult, McpError> {
         let code = &format!(
@@ -397,6 +397,28 @@ mod tests {
         // Invalid parameters
         let invalid_params = json!({"age": 25});
         assert!(validator.validate(&invalid_params).is_err());
+    }
+
+    #[test]
+    fn test_convert_nvim_value_rejects_unrepresentable_values() {
+        // A key that is not a string has no JSON object form.
+        let map = rmpv::Value::Map(vec![(
+            rmpv::Value::Integer(1.into()),
+            rmpv::Value::from("x"),
+        )]);
+        assert!(convert_nvim_value_to_json(map).is_err());
+
+        // Binary and extension values have no JSON form either.
+        assert!(convert_nvim_value_to_json(rmpv::Value::Binary(vec![1, 2])).is_err());
+        assert!(convert_nvim_value_to_json(rmpv::Value::Ext(1, vec![1])).is_err());
+
+        // A string that is not valid UTF-8 cannot be represented losslessly.
+        // The decoder is what produces such a value: a one-byte msgpack
+        // string holding 0xFF.
+        let mut bytes: &[u8] = &[0xa1, 0xff];
+        let invalid = rmpv::decode::read_value(&mut bytes).unwrap();
+        assert!(matches!(invalid, rmpv::Value::String(_)));
+        assert!(convert_nvim_value_to_json(invalid).is_err());
     }
 
     #[test]

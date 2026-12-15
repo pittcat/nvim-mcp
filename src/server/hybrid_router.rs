@@ -10,10 +10,7 @@ use rmcp::{
 };
 use tracing::{debug, instrument};
 
-use crate::{
-    logging::request_context_id,
-    neovim::NeovimClientTrait,
-};
+use crate::logging::request_context_id;
 
 use super::core::NeovimMcpServer;
 
@@ -92,6 +89,7 @@ pub type ConnectionToolMap = DashMap<String, DynamicToolBox>;
 pub type DynamicToolsStorage = Arc<DashMap<String, ConnectionToolMap>>;
 
 /// Dynamic tool definition with async handler
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait DynamicTool: Send + Sync {
     fn name(&self) -> &str;
@@ -101,7 +99,7 @@ pub trait DynamicTool: Send + Sync {
 
     async fn call(
         &self,
-        client: dashmap::mapref::one::Ref<'_, String, Box<dyn NeovimClientTrait + Send>>,
+        client: crate::server::core::SharedNeovimClient,
         arguments: serde_json::Value,
     ) -> Result<CallToolResult, McpError>;
 }
@@ -447,11 +445,38 @@ mod tests {
 
         async fn call(
             &self,
-            _client: dashmap::mapref::one::Ref<'_, String, Box<dyn NeovimClientTrait + Send>>,
+            _client: crate::server::core::SharedNeovimClient,
             _arguments: serde_json::Value,
         ) -> Result<CallToolResult, McpError> {
             Ok(CallToolResult::success(vec![]))
         }
+    }
+
+    #[test]
+    fn test_debug_prefixed_dynamic_tool_conflicts_with_static_router() {
+        let router = HybridToolRouter::new(
+            crate::server::tools::build_tool_router(),
+            std::collections::HashMap::new(),
+        );
+        let make = |name: &str| {
+            Box::new(MockDynamicTool {
+                name: name.to_string(),
+                description: "extension".to_string(),
+                schema: json!({ "type": "object", "properties": {} }),
+            }) as DynamicToolBox
+        };
+
+        // An extension without the prefix stays callable next to the new tools.
+        assert!(router.register_dynamic_tool("conn", make("trace")).is_ok());
+        assert!(router.has_tool("trace"));
+        assert!(router.has_tool("debug_trace"));
+
+        // The full name of a built-in entry point is refused.
+        let error = router
+            .register_dynamic_tool("conn", make("debug_trace"))
+            .unwrap_err();
+        assert!(error.message.contains("conflicts with static tool"));
+        assert!(router.has_tool("debug_trace"));
     }
 
     #[test]

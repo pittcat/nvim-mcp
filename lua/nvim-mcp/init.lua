@@ -118,6 +118,12 @@ function M.setup(opts)
         end
     end
 
+    -- Experiments started by nvim-mcp set NVIM_MCP_DISABLE so they never join
+    -- normal connection discovery.
+    if vim.env.NVIM_MCP_DISABLE == "1" then
+        return
+    end
+
     -- PRESERVE: Existing RPC server setup
     local pipe_path = generate_pipe_path()
     -- vim.notify("Using pipe path: " .. pipe_path, vim.log.levels.INFO)

@@ -541,7 +541,7 @@ async fn test_cursor_position_tool() -> Result<(), Box<dyn std::error::Error>> {
 // =============================================================================
 
 /// Helper to send an HTTP POST request to the MCP server
-async fn http_post(
+pub(crate) async fn http_post(
     client: &reqwest::Client,
     url: &str,
     body: String,
@@ -573,7 +573,7 @@ async fn http_get_sse(
 }
 
 /// Parse SSE response body into events
-fn parse_sse_events(body: &str) -> Vec<String> {
+pub(crate) fn parse_sse_events(body: &str) -> Vec<String> {
     body.split("\n\n")
         .filter(|e| !e.is_empty())
         .map(|e| e.to_string())
@@ -581,7 +581,7 @@ fn parse_sse_events(body: &str) -> Vec<String> {
 }
 
 /// Setup HTTP server with a test Neovim instance
-async fn setup_http_server_with_nvim(
+pub(crate) async fn setup_http_server_with_nvim(
     port: u16,
 ) -> Result<
     (
@@ -613,9 +613,7 @@ async fn setup_http_server_with_nvim(
     let connection_id = server.generate_shorter_connection_id(&ipc_path);
     let mut client = crate::neovim::NeovimClient::default();
     client.connect_path(&ipc_path).await?;
-    server
-        .nvim_clients
-        .insert(connection_id.clone(), Box::new(client));
+    server.install_client(&connection_id, std::sync::Arc::new(client));
 
     // Start HTTP server with configured session manager for multi-client stability
     let addr = format!("127.0.0.1:{}", port);
@@ -1457,7 +1455,8 @@ async fn test_http_closed_channel_resume_returns_recoverable_error()
         .expect("Should have session ID");
 
     // Send initialized notification
-    let initialized_request = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string();
+    let initialized_request =
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string();
     let response_init = client
         .post(&mcp_url)
         .header("Content-Type", "application/json")
@@ -1479,7 +1478,8 @@ async fn test_http_closed_channel_resume_returns_recoverable_error()
         "id": 2,
         "method": "tools/list",
         "params": {}
-    }).to_string();
+    })
+    .to_string();
 
     let response = client
         .post(&mcp_url)
@@ -1510,13 +1510,19 @@ async fn test_http_closed_channel_resume_returns_recoverable_error()
 
         // Check that the error message suggests re-initializing or creating a new session
         assert!(
-            body.contains("error") || body.contains("session") || body.contains("initialize") || body.contains("reconnect"),
+            body.contains("error")
+                || body.contains("session")
+                || body.contains("initialize")
+                || body.contains("reconnect"),
             "Response should contain error information or session guidance: {}",
             body
         );
     }
 
-    info!("Closed-channel resume test completed successfully - got status {} instead of 500", status);
+    info!(
+        "Closed-channel resume test completed successfully - got status {} instead of 500",
+        status
+    );
 
     Ok(())
 }

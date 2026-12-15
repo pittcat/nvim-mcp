@@ -10,6 +10,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### New Features
+
+- **Configuration and Plugin Diagnostics**: Added `debug_*` tools for finding
+  out which configuration is in effect and why a plugin misbehaves: read-only
+  probes (environment, messages, keymaps, options, autocommands, commands,
+  runtime paths, plugins, LSP, treesitter, highlights), time-limited event
+  traces, in-memory configuration snapshots with diffs, and isolated
+  experiment instances for replay, health checks, profiling and plugin
+  bisection. Every answer labels its evidence as observed, inferred or
+  unknown and is bounded in size.
+- **`exec_lua` Options**: Added an optional `format` (`debug` or `json`) and
+  `timeout_ms`. The default result format is unchanged.
+
 ## v0.7.2 - 2025-12-03
 
 ### Fixed

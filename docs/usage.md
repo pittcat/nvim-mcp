@@ -316,3 +316,35 @@ In multi-client HTTP mode, sessions may occasionally need to be recovered:
 | Port already in use | Another instance running | Kill existing process or use different port with `--http-port` |
 | HTTP 401 Unauthorized on resume | Session expired or server restarted | Re-initialize MCP session; connections will need to be re-established |
 | `connect_tcp` rejects path | Unix socket path passed to `connect_tcp` | Use `connect` tool for Unix sockets, `connect_tcp` for TCP addresses only |
+
+## Diagnostics Workflows
+
+The `debug_*` tools (see [Tools Reference](tools.md#diagnostics)) cover three
+common investigations without writing Lua by hand.
+
+### A key mapping does nothing
+
+1. `debug_get_environment` confirms the target process and buffer.
+2. `debug_inspect_keymap` with the mode and key shows the effective mapping
+   and every global and buffer-local definition.
+3. `debug_inspect_lsp` for the same buffer states whether a client is
+   attached and whether it supports `definition`.
+
+### A save runs something twice
+
+1. `debug_inspect_autocmd` for `BufWritePre` lists the registrations.
+2. `debug_trace` with `action: start` and `events: ["BufWritePre"]`, one
+   save, then `action: get`: the trace shows how many events fired, not how
+   many callbacks are registered.
+3. To count callback invocations, create an experiment with `debug_sandbox`
+   and run `debug_profile` with `measures: ["callbacks"]`.
+
+### Two plugins only fail together
+
+1. `debug_inspect_plugin` confirms that both plugins load.
+2. `debug_sandbox` with `action: create`, `mode: bisect` and the plugin
+   list, then `debug_bisect_plugins` with `action: start` and an `assert`
+   step that describes the failure.
+3. Poll with `action: status`: the result is a verified local minimum with
+   the single-plugin results and the trial log, or an explicit reason why it
+   is undecided.

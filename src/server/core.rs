@@ -9,25 +9,44 @@ use crate::{
     logging::{preview_text, request_context_id},
     neovim::{NeovimClientTrait, NeovimError},
     server::{
+        debug::session::DebugSession,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
     },
 };
 
+/// A Neovim client handle that can be cloned and held across await points
+/// without borrowing the connection table.
+pub type SharedNeovimClient = Arc<dyn NeovimClientTrait + Send + Sync>;
+
 impl From<NeovimError> for McpError {
     fn from(err: NeovimError) -> Self {
+        let kind = err.kind();
+        let data = Some(serde_json::json!({ "error_type": kind }));
+        // The message keeps the error kind as a prefix ("Timeout: ...",
+        // "Conversion error: ..."), while the payload carries it as a field.
+        let message = err.to_string();
         match err {
-            NeovimError::Connection(msg) => McpError::invalid_request(msg, None),
-            NeovimError::Api(msg) => McpError::internal_error(msg, None),
+            NeovimError::Connection(_) => McpError::invalid_request(message, data),
+            NeovimError::Api(_) | NeovimError::Timeout(_) | NeovimError::Conversion(_) => {
+                McpError::internal_error(message, data)
+            }
         }
     }
 }
 
 #[derive(Clone)]
 pub struct NeovimMcpServer {
-    pub nvim_clients: Arc<DashMap<String, Box<dyn NeovimClientTrait + Send>>>,
+    pub nvim_clients: Arc<DashMap<String, SharedNeovimClient>>,
     pub hybrid_router: HybridToolRouter,
     pub connect_mode: Option<String>,
+    /// Generation counter per connection ID. It increases every time a client
+    /// is installed under an ID, so handles created for an earlier connection
+    /// to the same address can be told apart from the current one.
+    pub connection_generations: Arc<DashMap<String, u64>>,
+    /// Debug records (traces, snapshots, sandboxes) private to this service
+    /// session. Clones of the server share them; HTTP sessions get their own.
+    pub debug_session: Arc<DebugSession>,
 }
 
 impl NeovimMcpServer {
@@ -43,7 +62,27 @@ impl NeovimMcpServer {
             nvim_clients: Arc::new(DashMap::new()),
             hybrid_router: HybridToolRouter::new(static_router, static_tool_descriptions),
             connect_mode,
+            connection_generations: Arc::new(DashMap::new()),
+            debug_session: DebugSession::new(),
         }
+    }
+
+    /// Current generation of a connection ID, or `None` when the ID is unknown.
+    pub fn connection_generation(&self, connection_id: &str) -> Option<u64> {
+        self.connection_generations
+            .get(connection_id)
+            .map(|entry| *entry.value())
+    }
+
+    /// Install a client under `connection_id` and start a new generation.
+    pub fn install_client(&self, connection_id: &str, client: SharedNeovimClient) -> u64 {
+        self.nvim_clients.insert(connection_id.to_string(), client);
+        let mut generation = self
+            .connection_generations
+            .entry(connection_id.to_string())
+            .or_insert(0);
+        *generation += 1;
+        *generation
     }
 
     pub fn router(&self) -> &HybridToolRouter {
@@ -80,26 +119,24 @@ impl NeovimMcpServer {
     }
 
     /// Get connection by ID with proper error handling and stale connection detection
-    pub fn get_connection(
-        &'_ self,
-        connection_id: &str,
-    ) -> Result<dashmap::mapref::one::Ref<'_, String, Box<dyn NeovimClientTrait + Send>>, McpError>
-    {
+    pub fn get_connection(&self, connection_id: &str) -> Result<SharedNeovimClient, McpError> {
         match self.nvim_clients.get(connection_id) {
-            Some(connection) => {
+            Some(entry) => {
+                let client: SharedNeovimClient = Arc::clone(entry.value());
                 // Check if connection is still alive
-                if !connection.is_alive() {
+                if !client.is_alive() {
                     // Connection is stale - remove it from registry
                     warn!(
                         context_id = connection_id,
                         "Stale connection detected, removing"
                     );
                     // Remove the stale connection
-                    let target = connection
+                    let target = client
                         .target()
                         .map(|t| preview_text(&t, 80))
                         .unwrap_or_else(|| "Unknown".to_string());
-                    drop(connection); // Release the ref before removing
+                    // Release the read guard before taking the write lock.
+                    drop(entry);
                     self.nvim_clients.remove(connection_id);
                     return Err(McpError::invalid_request(
                         format!(
@@ -115,8 +152,11 @@ impl NeovimMcpServer {
                     ));
                 }
 
-                debug!(context_id = connection_id, "Connection found: {}", connection_id);
-                Ok(connection)
+                debug!(
+                    context_id = connection_id,
+                    "Connection found: {}", connection_id
+                );
+                Ok(client)
             }
             None => {
                 warn!(context_id = connection_id, "Connection not found");
@@ -198,14 +238,18 @@ impl NeovimMcpServer {
         Ok(())
     }
 
+    /// Server instance for a new HTTP session. Connections stay shared, while
+    /// debug records are private to the new session.
     pub fn server_for_http_session(&self) -> Self {
-        self.clone()
+        let mut server = self.clone();
+        server.debug_session = DebugSession::new();
+        server
     }
 
     pub(crate) async fn setup_new_client(
         &self,
         connection_id: &String,
-        client: Box<dyn NeovimClientTrait + Send + Sync>,
+        client: SharedNeovimClient,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         let context_id = request_context_id(ctx, "setup_client");
@@ -226,7 +270,7 @@ impl NeovimMcpServer {
             should_notify = true;
         }
 
-        self.nvim_clients.insert(connection_id.clone(), client);
+        self.install_client(connection_id, client);
 
         if should_notify {
             ctx.peer
@@ -401,9 +445,11 @@ pub async fn auto_connect_single_target(
     let connection_id = server.generate_shorter_connection_id(target);
 
     // Check if already connected (connection replacement logic)
-    if let Some(mut old_client) = server.nvim_clients.get_mut(&connection_id) {
+    if let Some(old_client) = server.nvim_clients.get(&connection_id) {
+        let old_client: SharedNeovimClient = Arc::clone(old_client.value());
         if let Some(existing_target) = old_client.target()
             && existing_target == target
+            && old_client.is_alive()
         {
             debug!("Already connected to {target} with ID {connection_id}");
             return Ok(connection_id); // Already connected to same target
@@ -417,9 +463,7 @@ pub async fn auto_connect_single_target(
     let mut client = crate::neovim::NeovimClient::default();
     client.connect_path(target).await?;
 
-    server
-        .nvim_clients
-        .insert(connection_id.clone(), Box::new(client));
+    server.install_client(&connection_id, Arc::new(client));
     debug!("Successfully connected to {target} with ID {connection_id}");
     Ok(connection_id)
 }
@@ -492,7 +536,7 @@ mod tests {
             true // Stub is always alive
         }
 
-        async fn disconnect(&mut self) -> Result<String, NeovimError> {
+        async fn disconnect(&self) -> Result<String, NeovimError> {
             Ok("disconnected".to_string())
         }
 
@@ -501,6 +545,23 @@ mod tests {
         }
 
         async fn execute_lua(&self, _code: &str) -> Result<Value, NeovimError> {
+            Ok(Value::Nil)
+        }
+
+        async fn execute_lua_with_args(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+        ) -> Result<Value, NeovimError> {
+            Ok(Value::Nil)
+        }
+
+        async fn execute_lua_bounded(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+            _timeout: std::time::Duration,
+        ) -> Result<Value, NeovimError> {
             Ok(Value::Nil)
         }
 
@@ -553,7 +614,7 @@ mod tests {
             false // Always returns false to simulate dead connection
         }
 
-        async fn disconnect(&mut self) -> Result<String, NeovimError> {
+        async fn disconnect(&self) -> Result<String, NeovimError> {
             Ok("disconnected".to_string())
         }
 
@@ -562,6 +623,23 @@ mod tests {
         }
 
         async fn execute_lua(&self, _code: &str) -> Result<Value, NeovimError> {
+            Err(NeovimError::Connection("Dead connection".to_string()))
+        }
+
+        async fn execute_lua_with_args(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+        ) -> Result<Value, NeovimError> {
+            Err(NeovimError::Connection("Dead connection".to_string()))
+        }
+
+        async fn execute_lua_bounded(
+            &self,
+            _code: &str,
+            _args: Vec<Value>,
+            _timeout: std::time::Duration,
+        ) -> Result<Value, NeovimError> {
             Err(NeovimError::Connection("Dead connection".to_string()))
         }
 
@@ -600,7 +678,7 @@ mod tests {
         let server = NeovimMcpServer::with_connect_mode(Some("auto".to_string()));
         server.nvim_clients.insert(
             "abc1234".to_string(),
-            Box::new(StubClient {
+            Arc::new(StubClient {
                 target: "/tmp/project.sock".to_string(),
             }),
         );
@@ -620,7 +698,7 @@ mod tests {
         // Insert a dead connection
         server.nvim_clients.insert(
             dead_connection_id.to_string(),
-            Box::new(DeadStubClient {
+            Arc::new(DeadStubClient {
                 target: "/tmp/dead.sock".to_string(),
             }),
         );
@@ -758,7 +836,7 @@ mod tests {
                 false // Simulate dead connection
             }
 
-            async fn disconnect(&mut self) -> Result<String, NeovimError> {
+            async fn disconnect(&self) -> Result<String, NeovimError> {
                 Ok(self.target_str.clone())
             }
 
@@ -767,6 +845,23 @@ mod tests {
             }
 
             async fn execute_lua(&self, _code: &str) -> Result<Value, NeovimError> {
+                Err(NeovimError::Connection("Connection dead".to_string()))
+            }
+
+            async fn execute_lua_with_args(
+                &self,
+                _code: &str,
+                _args: Vec<Value>,
+            ) -> Result<Value, NeovimError> {
+                Err(NeovimError::Connection("Connection dead".to_string()))
+            }
+
+            async fn execute_lua_bounded(
+                &self,
+                _code: &str,
+                _args: Vec<Value>,
+                _timeout: std::time::Duration,
+            ) -> Result<Value, NeovimError> {
                 Err(NeovimError::Connection("Connection dead".to_string()))
             }
 
@@ -802,7 +897,7 @@ mod tests {
         // Insert a dead connection
         server.nvim_clients.insert(
             connection_id.to_string(),
-            Box::new(DeadConnection {
+            Arc::new(DeadConnection {
                 target_str: "/tmp/dead.sock".to_string(),
             }),
         );

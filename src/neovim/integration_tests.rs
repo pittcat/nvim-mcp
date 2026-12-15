@@ -130,8 +130,7 @@ async fn test_error_handling() {
         "execute_lua should fail when not connected"
     );
 
-    let mut client_mut = client;
-    let result = client_mut.disconnect().await;
+    let result = client.disconnect().await;
     assert!(result.is_err(), "disconnect should fail when not connected");
 }
 
@@ -162,4 +161,118 @@ async fn test_connection_constraint() {
     assert!(result.is_ok(), "Failed to reconnect after disconnect");
 
     // Guard automatically cleans up when it goes out of scope
+}
+
+// =============================================================================
+// Bounded RPC and JSON results (U1)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_execute_lua_with_args_keeps_old_format_and_adds_json() {
+    use crate::server::lua_tools::convert_nvim_value_to_json;
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    // The same nested table through the old format and through JSON.
+    let code = "return { a = 1, b = { 'x', true }, c = { d = 2.5 } }";
+    let old = client.execute_lua(code).await.unwrap();
+    let new = client
+        .execute_lua_with_args(
+            "local p = vim.json.decode(...) return { a = 1, b = { 'x', true }, c = { d = 2.5 }, from_arg = p.v }",
+            vec![rmpv::Value::from(r#"{"v":"arg"}"#)],
+        )
+        .await
+        .unwrap();
+    let json = convert_nvim_value_to_json(new).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"a": 1, "b": ["x", true], "c": {"d": 2.5}, "from_arg": "arg"})
+    );
+    // The old callers still receive the Debug rendering of the RPC value.
+    let rendered = format!("{:?}", old);
+    assert!(rendered.starts_with("Map("), "{rendered}");
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_execute_lua_args_arrive_verbatim_and_errors_are_distinguishable() {
+    use crate::server::lua_tools::convert_nvim_value_to_json;
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    let arg = "line1\n\"quoted\" \\ backslash";
+    let echoed = client
+        .execute_lua_with_args("return ...", vec![rmpv::Value::from(arg)])
+        .await
+        .unwrap();
+    assert_eq!(echoed.as_str(), Some(arg));
+
+    // An empty return and a conversion failure are different outcomes.
+    let empty = client
+        .execute_lua_with_args("return", Vec::new())
+        .await
+        .unwrap();
+    assert!(empty.is_nil());
+    assert_eq!(
+        convert_nvim_value_to_json(empty).unwrap(),
+        serde_json::Value::Null
+    );
+
+    let bad = client
+        .execute_lua_with_args("return string.char(255)", Vec::new())
+        .await
+        .unwrap();
+    let error = convert_nvim_value_to_json(bad).unwrap_err();
+    assert!(
+        error.to_string().contains("Invalid UTF-8 string"),
+        "{error}"
+    );
+
+    let lua_error = client
+        .execute_lua_with_args("error('boom')", Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(lua_error, crate::neovim::NeovimError::Api(_)));
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_bounded_lua_timeout_does_not_leak_into_next_call() {
+    use std::time::Duration;
+
+    let ipc_a = generate_random_ipc_path();
+    let ipc_b = generate_random_ipc_path();
+    let (client_a, _guard_a) = setup_auto_connected_client_ipc(&ipc_a).await;
+    let (client_b, _guard_b) = setup_auto_connected_client_ipc(&ipc_b).await;
+
+    let slow = client_a
+        .execute_lua_bounded(
+            "vim.wait(600, function() return false end) return 'slow'",
+            Vec::new(),
+            Duration::from_millis(100),
+        )
+        .await;
+    assert!(
+        matches!(slow, Err(crate::neovim::NeovimError::Timeout(_))),
+        "{slow:?}"
+    );
+
+    // Another connection stays usable while the first call is still running.
+    let other = client_b.execute_lua("return 'other'").await.unwrap();
+    assert_eq!(other.as_str(), Some("other"));
+
+    // The late answer of the timed-out call is not delivered to the next call.
+    let next = client_a
+        .execute_lua_with_args("return ...", vec![rmpv::Value::from("next")])
+        .await
+        .unwrap();
+    assert_eq!(next.as_str(), Some("next"));
+    let again = client_a.execute_lua("return 'again'").await.unwrap();
+    assert_eq!(again.as_str(), Some("again"));
 }

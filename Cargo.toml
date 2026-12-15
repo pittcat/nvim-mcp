@@ -81,10 +81,12 @@ dashmap = "6.1"
 regex = "1.12"
 blake3 = "1.5"
 
+# Isolated experiment instances (private directories)
+tempfile = "3.24"
+
 [dev-dependencies]
 tracing-test = { version = "0.2", features = ["no-env-filter"] }
 rand = "0.10.0"
-tempfile = "3.24"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 [build-dependencies]

@@ -88,7 +88,7 @@ For detailed information, see:
 
 - **[Usage Guide](docs/usage.md)**: Detailed usage workflows, CLI options,
   and transport modes
-- **[Tools Reference](docs/tools.md)**: Complete reference for all 26 MCP tools
+- **[Tools Reference](docs/tools.md)**: Complete reference for the built-in MCP tools
 - **[Resources](docs/resources.md)**: MCP resources and URI schemes
 - **[Development](docs/development.md)**: Development setup, testing,
   and contributing

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rmcp::{
     ErrorData as McpError, RoleServer,
@@ -78,6 +79,15 @@ pub struct ExecuteLuaRequest {
     pub connection_id: String,
     /// Lua code to execute in Neovim
     pub code: String,
+    /// Result format: `debug` (default, the Debug rendering of the RPC value)
+    /// or `json`. JSON reports a type error for keys or binary values that
+    /// cannot be represented.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Give up waiting after this many milliseconds. A timeout does not mean
+    /// the code stopped; it is never retried automatically.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Navigate to a specific position in the current buffer or open a file at a specific position
@@ -167,7 +177,11 @@ impl NeovimMcpServer {
     #[instrument(skip(self))]
     pub async fn get_targets(&self) -> Result<CallToolResult, McpError> {
         let targets = find_get_all_targets();
-        tracing::debug!(context_id = "get_targets", "Found {} targets", targets.len());
+        tracing::debug!(
+            context_id = "get_targets",
+            "Found {} targets",
+            targets.len()
+        );
         if targets.is_empty() {
             return Err(McpError::invalid_request(
                 "No Neovim targets found".to_string(),
@@ -190,14 +204,14 @@ impl NeovimMcpServer {
         tracing::debug!(context_id = %context_id, "Connecting to: {}", preview_text(&path, 120));
 
         // If connection already exists, disconnect the old one first (ignoring errors)
-        if let Some(mut old_client) = self.nvim_clients.get_mut(&connection_id) {
+        if let Some(old_client) = self.nvim_clients.get(&connection_id) {
             let _ = old_client.disconnect().await;
         }
 
         let mut client = NeovimClient::default();
         client.connect_path(&path).await?;
 
-        self.setup_new_client(&connection_id, Box::new(client), &ctx)
+        self.setup_new_client(&connection_id, Arc::new(client), &ctx)
             .await?;
 
         tracing::debug!(context_id = %context_id, "Connected successfully");
@@ -243,14 +257,14 @@ impl NeovimMcpServer {
         }
 
         // If connection already exists, disconnect the old one first (ignoring errors)
-        if let Some(mut old_client) = self.nvim_clients.get_mut(&connection_id) {
+        if let Some(old_client) = self.nvim_clients.get(&connection_id) {
             let _ = old_client.disconnect().await;
         }
 
         let mut client = NeovimClient::default();
         client.connect_tcp(&address).await?;
 
-        self.setup_new_client(&connection_id, Box::new(client), &ctx)
+        self.setup_new_client(&connection_id, Arc::new(client), &ctx)
             .await?;
 
         tracing::debug!(context_id = %context_id, "TCP connection successful");
@@ -271,14 +285,31 @@ impl NeovimMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "disconnect");
         // Verify connection exists first
-        let target = {
+        let (client, target) = {
             let client = self.get_connection(&connection_id)?;
-            client.target().unwrap_or_else(|| "Unknown".to_string())
+            let target = client.target().unwrap_or_else(|| "Unknown".to_string());
+            (client, target)
         };
         tracing::debug!(context_id = %context_id, "Disconnecting from: {}", preview_text(&target, 120));
 
+        // Traces of this connection end with it; snapshots stay comparable.
+        for trace_id in self.debug_session.detach_traces(&connection_id) {
+            if let Err(e) = client
+                .execute_lua_bounded(
+                    crate::server::debug::LUA_TRACE,
+                    vec![rmpv::Value::from(
+                        serde_json::json!({ "op": "stop", "id": trace_id }).to_string(),
+                    )],
+                    crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+                )
+                .await
+            {
+                tracing::debug!(context_id = %context_id, "Trace {} could not be stopped: {}", trace_id, e);
+            }
+        }
+
         // Remove the connection from the map
-        if let Some((_, mut client)) = self.nvim_clients.remove(&connection_id) {
+        if let Some((_, client)) = self.nvim_clients.remove(&connection_id) {
             if let Err(e) = client.disconnect().await {
                 return Err(McpError::internal_error(
                     format!("Failed to disconnect: {e}"),
@@ -342,18 +373,38 @@ impl NeovimMcpServer {
         Parameters(ExecuteLuaRequest {
             connection_id,
             code,
+            format,
+            timeout_ms,
         }): Parameters<ExecuteLuaRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "exec_lua");
-        tracing::debug!(context_id = %context_id, "Executing Lua: {}", preview_text(&code, 120));
+        let format = format.as_deref().unwrap_or("debug");
+        if !matches!(format, "debug" | "json") {
+            return Err(McpError::invalid_params(
+                format!("unknown format '{format}'; use 'debug' or 'json'"),
+                None,
+            ));
+        }
         let client = self.get_connection(&connection_id)?;
-        let result = client.execute_lua(&code).await?;
+        let result = match timeout_ms {
+            Some(ms) => {
+                client
+                    .execute_lua_bounded(&code, Vec::new(), std::time::Duration::from_millis(ms))
+                    .await?
+            }
+            None => client.execute_lua(&code).await?,
+        };
         tracing::debug!(context_id = %context_id, "Lua executed successfully");
-        Ok(CallToolResult::success(vec![Content::json(
-            serde_json::json!({
-                "result": format!("{:?}", result)
-            }),
-        )?]))
+
+        let payload = if format == "json" {
+            let json_result = lua_tools::convert_nvim_value_to_json(result).map_err(|e| {
+                McpError::from(crate::neovim::NeovimError::Conversion(e.to_string()))
+            })?;
+            serde_json::json!({ "result": json_result })
+        } else {
+            serde_json::json!({ "result": format!("{:?}", result) })
+        };
+        Ok(CallToolResult::success(vec![Content::json(payload)?]))
     }
 
     #[tool(
@@ -405,12 +456,28 @@ impl NeovimMcpServer {
 
 /// Build tool router for NeovimMcpServer
 pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
-    NeovimMcpServer::tool_router()
+    let mut router = NeovimMcpServer::tool_router();
+    router.merge(crate::server::debug::tools::build_debug_tool_router());
+    router
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_every_static_tool_is_documented() {
+        let docs = include_str!("../../docs/tools.md");
+        let tools = build_tool_router().list_all();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let name = tool.name.as_ref();
+            assert!(
+                docs.contains(name),
+                "built-in tool '{name}' is missing from docs/tools.md"
+            );
+        }
+    }
 
     #[test]
     fn test_is_unix_socket_path() {

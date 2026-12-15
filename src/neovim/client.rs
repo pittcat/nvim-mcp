@@ -5,7 +5,8 @@ use std::fmt::{self, Display};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use nvim_rs::{Handler, Neovim, create::tokio as create};
@@ -18,12 +19,15 @@ use tokio::{
     sync::Mutex,
     time::{Duration, timeout},
 };
-use tracing::{debug, info, warn, instrument};
+use tracing::{debug, info, instrument, warn};
 
 use super::{connection::NeovimConnection, error::NeovimError};
 use crate::logging::preview_text;
 
 /// Common trait for Neovim client operations
+// `async_trait` adds `#[must_use]` to every method; the `Result` return type
+// is already `must_use`.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait NeovimClientTrait: Sync + Send {
     /// Get the target of the Neovim connection
@@ -33,13 +37,32 @@ pub trait NeovimClientTrait: Sync + Send {
     fn is_alive(&self) -> bool;
 
     /// Disconnect from the current Neovim instance
-    async fn disconnect(&mut self) -> Result<String, NeovimError>;
+    async fn disconnect(&self) -> Result<String, NeovimError>;
 
     /// Get information about all buffers
     async fn get_buffers(&self) -> Result<Vec<BufferInfo>, NeovimError>;
 
-    /// Execute Lua code in Neovim
+    /// Execute Lua code in Neovim without arguments or timeout
     async fn execute_lua(&self, code: &str) -> Result<Value, NeovimError>;
+
+    /// Execute Lua code in Neovim, passing `args` as RPC arguments (`...` in Lua)
+    async fn execute_lua_with_args(
+        &self,
+        code: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, NeovimError>;
+
+    /// Execute Lua code in Neovim with arguments, giving up after `timeout`.
+    ///
+    /// A timeout only means the caller stopped waiting; the Lua code may still
+    /// be running in Neovim. The late answer is discarded and never delivered
+    /// to a later call. Callers must not retry automatically.
+    async fn execute_lua_bounded(
+        &self,
+        code: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value, NeovimError>;
 
     /// Wait for a specific notification with timeout
     async fn wait_for_notification(
@@ -244,7 +267,7 @@ where
     type Writer = T;
 
     async fn handle_notify(&self, name: String, args: Vec<Value>, _neovim: Neovim<T>) {
-        info!("handling notification: {name:?}, {args:?}");
+        info!("handling notification: {name:?}");
         self.notification_tracker
             .record_notification(name, args)
             .await;
@@ -253,10 +276,10 @@ where
     async fn handle_request(
         &self,
         name: String,
-        args: Vec<Value>,
+        _args: Vec<Value>,
         _neovim: Neovim<T>,
     ) -> Result<Value, Value> {
-        info!("handling request: {name:?}, {args:?}");
+        info!("handling request: {name:?}");
         match name.as_ref() {
             "ping" => Ok(Value::from("pong")),
             _ => Ok(Value::Nil),
@@ -447,12 +470,22 @@ impl ReadDocumentParams {
 #[derive(Debug, Clone, Default)]
 pub struct NeovimClientConfig {}
 
+/// Shared state of a Neovim client. Clones of a client share this state, so a
+/// disconnect through any handle is visible to all of them.
+struct ClientInner<T>
+where
+    T: AsyncWrite + Send + 'static,
+{
+    connection: StdMutex<Option<NeovimConnection<T>>>,
+    notification_tracker: StdMutex<Option<NotificationTracker>>,
+    disconnected: AtomicBool,
+}
+
 pub struct NeovimClient<T>
 where
     T: AsyncWrite + Send + 'static,
 {
-    connection: Option<NeovimConnection<T>>,
-    notification_tracker: Option<NotificationTracker>,
+    inner: Arc<ClientInner<T>>,
     config: NeovimClientConfig,
 }
 
@@ -462,17 +495,59 @@ where
 {
     fn default() -> Self {
         Self {
-            connection: None,
-            notification_tracker: None,
+            inner: Arc::new(ClientInner {
+                connection: StdMutex::new(None),
+                notification_tracker: StdMutex::new(None),
+                disconnected: AtomicBool::new(false),
+            }),
             config: NeovimClientConfig::default(),
         }
     }
 }
 
+impl<T> Clone for NeovimClient<T>
+where
+    T: AsyncWrite + Send + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            config: self.config.clone(),
+        }
+    }
+}
+
+impl<T> ClientInner<T>
+where
+    T: AsyncWrite + Send + 'static,
+{
+    fn connection(&self) -> Result<NeovimConnection<T>, NeovimError> {
+        let guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone().ok_or_else(|| {
+            NeovimError::Connection("Not connected to any Neovim instance".to_string())
+        })
+    }
+
+    fn install(&self, connection: NeovimConnection<T>, tracker: NotificationTracker) {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(connection);
+        *self
+            .notification_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
+        self.disconnected.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(unix)]
-type Connection = tokio::net::UnixStream;
+pub type Connection = tokio::net::UnixStream;
 #[cfg(windows)]
-type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
+pub type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// Creates a TextDocumentIdentifier from a file path
 /// This utility function works independently of Neovim buffers
@@ -518,37 +593,44 @@ impl<T> From<NvimExecuteLuaResult<T>> for Result<T, NeovimError> {
 impl NeovimClient<Connection> {
     #[instrument(skip(self))]
     pub async fn connect_path(&mut self, path: &str) -> Result<(), NeovimError> {
-        if let Some(ref conn) = self.connection {
+        if let Some(target) = self.target() {
             return Err(NeovimError::Connection(format!(
-                "Already connected to {}. Disconnect first.",
-                conn.target()
+                "Already connected to {target}. Disconnect first."
             )));
         }
 
         debug!("Attempting to connect to Neovim at {}", path);
-        info!(context_id = format!("sock:{}", preview_text(path, 48)), "Connecting via socket to Neovim");
+        info!(
+            context_id = format!("sock:{}", preview_text(path, 48)),
+            "Connecting via socket to Neovim"
+        );
         let handler = NeovimHandler::new();
         let notification_tracker = handler.notification_tracker();
         match create::new_path(path, handler).await {
             Ok((nvim, io_handler)) => {
                 let connection = NeovimConnection::new(
                     nvim,
-                    tokio::spawn(async move {
+                    Arc::new(tokio::spawn(async move {
                         let rv = io_handler.await;
                         debug!("io_handler completed with result: {:?}", rv);
                         rv
-                    }),
+                    })),
                     path.to_string(),
                 );
-                self.connection = Some(connection);
-                self.notification_tracker = Some(notification_tracker);
+                self.inner.install(connection, notification_tracker);
                 debug!("Successfully connected to Neovim at {}", path);
-                info!(context_id = format!("sock:{}", preview_text(path, 48)), "Socket connection established");
+                info!(
+                    context_id = format!("sock:{}", preview_text(path, 48)),
+                    "Socket connection established"
+                );
                 Ok(())
             }
             Err(e) => {
                 debug!("Failed to connect to Neovim at {}: {}", path, e);
-                warn!(context_id = format!("sock:{}", preview_text(path, 48)), "Socket connection failed: {}", e);
+                warn!(
+                    context_id = format!("sock:{}", preview_text(path, 48)),
+                    "Socket connection failed: {}", e
+                );
                 Err(NeovimError::Connection(format!("Connection failed: {e}")))
             }
         }
@@ -558,37 +640,44 @@ impl NeovimClient<Connection> {
 impl NeovimClient<TcpStream> {
     #[instrument(skip(self))]
     pub async fn connect_tcp(&mut self, address: &str) -> Result<(), NeovimError> {
-        if let Some(ref conn) = self.connection {
+        if let Some(target) = self.target() {
             return Err(NeovimError::Connection(format!(
-                "Already connected to {}. Disconnect first.",
-                conn.target()
+                "Already connected to {target}. Disconnect first."
             )));
         }
 
         debug!("Attempting to connect to Neovim at {}", address);
-        info!(context_id = format!("tcp:{}", preview_text(address, 48)), "Connecting via TCP to Neovim");
+        info!(
+            context_id = format!("tcp:{}", preview_text(address, 48)),
+            "Connecting via TCP to Neovim"
+        );
         let handler = NeovimHandler::new();
         let notification_tracker = handler.notification_tracker();
         match create::new_tcp(address, handler).await {
             Ok((nvim, io_handler)) => {
                 let connection = NeovimConnection::new(
                     nvim,
-                    tokio::spawn(async move {
+                    Arc::new(tokio::spawn(async move {
                         let rv = io_handler.await;
                         debug!("io_handler completed with result: {:?}", rv);
                         rv
-                    }),
+                    })),
                     address.to_string(),
                 );
-                self.connection = Some(connection);
-                self.notification_tracker = Some(notification_tracker);
+                self.inner.install(connection, notification_tracker);
                 debug!("Successfully connected to Neovim at {}", address);
-                info!(context_id = format!("tcp:{}", preview_text(address, 48)), "TCP connection established");
+                info!(
+                    context_id = format!("tcp:{}", preview_text(address, 48)),
+                    "TCP connection established"
+                );
                 Ok(())
             }
             Err(e) => {
                 debug!("Failed to connect to Neovim at {}: {}", address, e);
-                warn!(context_id = format!("tcp:{}", preview_text(address, 48)), "TCP connection failed: {}", e);
+                warn!(
+                    context_id = format!("tcp:{}", preview_text(address, 48)),
+                    "TCP connection failed: {}", e
+                );
                 Err(NeovimError::Connection(format!("Connection failed: {e}")))
             }
         }
@@ -606,28 +695,63 @@ where
         self
     }
 
+    fn connection(&self) -> Result<NeovimConnection<T>, NeovimError> {
+        self.inner.connection()
+    }
+
+    /// Run Lua through `nvim_exec_lua`, optionally giving up after `bound`.
+    async fn exec_lua_inner(
+        &self,
+        code: &str,
+        args: Vec<Value>,
+        bound: Option<Duration>,
+    ) -> Result<Value, NeovimError> {
+        if code.trim().is_empty() {
+            return Err(NeovimError::Api("Lua code cannot be empty".to_string()));
+        }
+
+        let conn = self.connection()?;
+        if conn.io_handler.is_finished() {
+            return Err(NeovimError::Connection(
+                "Neovim connection lost before the call was sent".to_string(),
+            ));
+        }
+
+        let call = conn.nvim.exec_lua(code, args);
+        let result = match bound {
+            Some(limit) => match timeout(limit, call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Dropping `call` discards its pending answer; the Lua code
+                    // itself may still be running inside Neovim.
+                    return Err(NeovimError::Timeout(format!(
+                        "no answer within {} ms; the Lua code may still be running in Neovim and was not retried",
+                        limit.as_millis()
+                    )));
+                }
+            },
+            None => call.await,
+        };
+
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) if e.is_channel_closed() => Err(NeovimError::Connection(format!(
+                "Neovim connection lost: {e}"
+            ))),
+            Err(e) => Err(NeovimError::Api(format!("Lua execution failed: {e}"))),
+        }
+    }
+
     /// Get project root directory from Neovim (working directory)
     #[instrument(skip(self))]
     async fn get_project_root(&self) -> Result<PathBuf, NeovimError> {
-        let conn = self.connection.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
-
-        match conn
-            .nvim
-            .execute_lua("return vim.fn.getcwd()", vec![])
-            .await
-        {
-            Ok(value) => {
-                let cwd = value.as_str().ok_or_else(|| {
-                    NeovimError::Api("Invalid working directory format".to_string())
-                })?;
-                Ok(PathBuf::from(cwd))
-            }
-            Err(e) => Err(NeovimError::Api(format!(
-                "Failed to get working directory: {e}"
-            ))),
-        }
+        let value = self
+            .exec_lua_inner("return vim.fn.getcwd()", Vec::new(), None)
+            .await?;
+        let cwd = value
+            .as_str()
+            .ok_or_else(|| NeovimError::Api("Invalid working directory format".to_string()))?;
+        Ok(PathBuf::from(cwd))
     }
 
     /// Resolve DocumentIdentifier to TextDocumentIdentifier for buffer-based operations
@@ -636,32 +760,22 @@ where
         &self,
         identifier: &DocumentIdentifier,
     ) -> Result<TextDocumentIdentifier, NeovimError> {
-        let conn = self.connection.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
-
         match identifier {
             DocumentIdentifier::BufferId(buffer_id) => {
-                // Get buffer URI directly from Neovim
-                match conn
-                    .nvim
-                    .execute_lua(
+                let uri = self
+                    .exec_lua_inner(
                         "return vim.uri_from_bufnr(...)",
                         vec![Value::from(*buffer_id)],
+                        None,
                     )
-                    .await
-                {
-                    Ok(uri) => {
-                        let uri_str = uri.as_str().ok_or_else(|| {
-                            NeovimError::Api("Invalid buffer URI format".to_string())
-                        })?;
-                        Ok(TextDocumentIdentifier {
-                            uri: uri_str.to_string(),
-                            version: None,
-                        })
-                    }
-                    Err(e) => Err(NeovimError::Api(format!("Failed to get buffer URI: {e}"))),
-                }
+                    .await?;
+                let uri_str = uri
+                    .as_str()
+                    .ok_or_else(|| NeovimError::Api("Invalid buffer URI format".to_string()))?;
+                Ok(TextDocumentIdentifier {
+                    uri: uri_str.to_string(),
+                    version: None,
+                })
             }
             DocumentIdentifier::ProjectRelativePath(rel_path) => {
                 // Get project root from Neovim
@@ -683,33 +797,55 @@ where
     T: AsyncWrite + Send + 'static,
 {
     fn target(&self) -> Option<String> {
-        self.connection.as_ref().map(|c| c.target().to_string())
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|c| c.target().to_string())
     }
 
     #[instrument(skip(self))]
     fn is_alive(&self) -> bool {
-        // Check if connection exists and io_handler is still running
-        if let Some(ref conn) = self.connection {
-            !conn.io_handler.is_finished()
-        } else {
-            false
-        }
+        // Check that a connection exists and its io_handler is still running
+        !self.inner.disconnected.load(Ordering::SeqCst)
+            && self
+                .inner
+                .connection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|conn| !conn.io_handler.is_finished())
     }
 
     #[instrument(skip(self))]
-    async fn disconnect(&mut self) -> Result<String, NeovimError> {
+    async fn disconnect(&self) -> Result<String, NeovimError> {
         debug!("Attempting to disconnect from Neovim");
         let context_id = self
             .target()
             .map(|target| preview_text(&target, 48))
             .unwrap_or_else(|| "nvim-client".to_string());
 
-        if let Some(connection) = self.connection.take() {
+        let connection = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.inner.disconnected.store(true, Ordering::SeqCst);
+
+        if let Some(connection) = connection {
             let target = connection.target().to_string();
             connection.io_handler.abort();
 
             // Clear notification tracker to free memory
-            if let Some(tracker) = self.notification_tracker.take() {
+            let tracker = self
+                .inner
+                .notification_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(tracker) = tracker {
                 tracker.clear_notifications().await;
             }
 
@@ -748,55 +884,38 @@ where
             return vim.json.encode(buffers)
         "#;
 
-        match self.execute_lua(lua_code).await {
-            Ok(buffers) => {
-                debug!("Get buffers retrieved successfully");
-                let buffers: Vec<BufferInfo> = match serde_json::from_str(buffers.as_str().unwrap())
-                {
-                    Ok(d) => d,
-                    Err(e) => {
-                        debug!("Failed to parse buffers: {}", e);
-                        return Err(NeovimError::Api(format!("Failed to parse buffers: {e}")));
-                    }
-                };
-                debug!(context_id = context_id, "Found {} buffers", buffers.len());
-                Ok(buffers)
-            }
-            Err(e) => {
-                debug!("Failed to get buffer info: {}", e);
-                Err(NeovimError::Api(format!("Failed to get buffer info: {e}")))
-            }
-        }
+        let buffers = self.execute_lua(lua_code).await?;
+        let buffers = buffers
+            .as_str()
+            .ok_or_else(|| NeovimError::Api("Invalid buffer list format".to_string()))?;
+        let buffers: Vec<BufferInfo> = serde_json::from_str(buffers)
+            .map_err(|e| NeovimError::Api(format!("Failed to parse buffers: {e}")))?;
+        debug!(context_id = context_id, "Found {} buffers", buffers.len());
+        Ok(buffers)
     }
 
     #[instrument(skip(self))]
     async fn execute_lua(&self, code: &str) -> Result<Value, NeovimError> {
-        let context_id = self
-            .target()
-            .map(|target| preview_text(&target, 48))
-            .unwrap_or_else(|| "nvim-client".to_string());
-        debug!(context_id = context_id.clone(), "Executing Lua code: {}", preview_text(code, 120));
+        self.exec_lua_inner(code, Vec::new(), None).await
+    }
 
-        if code.trim().is_empty() {
-            return Err(NeovimError::Api("Lua code cannot be empty".to_string()));
-        }
+    #[instrument(skip(self))]
+    async fn execute_lua_with_args(
+        &self,
+        code: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, NeovimError> {
+        self.exec_lua_inner(code, args, None).await
+    }
 
-        let conn = self.connection.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
-
-        let lua_args = Vec::<Value>::new();
-        match conn.nvim.exec_lua(code, lua_args).await {
-            Ok(result) => {
-                debug!(context_id = context_id, "Lua execution successful");
-                Ok(result)
-            }
-            Err(e) => {
-                debug!(context_id = context_id, "Lua execution failed: {e}");
-                warn!(context_id = context_id, "Lua error: {}", e);
-                Err(NeovimError::Api(format!("Lua execution failed: {e}")))
-            }
-        }
+    #[instrument(skip(self))]
+    async fn execute_lua_bounded(
+        &self,
+        code: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value, NeovimError> {
+        self.exec_lua_inner(code, args, Some(timeout)).await
     }
 
     #[instrument(skip(self))]
@@ -810,9 +929,15 @@ where
             notification_name, timeout_ms
         );
 
-        let tracker = self.notification_tracker.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
+        let tracker = self
+            .inner
+            .notification_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                NeovimError::Connection("Not connected to any Neovim instance".to_string())
+            })?;
 
         tracker
             .wait_for_notification(notification_name, Duration::from_millis(timeout_ms))
@@ -834,13 +959,8 @@ where
         let _target_line = position.line;
         let _target_character = position.character;
 
-        let conn = self.connection.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
-
-        match conn
-            .nvim
-            .execute_lua(
+        let result = self
+            .exec_lua_inner(
                 include_str!("lua/navigate.lua"),
                 vec![Value::from(
                     serde_json::to_string(&TextDocumentPositionParams {
@@ -849,33 +969,25 @@ where
                     })
                     .unwrap(),
                 )],
+                None,
             )
-            .await
-        {
-            Ok(result) => {
-                match serde_json::from_str::<NvimExecuteLuaResult<NavigateResult>>(
-                    result.as_str().unwrap(),
-                ) {
-                    Ok(rv) => {
-                        let output: Result<NavigateResult, NeovimError> = rv.into();
-                        if let Ok(ref navigate_result) = output {
-                            debug!(context_id = context_id, "Navigation complete: {}", preview_text(&navigate_result.path, 120));
-                        }
-                        output
-                    }
-                    Err(e) => {
-                        debug!("Failed to parse navigate result: {}", e);
-                        Err(NeovimError::Api(format!(
-                            "Failed to parse navigate result: {e}"
-                        )))
-                    }
-                }
-            }
-            Err(e) => {
-                debug!("Failed to navigate: {}", e);
-                Err(NeovimError::Api(format!("Failed to navigate: {e}")))
-            }
+            .await?;
+
+        let raw = result
+            .as_str()
+            .ok_or_else(|| NeovimError::Api("Invalid navigate result format".to_string()))?;
+        let output: Result<NavigateResult, NeovimError> =
+            serde_json::from_str::<NvimExecuteLuaResult<NavigateResult>>(raw)
+                .map_err(|e| NeovimError::Api(format!("Failed to parse navigate result: {e}")))?
+                .into();
+        if let Ok(ref navigate_result) = output {
+            debug!(
+                context_id = context_id,
+                "Navigation complete: {}",
+                preview_text(&navigate_result.path, 120)
+            );
         }
+        output
     }
 
     #[instrument(skip(self))]
@@ -889,9 +1001,6 @@ where
             .target()
             .map(|target| preview_text(&target, 48))
             .unwrap_or_else(|| "nvim-client".to_string());
-        let conn = self.connection.as_ref().ok_or_else(|| {
-            NeovimError::Connection("Not connected to any Neovim instance".to_string())
-        })?;
         let params = match &document {
             DocumentIdentifier::BufferId(buffer_id) => {
                 ReadDocumentParams::buffer_id(*buffer_id, start, end)
@@ -906,41 +1015,30 @@ where
                 ReadDocumentParams::path(abs_path, start, end)
             }
         };
-        match conn
-            .nvim
-            .execute_lua(
+        let result = self
+            .exec_lua_inner(
                 include_str!("lua/read_document.lua"),
-                vec![
-                    Value::from(serde_json::to_string(&params).unwrap()), // params
-                ],
+                vec![Value::from(serde_json::to_string(&params).unwrap())],
+                None,
             )
-            .await
-        {
-            Ok(result) => {
-                match serde_json::from_str::<NvimExecuteLuaResult<String>>(result.as_str().unwrap())
-                {
-                    Ok(rv) => {
-                        let output: Result<String, NeovimError> = rv.into();
-                        if let Ok(ref content) = output {
-                            debug!(context_id = context_id, "Read document: {} bytes", content.len());
-                        }
-                        output
-                    }
-                    Err(e) => {
-                        debug!("Failed to parse read document result: {}", e);
-                        Err(NeovimError::Api(format!(
-                            "Failed to parse read document result: {e}"
-                        )))
-                    }
-                }
-            }
-            Err(e) => {
-                debug!("Failed to get read document: {}", e);
-                Err(NeovimError::Api(format!(
-                    "Failed to get read document: {e}"
-                )))
-            }
+            .await?;
+
+        let raw = result
+            .as_str()
+            .ok_or_else(|| NeovimError::Api("Invalid read document result format".to_string()))?;
+        let output: Result<String, NeovimError> = serde_json::from_str::<
+            NvimExecuteLuaResult<String>,
+        >(raw)
+        .map_err(|e| NeovimError::Api(format!("Failed to parse read document result: {e}")))?
+        .into();
+        if let Ok(ref content) = output {
+            debug!(
+                context_id = context_id,
+                "Read document: {} bytes",
+                content.len()
+            );
         }
+        output
     }
 }
 

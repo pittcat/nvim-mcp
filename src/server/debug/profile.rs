@@ -1,0 +1,392 @@
+//! Measuring start-up, callback and Lua cost in experiment instances (R11).
+//!
+//! Instrumentation exists only in the reproduction process (KTD6): a live
+//! instance is never wrapped. Every number carries its samples, its unit and
+//! the conditions it was measured under.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use rmcp::ErrorData as McpError;
+use serde_json::{Value, json};
+
+use super::replay::{DEFAULT_STEP_TIMEOUT, Step, run_steps};
+use super::sandbox::{LaunchOptions, Sandbox, SandboxSpec};
+use super::{LUA_PROFILE, now_rfc3339};
+
+/// Loaded with `--cmd` before the configuration, so it can wrap Lua autocmd
+/// registration without changing what the configuration does.
+pub const INSTRUMENT_LUA: &str = include_str!("../lua/debug/instrument.lua");
+
+pub const DEFAULT_SAMPLES: usize = 3;
+pub const MAX_SAMPLES: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct ProfileOptions {
+    /// Any of `startup`, `callbacks`, `lua`.
+    pub measures: Vec<String>,
+    pub samples: usize,
+    pub steps: Vec<Step>,
+    pub timeout: Duration,
+}
+
+impl Default for ProfileOptions {
+    fn default() -> Self {
+        Self {
+            measures: vec!["startup".to_string(), "callbacks".to_string()],
+            samples: DEFAULT_SAMPLES,
+            steps: Vec::new(),
+            timeout: DEFAULT_STEP_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupEntry {
+    pub since_start_ms: f64,
+    pub self_ms: f64,
+    pub name: String,
+}
+
+/// Parse `--startuptime` output. Returns `None` when no line could be parsed.
+pub fn parse_startuptime(text: &str) -> Option<Vec<StartupEntry>> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let Some((times, name)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut parts = times.split_whitespace();
+        let (Some(since), Some(self_ms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(since), Ok(self_ms)) = (since.parse::<f64>(), self_ms.parse::<f64>()) else {
+            continue;
+        };
+        entries.push(StartupEntry {
+            since_start_ms: since,
+            self_ms,
+            name: name.trim().to_string(),
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+pub fn median(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    Some(if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    })
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+fn startup_report(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    match parse_startuptime(&text) {
+        Some(entries) => {
+            let total = entries
+                .last()
+                .map(|entry| entry.since_start_ms)
+                .unwrap_or(0.0);
+            json!({
+                "parsed": true,
+                "total_ms": round3(total),
+                "unit": "ms",
+                "scope": "time since process start until the last --startuptime entry",
+                "entries": entries.iter().map(|entry| json!({
+                    "since_start_ms": entry.since_start_ms,
+                    "self_ms": entry.self_ms,
+                    "name": entry.name,
+                })).collect::<Vec<_>>(),
+            })
+        }
+        None => json!({
+            "parsed": false,
+            "total_ms": Value::Null,
+            "unit": "ms",
+            "scope": "the --startuptime log could not be parsed; raw samples are kept",
+            "raw": text.lines().take(200).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// Copy the XDG tree of a finished run so the next instance starts warm.
+fn save_seed(sandbox: &Sandbox) -> Option<tempfile::TempDir> {
+    let seed = tempfile::Builder::new()
+        .prefix("nvim-mcp-dbg-seed-")
+        .tempdir()
+        .ok()?;
+    let source = sandbox.root_path()?.join("xdg");
+    super::sandbox::copy_tree(&source, &seed.path().join("xdg"), &source).ok()?;
+    Some(seed)
+}
+
+#[derive(Default)]
+struct CallbackAggregate {
+    count: u64,
+    total_ms: f64,
+    max_ms: f64,
+    errors: u64,
+    /// Indices of the instances in which the callback group was seen.
+    runs: std::collections::BTreeSet<usize>,
+}
+
+fn aggregate_callbacks(runs: &[Value]) -> Vec<Value> {
+    let mut by_event: BTreeMap<(String, String), CallbackAggregate> = BTreeMap::new();
+    for (index, run) in runs.iter().enumerate() {
+        let Some(callbacks) = run.get("callbacks").and_then(Value::as_array) else {
+            continue;
+        };
+        for callback in callbacks {
+            let key = (
+                callback
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                callback
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let entry = by_event.entry(key).or_default();
+            entry.count += callback.get("count").and_then(Value::as_u64).unwrap_or(0);
+            entry.total_ms += callback
+                .get("total_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            entry.max_ms = entry.max_ms.max(
+                callback
+                    .get("max_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+            );
+            entry.errors += callback.get("errors").and_then(Value::as_u64).unwrap_or(0);
+            entry.runs.insert(index);
+        }
+    }
+    by_event
+        .into_iter()
+        .map(|((event, pattern), entry)| {
+            json!({
+                "event": event,
+                "pattern": pattern,
+                "count": entry.count,
+                "runs": entry.runs.len(),
+                "total_ms": round3(entry.total_ms),
+                "max_ms": round3(entry.max_ms),
+                "mean_ms": if entry.count > 0 { round3(entry.total_ms / entry.count as f64) } else { 0.0 },
+                "errors": entry.errors,
+                "unit": "ms",
+                "measured": "wall time around each Lua autocmd callback (uv.hrtime) in instrumented instances",
+            })
+        })
+        .collect()
+}
+
+/// Profile an experiment configuration in fresh instrumented instances.
+///
+/// The first instance starts cold (empty XDG directories); later instances
+/// start warm from the first instance's XDG tree. Every instance is destroyed
+/// before the next one starts, including when a step times out or the caller
+/// goes away.
+pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result<Value, McpError> {
+    let samples = options.samples.clamp(1, MAX_SAMPLES);
+    let want_startup = options.measures.iter().any(|m| m == "startup");
+    let want_callbacks = options.measures.iter().any(|m| m == "callbacks");
+    let want_lua = options.measures.iter().any(|m| m == "lua");
+    let instrument = want_callbacks || want_lua;
+
+    let mut runs = Vec::new();
+    let mut seed: Option<tempfile::TempDir> = None;
+
+    for index in 0..samples {
+        let condition = if index == 0 { "cold" } else { "warm" };
+        let launch = LaunchOptions {
+            instrument,
+            startuptime: want_startup,
+            enabled_plugins: spec.plugins.clone(),
+            seed_xdg: seed.as_ref().map(|dir| dir.path().join("xdg")),
+            profile_measures: options.measures.clone(),
+        };
+        let mut sandbox = Sandbox::create(&format!("profile-{index}"), spec, &launch)
+            .await
+            .map_err(|e| {
+                McpError::internal_error(
+                    format!("profile instance {index} did not start: {e}"),
+                    Some(json!({
+                        "error_type": "sandbox_start_failed",
+                        "stage": e.stage,
+                        "cleanup": e.cleanup,
+                    })),
+                )
+            })?;
+
+        let mut run = json!({
+            "index": index,
+            "condition": condition,
+            "pid": sandbox.pid,
+        });
+
+        let heap_before = if want_lua {
+            sandbox
+                .eval(LUA_PROFILE, &json!({ "op": "heap" }), options.timeout)
+                .await
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("data")
+                        .and_then(|data| data.get("heap_kb"))
+                        .cloned()
+                })
+        } else {
+            None
+        };
+
+        let steps = run_steps(&sandbox, &options.steps, options.timeout).await;
+        run["steps"] = steps.to_json();
+
+        if instrument {
+            let profile = sandbox
+                .eval(LUA_PROFILE, &json!({ "op": "report" }), options.timeout)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("profile report failed: {e}"), None)
+                })?;
+            let data = profile.get("data").cloned().unwrap_or(Value::Null);
+            run["instrumentation"] = json!({
+                "wrapped": data.get("wrapped"),
+                "conflict": data.get("conflict"),
+                "skipped_reason": data.get("skipped_reason"),
+            });
+            if want_callbacks {
+                run["callbacks"] = data.get("callbacks").cloned().unwrap_or(json!([]));
+            }
+            if want_lua {
+                let heap_after = data.get("heap_kb").cloned();
+                let delta = match (
+                    heap_before.as_ref().and_then(Value::as_f64),
+                    heap_after.as_ref().and_then(Value::as_f64),
+                ) {
+                    (Some(before), Some(after)) => Some(round3(after - before)),
+                    _ => None,
+                };
+                run["lua"] = json!({
+                    "heap_kb": { "before": heap_before, "after": heap_after, "delta": delta },
+                    "sampler": data.get("sampler"),
+                    "unit": "KiB",
+                });
+            }
+        }
+
+        if want_startup {
+            run["startup"] = sandbox
+                .startuptime_path
+                .as_deref()
+                .map(startup_report)
+                .unwrap_or(json!({ "parsed": false, "total_ms": Value::Null }));
+        }
+
+        if index == 0 && samples > 1 {
+            seed = save_seed(&sandbox);
+        }
+        run["cleanup"] = json!(sandbox.destroy().await);
+        runs.push(run);
+    }
+
+    let mut startup = serde_json::Map::new();
+    for condition in ["cold", "warm"] {
+        let values: Vec<f64> = runs
+            .iter()
+            .filter(|run| run["condition"] == json!(condition))
+            .filter_map(|run| run["startup"]["total_ms"].as_f64())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        startup.insert(
+            condition.to_string(),
+            json!({
+                "samples_ms": values,
+                "median_ms": median(&values).map(round3),
+                "unit": "ms",
+                "condition": if condition == "cold" {
+                    "empty XDG directories"
+                } else {
+                    "XDG directories populated by the cold run"
+                },
+            }),
+        );
+    }
+
+    Ok(json!({
+        "collected_at": now_rfc3339(),
+        "measures": options.measures,
+        "instances": runs.len(),
+        "startup": startup,
+        "callbacks": if want_callbacks { Value::Array(aggregate_callbacks(&runs)) } else { Value::Null },
+        "runs": runs,
+        "not_covered": [
+            "callback timing only covers Lua callbacks registered through vim.api.nvim_create_autocmd",
+            "string commands and callbacks registered before instrumentation are not timed",
+            "start-up time is not attributed to individual plugins",
+        ],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_startuptime() {
+        let text = "000.012  000.012: --- NVIM STARTING ---\n\
+                    001.500  000.200: --- NVIM STARTED ---\n\
+                    garbage line\n";
+        let entries = parse_startuptime(text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].name, "--- NVIM STARTED ---");
+        assert!((entries[1].since_start_ms - 1.5).abs() < f64::EPSILON);
+        assert!(parse_startuptime("nothing useful").is_none());
+        assert!(parse_startuptime("").is_none());
+    }
+
+    #[test]
+    fn test_median() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[3.0]), Some(3.0));
+        assert_eq!(median(&[3.0, 1.0]), Some(2.0));
+        assert_eq!(median(&[5.0, 1.0, 3.0]), Some(3.0));
+    }
+
+    #[test]
+    fn test_aggregate_callbacks_sums_across_runs() {
+        let runs = vec![
+            json!({ "callbacks": [
+                { "event": "BufWritePre", "pattern": "*", "count": 1, "total_ms": 2.0, "max_ms": 2.0, "errors": 0 },
+                { "event": "BufWritePre", "pattern": "*", "count": 1, "total_ms": 1.0, "max_ms": 1.0, "errors": 0 },
+            ] }),
+            json!({ "callbacks": [{ "event": "BufWritePre", "pattern": "*", "count": 1, "total_ms": 4.0, "max_ms": 4.0, "errors": 1 }] }),
+        ];
+        let aggregated = aggregate_callbacks(&runs);
+        assert_eq!(aggregated.len(), 1);
+        assert_eq!(aggregated[0]["count"], json!(3));
+        // Two instances, although three callbacks were recorded.
+        assert_eq!(aggregated[0]["runs"], json!(2));
+        assert_eq!(aggregated[0]["total_ms"], json!(7.0));
+        assert_eq!(aggregated[0]["max_ms"], json!(4.0));
+        assert_eq!(aggregated[0]["mean_ms"], json!(2.333));
+        assert_eq!(aggregated[0]["errors"], json!(1));
+    }
+}
