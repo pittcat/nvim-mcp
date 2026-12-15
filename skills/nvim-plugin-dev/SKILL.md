@@ -38,13 +38,15 @@ it; do not substitute tools that do not exist.
      (see the trade-off table below).
    - `minimal` / `clean`: no extra parameters.
    - `user_config`: `config_path` is required.
-   The plan reports `entry`, `risks`, `trust_digest`, `plugin_source`,
+   The plan reports `entry`, `risks`, `requires_confirmation`,
+   `trust_digest`, `plugin_source`,
    `isolation_not_guaranteed`, `network_allowed` and `plugins`.
 2. **Confirm trust.** `custom` (and any other mode with
-   `executes_user_code: true`) requires `confirm_trusted: true`; the
-   confirmation is bound to `trust_digest`. Ask the user whether the plugin
-   and generated entry are trusted. Pass a new confirmation whenever the
-   configuration, plugin list or sources change.
+   `executes_user_code: true`, plus clean/minimal with `seed_data_from` or
+   `data_dirs`) requires both `confirm_trusted: true` and the exact
+   `trust_digest` from the plan. Ask the user whether the plugin and
+   generated entry are trusted. Pass a new plan, digest and confirmation
+   whenever the configuration, plugin list, sources or network change.
 3. **Create the sandbox.** Call `debug_sandbox` with `action: "create"` and
    keep `experiment_id`, `pid`, `private_root`, `ttl_ms` and
    `isolation_not_guaranteed`. Network access is disabled by default
@@ -135,7 +137,8 @@ it; do not substitute tools that do not exist.
 
 ## Failure branches
 
-- `confirmation_required`: stop after the plan, report `trust_digest`,
+- `confirmation_required`: stop after showing the new plan, report
+  `trust_digest`,
   entry points, network setting and risks; do not run steps.
 - `sandbox_start_failed`: report `stage`, message, `log_tail`, `cleanup`
   and `residual_pid`. Missing plugins from `lazy-lock.json` and the
@@ -165,7 +168,8 @@ it; do not substitute tools that do not exist.
 - The sandbox is a copy or a link, not a permission boundary; it cannot
   observe state that exists only in the working instance.
 - `user_config` plugins need host data (`seed_data_from` copies into the
-  private XDG data directory; `data_dirs` adds read-only search paths).
+  private XDG data directory; `data_dirs` adds search paths in place, not
+  read-only).
 - Screen snapshots cover the main grid only; they are not pixel rendering.
 - Do not claim a fix when the assertion was not run or the experiment could
   not be created.

@@ -283,8 +283,8 @@ pub struct LaunchOptions {
 /// One directory brought into the sandbox and how it was brought in.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DataSource {
-    /// `seed_copy` (copied into private XDG) or `data_dir_link` (read-only
-    /// search path) or `plugin_link`.
+    /// `seed_copy` (copied into private XDG), `data_dir_link` (added to the
+    /// runtimepath in place; not read-only) or `plugin_link`.
     pub kind: &'static str,
     pub path: String,
 }
@@ -297,6 +297,47 @@ pub struct PluginInventory {
     pub source_dirs: Vec<String>,
 }
 
+/// A plugin entry resolved to its canonical directory.
+#[derive(Debug, Clone)]
+pub struct ResolvedPlugin {
+    pub name: String,
+    pub dir: PathBuf,
+    pub module: String,
+    pub dependencies: Vec<String>,
+    pub source: PluginSource,
+}
+
+/// An input file resolved to its canonical path and private file name.
+#[derive(Debug, Clone)]
+pub struct ResolvedFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// The effective, resolved inputs shared by the displayed plan, the trust
+/// digest and the launch itself. Paths are resolved once so a symlink cannot
+/// switch the launched source after the digest was computed.
+#[derive(Debug, Clone)]
+pub struct ResolvedInput {
+    pub mode: SandboxMode,
+    pub entry: Option<String>,
+    pub config_path: Option<PathBuf>,
+    pub config_is_dir: bool,
+    pub plugin_dirs: Vec<PathBuf>,
+    pub plugins: Vec<ResolvedPlugin>,
+    pub files: Vec<ResolvedFile>,
+    pub seed_data_from: Option<PathBuf>,
+    pub data_dirs: Vec<PathBuf>,
+    /// Resolved host data directories and the plugin directories linked from
+    /// each of them, in order.
+    pub linked_data_dirs: Vec<(PathBuf, Vec<PathBuf>)>,
+    pub plugin_source: PluginSource,
+    pub copied: Vec<String>,
+    pub linked: Vec<String>,
+    pub data_sources: Vec<DataSource>,
+    pub inventory: PluginInventory,
+}
+
 /// What a launch will execute and what it cannot prevent.
 #[derive(Debug, Clone, Serialize)]
 pub struct SandboxPlan {
@@ -305,6 +346,10 @@ pub struct SandboxPlan {
     pub copied: Vec<String>,
     pub linked: Vec<String>,
     pub executes_user_code: bool,
+    /// True when `create` must be confirmed with `confirm_trusted=true` and
+    /// the matching `trust_digest`. Clean/minimal runs normally need no
+    /// confirmation, but seed or data directories add external startup input.
+    pub requires_confirmation: bool,
     pub risks: Vec<String>,
     /// Digest of the exact entry, plugins and dependencies this plan allows.
     /// `confirm_trusted` is bound to this value, so changing any input
@@ -465,7 +510,7 @@ fn missing_lazy_plugins(lazy: &Path, lock: Option<&Path>) -> Vec<String> {
     missing
 }
 
-/// Plugin directories made available read-only by a `data_dirs` entry.
+/// Plugin directories added to the runtimepath in place by a `data_dirs` entry.
 fn linked_data_plugin_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let resolved = absolute(dir)?;
     if !resolved.is_dir() {
@@ -485,18 +530,11 @@ fn linked_data_plugin_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn inspect_plugin_inventory(
     seed: Option<&Path>,
-    data_dirs: &[PathBuf],
-) -> Result<PluginInventory, String> {
+    linked_data_dirs: &[(PathBuf, Vec<PathBuf>)],
+) -> PluginInventory {
     let mut inventory = PluginInventory::default();
     if let Some(seed) = seed {
-        let resolved = absolute(seed)?;
-        if !resolved.is_dir() {
-            return Err(format!(
-                "seed_data_from is not a directory: {}",
-                resolved.display()
-            ));
-        }
-        if let Some((lazy, lock)) = find_lazy_layout(&resolved) {
+        if let Some((lazy, lock)) = find_lazy_layout(seed) {
             let dirs = lazy_plugin_dirs(&lazy);
             inventory.source_dirs.push(lazy.display().to_string());
             inventory.detected += dirs.len();
@@ -504,64 +542,28 @@ fn inspect_plugin_inventory(
                 .missing
                 .extend(missing_lazy_plugins(&lazy, lock.as_deref()));
         } else {
-            inventory.source_dirs.push(resolved.display().to_string());
+            inventory.source_dirs.push(seed.display().to_string());
         }
     }
-    for dir in data_dirs {
-        let dirs = linked_data_plugin_dirs(dir)?;
-        let resolved = absolute(dir)?;
+    for (resolved, dirs) in linked_data_dirs {
         inventory.source_dirs.push(resolved.display().to_string());
         inventory.detected += dirs.len();
     }
     inventory.missing.sort();
     inventory.missing.dedup();
-    Ok(inventory)
+    inventory
 }
 
-fn trust_digest(
-    mode: SandboxMode,
-    entry: Option<&str>,
-    copied: &[String],
-    linked: &[String],
-    spec: &SandboxSpec,
-) -> String {
-    let plugins: Vec<serde_json::Value> = spec
-        .plugins
-        .iter()
-        .map(|plugin| {
-            serde_json::json!({
-                "name": plugin.name,
-                "dir": plugin.dir.canonicalize().ok().map(|p| p.display().to_string()),
-                "module": plugin.module_name(),
-                "dependencies": plugin.dependencies,
-                "source": plugin.source.as_str(),
-            })
-        })
-        .collect();
-    let payload = serde_json::json!({
-        "mode": mode.as_str(),
-        "entry": entry,
-        "copied": copied,
-        "linked": linked,
-        "plugins": plugins,
-        "seed_data_from": spec.seed_data_from.as_ref().and_then(|p| p.canonicalize().ok()).map(|p| p.display().to_string()),
-        "data_dirs": spec.data_dirs.iter().filter_map(|p| p.canonicalize().ok()).map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "allow_network": spec.allow_network(),
-        "plugin_source": spec.plugin_source().as_str(),
-        "startup_timeout_ms": spec.startup_timeout().as_millis() as u64,
-        "ttl_ms": spec.ttl_ms(),
-    });
-    blake3::hash(payload.to_string().as_bytes())
-        .to_hex()
-        .to_string()
-}
-
-/// Describe what a spec will run. Nothing is started.
-pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
+/// Resolve every input path and validate the plan without starting anything.
+pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
     let mode = spec.mode.ok_or("mode is required")?;
     let mut copied = Vec::new();
     let mut linked = Vec::new();
     let mut data_sources = Vec::new();
+    let mut config_path = None;
+    let mut config_is_dir = false;
+    let mut plugin_dirs = Vec::new();
+    let mut plugins = Vec::new();
     let entry;
 
     match mode {
@@ -577,7 +579,8 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
                 .as_ref()
                 .ok_or("user_config mode requires config_path")?;
             let resolved = absolute(path)?;
-            let init = if resolved.is_dir() {
+            config_is_dir = resolved.is_dir();
+            let init = if config_is_dir {
                 resolved.join("init.lua")
             } else {
                 resolved.clone()
@@ -587,6 +590,7 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
             }
             entry = Some(init.display().to_string());
             copied.push(resolved.display().to_string());
+            config_path = Some(resolved);
         }
         SandboxMode::Custom => {
             let plugin_source = spec.plugin_source();
@@ -598,6 +602,7 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
                     }
                     entry = Some(resolved.display().to_string());
                     copied.push(resolved.display().to_string());
+                    config_path = Some(resolved);
                 }
                 None => {
                     entry = Some("generated minimal custom entry".to_string());
@@ -624,6 +629,7 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
                         });
                     }
                 }
+                plugin_dirs.push(resolved);
             }
         }
         SandboxMode::Bisect => {
@@ -654,12 +660,20 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
                         });
                     }
                 }
+                plugins.push(ResolvedPlugin {
+                    name: plugin.name.clone(),
+                    dir: resolved,
+                    module: plugin.module_name(),
+                    dependencies: plugin.dependencies.clone(),
+                    source: plugin.source,
+                });
             }
             entry = Some("generated bisect entry".to_string());
         }
     }
 
     let mut seen_files = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
     for file in &spec.files {
         let resolved = absolute(file)?;
         if !resolved.is_file() {
@@ -676,8 +690,13 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
             ));
         }
         copied.push(resolved.display().to_string());
+        files.push(ResolvedFile {
+            name,
+            path: resolved,
+        });
     }
 
+    let mut seed_data_from = None;
     if let Some(seed) = &spec.seed_data_from {
         let resolved = absolute(seed)?;
         if !resolved.is_dir() {
@@ -690,7 +709,10 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
             kind: "seed_copy",
             path: resolved.display().to_string(),
         });
+        seed_data_from = Some(resolved);
     }
+    let mut data_dirs = Vec::new();
+    let mut linked_data_dirs = Vec::new();
     for dir in &spec.data_dirs {
         let resolved = absolute(dir)?;
         if !resolved.is_dir() {
@@ -704,108 +726,202 @@ pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
             kind: "data_dir_link",
             path: resolved.display().to_string(),
         });
-    }
-
-    let plugin_inventory =
-        inspect_plugin_inventory(spec.seed_data_from.as_deref(), &spec.data_dirs)?;
-    let mut inventory = plugin_inventory;
-    if mode == SandboxMode::Custom {
-        inventory.detected += spec.plugin_dirs.len();
-    }
-    if mode == SandboxMode::Bisect {
-        inventory.detected += spec.plugins.len();
-    }
-    for dir in &spec.plugin_dirs {
-        if spec.plugin_source() == PluginSource::Link {
-            inventory.source_dirs.push(dir.display().to_string());
+        let mut dirs = Vec::new();
+        for plugin_dir in linked_data_plugin_dirs(&resolved)? {
+            dirs.push(absolute(&plugin_dir)?);
         }
-    }
-    for plugin in &spec.plugins {
-        if plugin.source == PluginSource::Link {
-            inventory.source_dirs.push(plugin.dir.display().to_string());
-        }
+        linked_data_dirs.push((resolved.clone(), dirs));
+        data_dirs.push(resolved);
     }
 
-    let allow_network = spec.allow_network();
-    let isolation_not_guaranteed = !linked.is_empty()
-        || spec.plugin_source() == PluginSource::Link
-        || spec.plugins.iter().any(|p| p.source == PluginSource::Link);
-    let network_boundary = if allow_network {
-        "host environment network settings are inherited (network allowed)".to_string()
-    } else {
-        format!(
-            "best-effort offline: http_proxy/https_proxy/all_proxy and GIT_* point at {OFFLINE_PROXY}; no_network is not a security boundary"
-        )
-    };
+    let inventory = inspect_plugin_inventory(seed_data_from.as_deref(), &linked_data_dirs);
 
-    let mut risks = vec![
-        "The experiment runs with the current user's system permissions.".to_string(),
-        "The working instance is not modified, but the copied configuration runs as your user: it may write absolute paths or register its own MCP servers.".to_string(),
-        "Only the child process and the private directory created by this server are cleaned up.".to_string(),
-        format!(
-            "Network access is {} ({network_boundary}).",
-            if allow_network { "ALLOWED" } else { "DISABLED" }
-        ),
-    ];
-    if !allow_network {
-        risks.push(
-            "Network blocking is best-effort environment configuration and is not a security boundary; a process can still open sockets directly.".to_string(),
-        );
-    }
-    if !mode.executes_user_code() {
-        risks.push("This mode runs no caller-supplied configuration.".to_string());
-    }
-    if isolation_not_guaranteed {
-        risks.push(
-            "隔离不成立: one or more plugin/data directories are linked in place; the sandbox reads the working tree and sees uncommitted changes."
-                .to_string(),
-        );
-    }
-    if matches!(mode, SandboxMode::UserConfig | SandboxMode::Custom)
-        && spec.seed_data_from.is_none()
-        && spec.data_dirs.is_empty()
-    {
-        risks.push(
-            "No host data directory was provided (seed_data_from or data_dirs): lazy.nvim and similar managers may find no installed plugins and try to download them; report missing plugins explicitly instead of treating this as a generic startup failure."
-                .to_string(),
-        );
-    }
-    if !inventory.missing.is_empty() {
-        risks.push(format!(
-            "Plugins declared in lazy-lock.json but missing from the data directory: {}",
-            inventory.missing.join(", ")
-        ));
-    }
-
-    let trust_digest = trust_digest(mode, entry.as_deref(), &copied, &linked, spec);
-    Ok(SandboxPlan {
+    Ok(ResolvedInput {
         mode,
         entry,
+        config_path,
+        config_is_dir,
+        plugin_dirs,
+        plugins,
+        files,
+        seed_data_from,
+        data_dirs,
+        linked_data_dirs,
+        plugin_source: spec.plugin_source(),
         copied,
         linked,
-        executes_user_code: mode.executes_user_code(),
-        risks,
-        trust_digest,
         data_sources,
-        seed_data_from: spec
-            .seed_data_from
-            .as_ref()
-            .and_then(|p| p.canonicalize().ok())
-            .map(|p| p.display().to_string()),
-        data_dirs: spec
-            .data_dirs
-            .iter()
-            .filter_map(|p| p.canonicalize().ok())
-            .map(|p| p.display().to_string())
-            .collect(),
-        network_allowed: allow_network,
-        network_boundary,
-        plugin_source: spec.plugin_source(),
-        isolation_not_guaranteed,
-        plugins: inventory,
-        startup_timeout_ms: spec.startup_timeout().as_millis() as u64,
-        ttl_ms: spec.ttl_ms(),
+        inventory,
     })
+}
+
+fn trust_digest(resolved: &ResolvedInput, spec: &SandboxSpec) -> String {
+    let plugins: Vec<serde_json::Value> = resolved
+        .plugins
+        .iter()
+        .map(|plugin| {
+            serde_json::json!({
+                "name": plugin.name,
+                "dir": plugin.dir.display().to_string(),
+                "module": plugin.module,
+                "dependencies": plugin.dependencies,
+                "source": plugin.source.as_str(),
+            })
+        })
+        .collect();
+    let files: Vec<serde_json::Value> = resolved
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "name": file.name,
+                "path": file.path.display().to_string(),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "mode": resolved.mode.as_str(),
+        "entry": resolved.entry,
+        "config": resolved.config_path.as_ref().map(|p| p.display().to_string()),
+        "config_is_dir": resolved.config_is_dir,
+        "plugin_dirs": resolved.plugin_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "plugins": plugins,
+        "files": files,
+        "seed_data_from": resolved.seed_data_from.as_ref().map(|p| p.display().to_string()),
+        "data_dirs": resolved.data_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "linked_data_dirs": resolved.linked_data_dirs.iter().map(|(dir, plugins)| {
+            serde_json::json!({
+                "data_dir": dir.display().to_string(),
+                "plugin_dirs": plugins.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+        "allow_network": spec.allow_network(),
+        "plugin_source": resolved.plugin_source.as_str(),
+        "startup_timeout_ms": spec.startup_timeout().as_millis() as u64,
+        "ttl_ms": spec.ttl_ms(),
+    });
+    blake3::hash(payload.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+impl ResolvedInput {
+    /// Whether starting this resolved configuration requires confirmation.
+    /// Clean/minimal runs need it only when seed or data directories add
+    /// external startup input.
+    pub fn requires_confirmation(&self) -> bool {
+        self.mode.executes_user_code()
+            || self.seed_data_from.is_some()
+            || !self.data_dirs.is_empty()
+    }
+
+    /// Describe what this resolved input will run. Nothing is started.
+    pub fn plan(&self, spec: &SandboxSpec) -> SandboxPlan {
+        let mode = self.mode;
+        let allow_network = spec.allow_network();
+        let isolation_not_guaranteed = !self.linked.is_empty()
+            || self.plugin_source == PluginSource::Link
+            || self.plugins.iter().any(|p| p.source == PluginSource::Link);
+        let network_boundary = if allow_network {
+            "host environment network settings are inherited (network allowed)".to_string()
+        } else {
+            format!(
+                "best-effort offline: http_proxy/https_proxy/all_proxy and GIT_* point at {OFFLINE_PROXY}; no_network is not a security boundary"
+            )
+        };
+
+        let mut inventory = self.inventory.clone();
+        if mode == SandboxMode::Custom {
+            inventory.detected += self.plugin_dirs.len();
+        }
+        if mode == SandboxMode::Bisect {
+            inventory.detected += self.plugins.len();
+        }
+        for dir in &self.plugin_dirs {
+            if self.plugin_source == PluginSource::Link {
+                inventory.source_dirs.push(dir.display().to_string());
+            }
+        }
+        for plugin in &self.plugins {
+            if plugin.source == PluginSource::Link {
+                inventory.source_dirs.push(plugin.dir.display().to_string());
+            }
+        }
+
+        let mut risks = vec![
+            "The experiment runs with the current user's system permissions.".to_string(),
+            "The working instance is not modified, but the copied configuration runs as your user: it may write absolute paths or register its own MCP servers.".to_string(),
+            "Only the child process and the private directory created by this server are cleaned up.".to_string(),
+            format!(
+                "Network access is {} ({network_boundary}).",
+                if allow_network { "ALLOWED" } else { "DISABLED" }
+            ),
+        ];
+        if !allow_network {
+            risks.push(
+                "Network blocking is best-effort environment configuration and is not a security boundary; a process can still open sockets directly.".to_string(),
+            );
+        }
+        if !mode.executes_user_code() {
+            risks.push("This mode runs no caller-supplied configuration.".to_string());
+        }
+        if isolation_not_guaranteed {
+            risks.push(
+                "隔离不成立: one or more plugin/data directories are linked in place; the sandbox reads the working tree and sees uncommitted changes. Linked directories are not read-only."
+                    .to_string(),
+            );
+        }
+        if matches!(mode, SandboxMode::UserConfig | SandboxMode::Custom)
+            && self.seed_data_from.is_none()
+            && self.data_dirs.is_empty()
+        {
+            risks.push(
+                "No host data directory was provided (seed_data_from or data_dirs): lazy.nvim and similar managers may find no installed plugins and try to download them; report missing plugins explicitly instead of treating this as a generic startup failure."
+                    .to_string(),
+            );
+        }
+        if !inventory.missing.is_empty() {
+            risks.push(format!(
+                "Plugins declared in lazy-lock.json but missing from the data directory: {}",
+                inventory.missing.join(", ")
+            ));
+        }
+
+        SandboxPlan {
+            mode,
+            entry: self.entry.clone(),
+            copied: self.copied.clone(),
+            linked: self.linked.clone(),
+            executes_user_code: mode.executes_user_code(),
+            requires_confirmation: self.requires_confirmation(),
+            risks,
+            trust_digest: trust_digest(self, spec),
+            data_sources: self.data_sources.clone(),
+            seed_data_from: self
+                .seed_data_from
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            data_dirs: self
+                .data_dirs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            network_allowed: allow_network,
+            network_boundary,
+            plugin_source: self.plugin_source,
+            isolation_not_guaranteed,
+            plugins: inventory,
+            startup_timeout_ms: spec.startup_timeout().as_millis() as u64,
+            ttl_ms: spec.ttl_ms(),
+        }
+    }
+}
+
+/// Describe what a spec will run. Nothing is started.
+#[allow(dead_code)]
+pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
+    let resolved = resolve(spec)?;
+    Ok(resolved.plan(spec))
 }
 
 /// Copy a file or directory tree. Symbolic links that leave `root` are
@@ -1035,7 +1151,7 @@ impl Sandbox {
         spec: &SandboxSpec,
         options: &LaunchOptions,
     ) -> Result<Self, SandboxError> {
-        let plan = plan(spec).map_err(|message| SandboxError {
+        let resolved = resolve(spec).map_err(|message| SandboxError {
             stage: "plan",
             message,
             log_tail: None,
@@ -1043,6 +1159,18 @@ impl Sandbox {
             pid: None,
             residual_pid: None,
         })?;
+        Self::create_resolved(id, spec, &resolved, options).await
+    }
+
+    /// Start from inputs that were already resolved and shown in a plan, so
+    /// the digest and the launched paths cannot drift apart.
+    pub async fn create_resolved(
+        id: &str,
+        spec: &SandboxSpec,
+        resolved: &ResolvedInput,
+        options: &LaunchOptions,
+    ) -> Result<Self, SandboxError> {
+        let plan = resolved.plan(spec);
         let root = tempfile::Builder::new()
             .prefix("nvim-mcp-dbg-")
             .tempdir()
@@ -1059,7 +1187,7 @@ impl Sandbox {
             root: Some(root),
             pid: None,
         };
-        match launch(id, spec, options, plan, &mut pending).await {
+        match launch(id, spec, resolved, options, plan, &mut pending).await {
             Ok(sandbox) => Ok(sandbox),
             Err((stage, message)) => {
                 let log_tail = pending
@@ -1152,6 +1280,7 @@ fn describe_startup_failure(base: &str, tail: &str, plan: &SandboxPlan) -> Strin
 async fn launch(
     id: &str,
     spec: &SandboxSpec,
+    resolved: &ResolvedInput,
     options: &LaunchOptions,
     plan: SandboxPlan,
     pending: &mut Pending,
@@ -1176,8 +1305,8 @@ async fn launch(
         copy_to_private(seed, &root_path.join("xdg"), seed, &root_path)
             .map_err(|message| ("prepare", format!("cannot seed XDG directories: {message}")))?;
     }
-    if let Some(seed) = &spec.seed_data_from {
-        let source = absolute(seed).map_err(|message| ("prepare", message))?;
+    if let Some(source) = &resolved.seed_data_from {
+        let source = source.clone();
         let destination = if source.join("nvim").is_dir() && !source.join("lazy").is_dir() {
             xdg_data.clone()
         } else {
@@ -1223,8 +1352,11 @@ async fn launch(
                 test_args.push(init.display().to_string());
             }
             SandboxMode::UserConfig => {
-                let source = absolute(spec.config_path.as_ref().unwrap())?;
-                let init = if source.is_dir() {
+                let source = resolved
+                    .config_path
+                    .clone()
+                    .ok_or_else(|| "user_config config_path is missing".to_string())?;
+                let init = if resolved.config_is_dir {
                     let dest = xdg_config.join("nvim");
                     copy_to_private(&source, &dest, &source, &root_path)?;
                     dest.join("init.lua")
@@ -1245,9 +1377,9 @@ async fn launch(
                 std::fs::create_dir_all(&dest_dir)
                     .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
                 let entry = dest_dir.join("init.lua");
-                match &spec.config_path {
-                    Some(path) => {
-                        let source = absolute(path)?;
+                match &resolved.config_path {
+                    Some(source) => {
+                        let source = source.clone();
                         copy_to_private(&source, &entry, &source, &root_path)?;
                     }
                     None => {
@@ -1255,14 +1387,14 @@ async fn launch(
                             .map_err(|e| format!("cannot write {}: {e}", entry.display()))?;
                     }
                 }
-                let plugin_source = spec.plugin_source();
+                let plugin_source = resolved.plugin_source;
                 let plugins_root = root_path.join("plugins");
                 if plugin_source == PluginSource::Copy {
                     std::fs::create_dir_all(&plugins_root)
                         .map_err(|e| format!("cannot create {}: {e}", plugins_root.display()))?;
                 }
-                for (index, dir) in spec.plugin_dirs.iter().enumerate() {
-                    let source = absolute(dir)?;
+                for (index, dir) in resolved.plugin_dirs.iter().enumerate() {
+                    let source = dir.clone();
                     let dir_name = format!("plugin-{index}");
                     let label = source
                         .file_name()
@@ -1293,9 +1425,8 @@ async fn launch(
                 std::fs::create_dir_all(&plugins_root)
                     .map_err(|e| format!("cannot create {}: {e}", plugins_root.display()))?;
                 let mut list = Vec::new();
-                for (index, plugin) in spec.plugins.iter().enumerate() {
-                    validate_plugin_name(&plugin.name)?;
-                    let source = absolute(&plugin.dir)?;
+                for (index, plugin) in resolved.plugins.iter().enumerate() {
+                    let source = plugin.dir.clone();
                     let dir_name = format!("plugin-{index}");
                     let final_dir = match plugin.source {
                         PluginSource::Copy => {
@@ -1314,7 +1445,7 @@ async fn launch(
                         list.push(serde_json::json!({
                             "name": plugin.name,
                             "dir": final_dir.display().to_string(),
-                            "module": plugin.module_name(),
+                            "module": plugin.module,
                         }));
                     }
                 }
@@ -1346,20 +1477,14 @@ async fn launch(
             }
         }
 
-        for dir in &spec.data_dirs {
-            for plugin_dir in linked_data_plugin_dirs(dir)? {
-                let resolved = absolute(&plugin_dir)?;
-                runtime_paths.push(resolved.display().to_string());
+        for (_, dirs) in &resolved.linked_data_dirs {
+            for plugin_dir in dirs {
+                runtime_paths.push(plugin_dir.display().to_string());
             }
         }
-        for file in spec.files.iter() {
-            let source = absolute(file)?;
-            let name = source
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .ok_or_else(|| format!("input file has no name: {}", source.display()))?;
-            let dest = work.join(&name);
-            copy_to_private(&source, &dest, &source, &root_path)?;
+        for file in &resolved.files {
+            let dest = work.join(&file.name);
+            copy_to_private(&file.path, &dest, &file.path, &root_path)?;
             args.push(dest.display().to_string());
         }
         Ok(())
@@ -1938,6 +2063,182 @@ mod tests {
         let mut different_module = base.clone();
         different_module.plugins[0].module = Some("other".to_string());
         assert_ne!(first, plan(&different_module).unwrap().trust_digest);
+    }
+
+    #[test]
+    fn test_plan_requires_confirmation_for_seed_and_data_dirs() {
+        let clean = plan(&spec(SandboxMode::Clean)).unwrap();
+        assert!(!clean.requires_confirmation);
+        let minimal = plan(&spec(SandboxMode::Minimal)).unwrap();
+        assert!(!minimal.requires_confirmation);
+
+        let seed = tempfile::tempdir().unwrap();
+        let with_seed = plan(&SandboxSpec {
+            mode: Some(SandboxMode::Clean),
+            seed_data_from: Some(seed.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_seed.requires_confirmation);
+
+        let data = tempfile::tempdir().unwrap();
+        let with_data = plan(&SandboxSpec {
+            mode: Some(SandboxMode::Minimal),
+            data_dirs: vec![data.path().to_path_buf()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_data.requires_confirmation);
+    }
+
+    #[test]
+    fn test_plan_trust_digest_binds_all_effective_inputs() {
+        let plugin_a = tempfile::tempdir().unwrap();
+        let plugin_b = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let init = config.path().join("init.lua");
+        std::fs::write(&init, "vim.g.x = 1").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let seed = tempfile::tempdir().unwrap();
+        let file_a = tempfile::tempdir().unwrap();
+        let file_b = tempfile::tempdir().unwrap();
+        let input_a = file_a.path().join("a.txt");
+        let input_b = file_b.path().join("b.txt");
+        std::fs::write(&input_a, "a").unwrap();
+        std::fs::write(&input_b, "b").unwrap();
+
+        let base = SandboxSpec {
+            mode: Some(SandboxMode::Bisect),
+            plugins: vec![
+                PluginSpec {
+                    name: "a".to_string(),
+                    dir: plugin_a.path().to_path_buf(),
+                    module: Some("a".to_string()),
+                    dependencies: vec!["b".to_string()],
+                    source: PluginSource::Copy,
+                },
+                PluginSpec {
+                    name: "b".to_string(),
+                    dir: plugin_b.path().to_path_buf(),
+                    module: Some("b".to_string()),
+                    dependencies: Vec::new(),
+                    source: PluginSource::Copy,
+                },
+            ],
+            data_dirs: vec![data.path().to_path_buf()],
+            seed_data_from: Some(seed.path().to_path_buf()),
+            files: vec![input_a.clone(), input_b.clone()],
+            ..Default::default()
+        };
+        let digest = plan(&base).unwrap().trust_digest;
+        assert_eq!(digest, plan(&base).unwrap().trust_digest);
+
+        // Network and time parameters.
+        let mut flipped = base.clone();
+        flipped.allow_network = Some(true);
+        assert_ne!(digest, plan(&flipped).unwrap().trust_digest);
+        let mut timeout = base.clone();
+        timeout.startup_timeout_ms = Some(5_000);
+        assert_ne!(digest, plan(&timeout).unwrap().trust_digest);
+        let mut ttl = base.clone();
+        ttl.ttl_ms = Some(60_000);
+        assert_ne!(digest, plan(&ttl).unwrap().trust_digest);
+
+        // Plugin removal, addition and reordering.
+        let mut removed = base.clone();
+        removed.plugins.pop();
+        assert_ne!(digest, plan(&removed).unwrap().trust_digest);
+        let mut added = base.clone();
+        added.plugins.push(PluginSpec {
+            name: "c".to_string(),
+            dir: plugin_a.path().to_path_buf(),
+            module: None,
+            dependencies: Vec::new(),
+            source: PluginSource::Copy,
+        });
+        assert_ne!(digest, plan(&added).unwrap().trust_digest);
+        let mut reordered = base.clone();
+        reordered.plugins.swap(0, 1);
+        assert_ne!(digest, plan(&reordered).unwrap().trust_digest);
+
+        // Copy/link switch for a plugin and for custom plugin_dirs.
+        let mut linked = base.clone();
+        linked.plugins[0].source = PluginSource::Link;
+        assert_ne!(digest, plan(&linked).unwrap().trust_digest);
+
+        let custom = SandboxSpec {
+            mode: Some(SandboxMode::Custom),
+            config_path: Some(init.clone()),
+            plugin_dirs: vec![plugin_a.path().to_path_buf()],
+            ..Default::default()
+        };
+        let custom_digest = plan(&custom).unwrap().trust_digest;
+        let mut custom_link = custom.clone();
+        custom_link.plugin_source = Some(PluginSource::Link);
+        assert_ne!(custom_digest, plan(&custom_link).unwrap().trust_digest);
+
+        // Data sources.
+        let other_seed = tempfile::tempdir().unwrap();
+        let mut seed_changed = base.clone();
+        seed_changed.seed_data_from = Some(other_seed.path().to_path_buf());
+        assert_ne!(digest, plan(&seed_changed).unwrap().trust_digest);
+        let mut data_removed = base.clone();
+        data_removed.data_dirs.clear();
+        assert_ne!(digest, plan(&data_removed).unwrap().trust_digest);
+        let mut seed_as_data = base.clone();
+        seed_as_data.seed_data_from = None;
+        seed_as_data.data_dirs = vec![seed.path().to_path_buf()];
+        assert_ne!(digest, plan(&seed_as_data).unwrap().trust_digest);
+
+        // File order and entry path.
+        let mut files_swapped = base.clone();
+        files_swapped.files.swap(0, 1);
+        assert_ne!(digest, plan(&files_swapped).unwrap().trust_digest);
+
+        // Resolved path changes (a symlink retargeted between plans).
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let link = link_dir.path().join("init.lua");
+            let first = config.path().join("first.lua");
+            let second = config.path().join("second.lua");
+            std::fs::write(&first, "vim.g.first = 1").unwrap();
+            std::fs::write(&second, "vim.g.second = 1").unwrap();
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+            let spec = SandboxSpec {
+                mode: Some(SandboxMode::UserConfig),
+                config_path: Some(link.clone()),
+                ..Default::default()
+            };
+            let before = plan(&spec).unwrap().trust_digest;
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&second, &link).unwrap();
+            let after = plan(&spec).unwrap().trust_digest;
+            assert_ne!(before, after, "retargeted symlink must change digest");
+        }
+    }
+
+    #[test]
+    fn test_plan_rejects_invalid_before_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(plan(&SandboxSpec {
+            mode: Some(SandboxMode::UserConfig),
+            config_path: Some(dir.path().join("missing.lua")),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(plan(&SandboxSpec {
+            mode: Some(SandboxMode::Bisect),
+            plugins: vec![PluginSpec {
+                name: "ghost".to_string(),
+                dir: dir.path().join("missing-plugin"),
+                module: None,
+                dependencies: Vec::new(),
+                source: PluginSource::Copy,
+            }],
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]

@@ -11,7 +11,7 @@ inside an isolated experiment sandbox for the plugin under test: in
 `debug_sandbox`, `debug_reproduce_issue` and `debug_run_tests` steps,
 `require("your_plugin")`, calling `setup()`, manipulating `package.loaded`
 and running `plugin/` scripts are allowed after the plan is reviewed and
-`confirm_trusted` is passed for the plan digest. The sandbox is not a
+`confirm_trusted: true` and the plan's `trust_digest` are passed. The sandbox is not a
 permission boundary (it runs with the user's permissions); do not treat a
 sandboxed script as safe to send to the working instance. See
 `references/connection-safety.md`.

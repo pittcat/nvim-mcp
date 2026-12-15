@@ -12,7 +12,7 @@ restrict Lua that runs inside an isolated experiment sandbox
 under test: there, `require("your_plugin")`, calling `setup()`, clearing or
 populating `package.loaded`, and reloading `plugin/` scripts are allowed
 operations once the plan has been reviewed and `debug_sandbox` was called
-with `confirm_trusted` bound to the plan digest. The sandbox is not a
+with `confirm_trusted: true` and the matching `trust_digest`. The sandbox is not a
 permission boundary (it runs with the user's permissions), so confirm trust
 before running it, and never copy sandbox-only code into an `exec_lua` call
 on the working instance. See `references/connection-safety.md`.

@@ -306,8 +306,8 @@ mod tests {
                 .contents;
             assert!(text.contains("# Scope"), "{name} lacks scope section");
             assert!(
-                text.contains("confirm_trusted"),
-                "{name} must allow sandbox plugin code after confirm_trusted"
+                text.contains("confirm_trusted") && text.contains("trust_digest"),
+                "{name} must require confirm_trusted and the matching trust_digest"
             );
             assert!(
                 !text.contains("- `require(...)` for unknown modules\n"),

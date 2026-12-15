@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::sandbox::{Sandbox, SandboxError, SandboxSpec};
+use super::sandbox::{ResolvedInput, Sandbox, SandboxError, SandboxSpec, resolve};
 use super::tests::{TestRunner, run_tests};
 use super::{
     LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_OBSERVE, LUA_RELOAD,
@@ -1291,13 +1291,32 @@ return { data = { status = "checked", component = name, report = report, errors 
 "##;
 
 /// Run a health check for one component in a separate child process.
+#[allow(dead_code)]
 pub async fn check_health(
     spec: &SandboxSpec,
     component: &str,
     timeout: Duration,
 ) -> Result<Value, SandboxError> {
+    let resolved = resolve(spec).map_err(|message| SandboxError {
+        stage: "plan",
+        message,
+        log_tail: None,
+        cleanup: Default::default(),
+        pid: None,
+        residual_pid: None,
+    })?;
+    check_health_resolved(spec, &resolved, component, timeout).await
+}
+
+/// Run a health check from inputs already resolved and verified by the caller.
+pub async fn check_health_resolved(
+    spec: &SandboxSpec,
+    resolved: &ResolvedInput,
+    component: &str,
+    timeout: Duration,
+) -> Result<Value, SandboxError> {
     let id = format!("health-{}", component.replace(['.', '/'], "-"));
-    let mut sandbox = Sandbox::create(&id, spec, &Default::default()).await?;
+    let mut sandbox = Sandbox::create_resolved(&id, spec, resolved, &Default::default()).await?;
     let result = sandbox
         .eval(HEALTH_LUA, &json!({ "component": component }), timeout)
         .await;

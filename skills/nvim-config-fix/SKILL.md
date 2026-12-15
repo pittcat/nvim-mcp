@@ -19,7 +19,9 @@ Read `references/connection-safety.md` first. The default is read-only.
 - **输出 diff 建议**: the deliverable is a unified diff (or exact
   before/after snippets with file paths) that the user can apply themselves.
 - Process isolation is not permission isolation. Sandbox modes that execute
-  caller configuration require `confirm_trusted` bound to `trust_digest`.
+  caller configuration, and clean/minimal runs with `seed_data_from` or
+  `data_dirs`, require `confirm_trusted: true` and `trust_digest` equal to the
+  plan digest.
 - Do not claim the fix works unless the reproducing assertion failed before
   and passed after, with the same inputs and expected values.
 
@@ -51,8 +53,8 @@ Read `references/connection-safety.md` first. The default is read-only.
    - `seed_data_from`: a host XDG data directory (for example the user's
      `nvim` data directory containing `lazy/` and `lazy-lock.json`) copied
      into the private XDG data directory; changes never write back;
-   - or `data_dirs`: host data directories added read-only to the search
-     path (no copy, `isolation_not_guaranteed: true`).
+   - or `data_dirs`: host data directories added to the runtimepath in place
+     (not read-only, no copy, `isolation_not_guaranteed: true`).
    Network access is disabled by default (`allow_network: false`). The plan
    reports `network_allowed`, `network_boundary`, `data_sources`,
    `plugins.detected` and `plugins.missing`. If plugins declared in
@@ -60,7 +62,8 @@ Read `references/connection-safety.md` first. The default is read-only.
    startup failure. Use `startup_timeout_ms` (default 60000, maximum
    180000) and `ttl_ms` (default 900000) as needed.
 4. **Create and reproduce.** Confirm the plan digest with the user and call
-   `debug_sandbox` with `action: "create"` and `confirm_trusted: true`. Use
+   `debug_sandbox` with `action: "create"`, `confirm_trusted: true` and the
+   exact `trust_digest` from the plan (`plan.trust_digest`). Use
    `debug_reproduce_issue` or `debug_sandbox` `action: "run"` with fixed
    steps (`query`, `assert`, `lua`, `command`, `keys`) to reproduce the
    original symptom. Keep the failing steps as the baseline.
@@ -87,7 +90,8 @@ Read `references/connection-safety.md` first. The default is read-only.
 
 ## Failure branches
 
-- `confirmation_required`: stop, show the plan and ask for confirmation.
+- `confirmation_required`: stop, show the new plan (including its
+  `trust_digest`) and ask for confirmation; do not retry with the old digest.
 - `sandbox_start_failed`: report `stage`, `log_tail`, `cleanup`,
   `residual_pid`, `plugins.missing` and any network-disabled evidence.
 - Missing plugins: report the exact names from `plugins.missing`; do not

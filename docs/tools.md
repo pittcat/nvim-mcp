@@ -320,14 +320,15 @@ markers. Truncated responses never claim to be complete.
   - Parameters: `action` (`plan`, `create`, `list`, `destroy`, `run`,
     `compare`, `reload`), `experiment_id`, `other_experiment_id`, `mode`
     (`clean`, `minimal`, `user_config`, `custom`, `bisect`), `config_path`,
-    `plugin_dirs`, `files`, `plugins`, `label`, `confirm_trusted`, `steps`,
+    `plugin_dirs`, `files`, `plugins`, `label`, `confirm_trusted`,
+    `trust_digest`, `steps`,
     `timeout_ms`, `seed_data_from`, `data_dirs`, `allow_network`,
     `startup_timeout_ms`, `ttl_ms`, `plugin_source`, `module_prefixes`,
     `setup`
   - Returns: the plan with entry points, risks, `trust_digest`,
-    `data_sources`, `network_allowed`, `network_boundary`,
-    `isolation_not_guaranteed`, plugin inventory (`detected`, `missing`) and
-    timing settings; the experiment handle with its own `pid`,
+    `requires_confirmation`, `data_sources`, `network_allowed`,
+    `network_boundary`, `isolation_not_guaranteed`, plugin inventory
+    (`detected`, `missing`) and timing settings; the experiment handle with its own `pid`,
     `private_root`, `network_allowed`, `isolation_not_guaranteed` and
     `ttl_ms`; step results, reload results or the cleanup report; `list`
     entries include `status`, `ttl_ms`, `remaining_ms`, `expired` and
@@ -335,8 +336,15 @@ markers. Truncated responses never claim to be complete.
   - Notes:
     - Each instance gets a private directory, XDG directories and RPC
       socket, so it never appears in `get_targets`. `user_config`, `custom`
-      and `bisect` run caller-supplied configuration and require
-      `confirm_trusted: true`; the confirmation is bound to `trust_digest`.
+      and `bisect` run caller-supplied configuration; clean and minimal need
+      confirmation when `seed_data_from` or `data_dirs` is set. A required
+      `create` needs `confirm_trusted: true` and `trust_digest` equal to the
+      digest recomputed by the server. A missing or mismatched digest returns
+      `error_type: "confirmation_required"` with the new plan and creates no
+      process, experiment or background task. The digest binds the resolved
+      inputs (mode, entry, paths, order, dependencies, data sources,
+      copy/link, network and timing) but does not prove the user read the
+      plan and does not freeze file contents at a path.
       Plugin names are validated as single safe path components and
       rejected if duplicated; copied destinations are server-generated and
       verified to stay inside the private directory. Runtime paths reach
@@ -346,8 +354,10 @@ markers. Truncated responses never claim to be complete.
       without the network. `seed_data_from` copies a host XDG data
       directory (containing `lazy/` and `lazy-lock.json`) into the private
       XDG data directory; changes never write back. `data_dirs` adds host
-      data directories read-only to the runtimepath search path and
-      sets `isolation_not_guaranteed: true`. Without either, the plan warns
+      data directories to the runtimepath in place; they are not read-only,
+      edits are visible and `isolation_not_guaranteed: true` is set. Paths
+      are resolved once per plan and reused for the launch; if a resolved
+      path changes, the new plan has a different digest. Without either, the plan warns
       that plugins may be missing. Missing plugins declared in
       `lazy-lock.json` are reported by name.
     - **Network**: disabled by default (`allow_network: false`). The
@@ -419,7 +429,9 @@ markers. Truncated responses never claim to be complete.
     `check_failed`
   - Notes: runs in a separate child process. Passing an experiment requires
     that its confirmed configuration digest still matches the executed
-    configuration; otherwise confirmation is required
+    configuration; otherwise `confirmation_required` asks to create or
+    recreate the experiment (`suggested_action: "recreate_experiment"`).
+    A direct call without an experiment requires a confirmed experiment
 
 - **`debug_profile`**: Measure start-up, callback and Lua cost
   - Parameters: `experiment_id`, `measures` (`startup`, `callbacks`, `lua`),
@@ -431,17 +443,21 @@ markers. Truncated responses never claim to be complete.
     as `unknown`), Lua heap before and after, `warnings`, and what was not
     covered
   - Notes: only experiment instances are instrumented; a live instance is
-    never wrapped. If the warm seed cannot be saved, later samples are
+    never wrapped. The experiment must still match its confirmed plan digest,
+    otherwise create it again. If the warm seed cannot be saved, later samples are
     labeled `cold` and a warning is reported
 
 - **`debug_bisect_plugins`**: Narrow a stable failure to a plugin set
   - Parameters: `action` (`start`, `status`, `cancel`), `experiment_id`,
     `bisect_id`, `plugins`, `steps` (must contain an `assert`), `budget`
-    (default 32), `timeout_ms`, `confirm_trusted` (required when the
-    configuration differs from the confirmed experiment)
+    (default 32), `timeout_ms`, `confirm_trusted`, `trust_digest` (both
+    required when the configuration differs from the confirmed experiment;
+    a changed plugin list returns the full new plan first)
   - Returns: a verified local minimum with single-plugin results and the
     trial log, or an explicit reason why the result is undecided
-  - Notes: every trial runs in a fresh instance. Plugin load errors make a
+  - Notes: an invalid plan is a parameter error and cannot be bypassed by
+    `confirm_trusted`. A confirmed bisect plan authorizes only that search
+    and its plugin subsets. Every trial runs in a fresh instance. Plugin load errors make a
     trial `invalid`; a failure on a different assertion than the baseline
     is not accepted as the same fault, and an unstable failure identity is
     reported as `inconclusive`. Configurations that cannot be filtered

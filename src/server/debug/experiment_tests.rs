@@ -16,6 +16,20 @@ use super::test_support::*;
 async fn create(service: &Mcp, arguments: Value) -> Result<Value, ToolError> {
     let mut arguments = arguments;
     arguments["action"] = json!("create");
+    // Successful confirmed creates now follow the client flow: fetch the plan,
+    // then send both `confirm_trusted` and the plan digest. Refusal tests that
+    // need a missing or mismatched field call the tool directly.
+    if arguments.get("confirm_trusted") == Some(&json!(true))
+        && arguments.get("trust_digest").is_none()
+    {
+        let mut plan_arguments = arguments.clone();
+        plan_arguments["action"] = json!("plan");
+        if let Ok(plan) = call(service, "debug_sandbox", plan_arguments).await
+            && let Some(digest) = plan["data"]["plan"]["trust_digest"].as_str()
+        {
+            arguments["trust_digest"] = json!(digest);
+        }
+    }
     call(service, "debug_sandbox", arguments).await
 }
 
@@ -686,6 +700,176 @@ async fn test_debug_reproduce_wait_timeout_stops_later_steps() -> TestResult {
 
 #[tokio::test]
 #[traced_test]
+async fn test_debug_sandbox_confirmation_is_bound_to_plan_digest() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let config = fixture("debug/config");
+
+    let plan = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "plan", "mode": "user_config", "config_path": config }),
+    )
+    .await?;
+    let planned = plan["data"]["plan"].clone();
+    assert_eq!(planned["requires_confirmation"], json!(true));
+    let digest = planned["trust_digest"].as_str().unwrap().to_string();
+
+    let dirs_before = private_dirs()?;
+    let refusals = [
+        // Missing both fields.
+        json!({ "action": "create", "mode": "user_config", "config_path": config }),
+        // Boolean only.
+        json!({
+            "action": "create", "mode": "user_config", "config_path": config,
+            "confirm_trusted": true
+        }),
+        // Digest only.
+        json!({
+            "action": "create", "mode": "user_config", "config_path": config,
+            "trust_digest": digest
+        }),
+        // Mismatched digest.
+        json!({
+            "action": "create", "mode": "user_config", "config_path": config,
+            "confirm_trusted": true, "trust_digest": "not-the-digest"
+        }),
+        // Same digest but network flipped in the new request.
+        json!({
+            "action": "create", "mode": "user_config", "config_path": config,
+            "confirm_trusted": true, "trust_digest": digest, "allow_network": true
+        }),
+    ];
+    for (index, arguments) in refusals.into_iter().enumerate() {
+        let err = call(&service, "debug_sandbox", arguments)
+            .await
+            .expect_err(&format!("refusal {index} must be denied"));
+        let data = err.data.as_ref().expect("structured refusal");
+        assert_eq!(data["error_type"], json!("confirmation_required"));
+        let new_plan = &data["plan"];
+        assert!(new_plan["trust_digest"].is_string());
+        if index == 4 {
+            assert_ne!(new_plan["trust_digest"], json!(digest));
+        }
+        let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
+        assert!(
+            array(&listed["data"]["experiments"]).is_empty(),
+            "refusal {index} must not register an experiment"
+        );
+    }
+    assert!(
+        processes_with("nvim-mcp-dbg-")?.is_empty(),
+        "refusals must not start a child"
+    );
+    assert!(private_dirs()? <= dirs_before, "refusals must not create dirs");
+
+    // An invalid plan is a parameter error even when both fields are present.
+    let invalid = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "create",
+            "mode": "user_config",
+            "config_path": "/definitely/missing/init.lua",
+            "confirm_trusted": true,
+            "trust_digest": digest
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        invalid
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type"))
+            .is_none(),
+        "invalid plans are not confirmation errors: {invalid}"
+    );
+
+    // Copy/link switch changes the digest and needs a new confirmation.
+    let custom_args = json!({
+        "action": "plan",
+        "mode": "custom",
+        "config_path": fixture("debug/replay/init.lua"),
+        "plugin_dirs": [fixture("debug/plugins/bisect/plugin-a")],
+        "plugin_source": "copy"
+    });
+    let custom_plan = call(&service, "debug_sandbox", custom_args).await?;
+    let custom_digest = custom_plan["data"]["plan"]["trust_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "create",
+            "mode": "custom",
+            "config_path": fixture("debug/replay/init.lua"),
+            "plugin_dirs": [fixture("debug/plugins/bisect/plugin-a")],
+            "plugin_source": "link",
+            "confirm_trusted": true,
+            "trust_digest": custom_digest
+        }),
+    )
+    .await
+    .unwrap_err();
+    let switched_data = switched.data.as_ref().unwrap();
+    assert_eq!(switched_data["error_type"], json!("confirmation_required"));
+    assert_ne!(
+        switched_data["plan"]["trust_digest"].as_str().unwrap(),
+        custom_digest
+    );
+
+    // Correct confirmation succeeds, and derived actions reuse it.
+    let created = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "create",
+            "mode": "user_config",
+            "config_path": config,
+            "confirm_trusted": true,
+            "trust_digest": digest
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["status"], json!("ready"));
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
+    assert_eq!(array(&listed["data"]["experiments"]).len(), 1);
+
+    let health = call(
+        &service,
+        "debug_check_health",
+        json!({ "experiment_id": id, "component": "vim.lsp" }),
+    )
+    .await?;
+    assert_eq!(health["data"]["status"], json!("checked"));
+
+    // A direct checkhealth without a confirmed experiment asks to create or
+    // recreate one.
+    let direct = call(
+        &service,
+        "debug_check_health",
+        json!({ "mode": "user_config", "config_path": config, "component": "vim.lsp" }),
+    )
+    .await
+    .unwrap_err();
+    let direct_data = direct.data.as_ref().unwrap();
+    assert_eq!(direct_data["error_type"], json!("confirmation_required"));
+    assert_eq!(direct_data["suggested_action"], json!("recreate_experiment"));
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_debug_check_health_separates_missing_component_from_report_errors() -> TestResult {
     let _serial = serial();
     let service = mcp_service().await;
@@ -1086,8 +1270,9 @@ async fn test_debug_bisect_budget_cancellation_and_unfilterable_config() -> Test
     assert_eq!(job["result"]["status"], json!("cancelled"));
     assert!(job["result"]["trials_run"].as_u64().unwrap() < 9);
 
-    // A plugin list that cannot be turned into trials is undecided.
-    let unfilterable = call(
+    // An invalid plan is rejected as a parameter error; a boolean alone can
+    // no longer start a search with a missing plugin directory.
+    let invalid_plan = call(
         &service,
         "debug_bisect_plugins",
         json!({
@@ -1095,22 +1280,20 @@ async fn test_debug_bisect_budget_cancellation_and_unfilterable_config() -> Test
             "experiment_id": experiment,
             "steps": steps,
             "plugins": [{ "name": "ghost", "dir": "/definitely/missing/plugin" }],
-            "confirm_trusted": true
+            "confirm_trusted": true,
+            "trust_digest": "anything"
         }),
     )
-    .await?;
-    let unfilterable_id = unfilterable["data"]["bisect_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let job = bisect_until_done(&service, &unfilterable_id).await?;
-    assert_eq!(job["result"]["status"], json!("inconclusive"));
-    assert_eq!(job["result"]["reason"], json!("baseline_invalid"));
+    .await
+    .unwrap_err();
+    assert!(invalid_plan.contains("cannot resolve"), "{invalid_plan}");
     assert!(
-        job["result"]["invalid_trials"][0]
-            .as_str()
-            .unwrap()
-            .contains("experiment did not start")
+        invalid_plan
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type"))
+            .is_none(),
+        "invalid plans are parameter errors, not confirmation requests"
     );
 
     // A search without an assertion is refused.
@@ -1251,6 +1434,36 @@ async fn test_debug_bisect_requires_confirmation_when_configuration_changes() ->
             json!("confirmation_required")
         );
 
+        let plan = refused.data.as_ref().unwrap()["plan"].clone();
+        assert_eq!(plan["requires_confirmation"], json!(true));
+        let digest = plan["trust_digest"].as_str().unwrap().to_string();
+
+        // The boolean alone and the digest alone are both refused.
+        for partial in [
+            json!({
+                "action": "start",
+                "experiment_id": id,
+                "plugins": plugin_list(),
+                "steps": steps,
+                "confirm_trusted": true
+            }),
+            json!({
+                "action": "start",
+                "experiment_id": id,
+                "plugins": plugin_list(),
+                "steps": steps,
+                "trust_digest": digest
+            }),
+        ] {
+            let partial_err = call(&service, "debug_bisect_plugins", partial)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                partial_err.data.as_ref().unwrap()["error_type"],
+                json!("confirmation_required")
+            );
+        }
+
         let confirmed = call(
             &service,
             "debug_bisect_plugins",
@@ -1259,7 +1472,8 @@ async fn test_debug_bisect_requires_confirmation_when_configuration_changes() ->
                 "experiment_id": id,
                 "plugins": plugin_list(),
                 "steps": steps,
-                "confirm_trusted": true
+                "confirm_trusted": true,
+                "trust_digest": digest
             }),
         )
         .await?;
@@ -1300,6 +1514,63 @@ async fn test_debug_bisect_requires_confirmation_when_configuration_changes() ->
     .await
     .unwrap_err();
     assert!(changed.contains("confirm_trusted"), "{changed}");
+    assert_eq!(
+        changed.data.as_ref().unwrap()["error_type"],
+        json!("confirmation_required")
+    );
+    let new_plan = changed.data.as_ref().unwrap()["plan"].clone();
+    let digest = new_plan["trust_digest"].as_str().unwrap().to_string();
+    assert_ne!(
+        digest,
+        created["data"]["plan"]["trust_digest"].as_str().unwrap(),
+        "a changed plugin list must produce a new digest"
+    );
+    // Repeating the old digest with the boolean is still refused.
+    let stale = call(
+        &service,
+        "debug_bisect_plugins",
+        json!({
+            "action": "start",
+            "experiment_id": id,
+            "plugins": [
+                { "name": "plugin_a", "dir": fixture("debug/plugins/bisect/plugin-a"), "module": "plugin_a" },
+                { "name": "plugin_b", "dir": fixture("debug/plugins/bisect/plugin-b"), "module": "plugin_b" }
+            ],
+            "steps": steps,
+            "confirm_trusted": true,
+            "trust_digest": created["data"]["plan"]["trust_digest"]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stale.data.as_ref().unwrap()["error_type"],
+        json!("confirmation_required")
+    );
+    // Confirming the full new plan starts this search only.
+    let started = call(
+        &service,
+        "debug_bisect_plugins",
+        json!({
+            "action": "start",
+            "experiment_id": id,
+            "plugins": [
+                { "name": "plugin_a", "dir": fixture("debug/plugins/bisect/plugin-a"), "module": "plugin_a" },
+                { "name": "plugin_b", "dir": fixture("debug/plugins/bisect/plugin-b"), "module": "plugin_b" }
+            ],
+            "steps": steps,
+            "confirm_trusted": true,
+            "trust_digest": digest
+        }),
+    )
+    .await?;
+    let bisect_id = started["data"]["bisect_id"].as_str().unwrap().to_string();
+    call(
+        &service,
+        "debug_bisect_plugins",
+        json!({ "action": "cancel", "bisect_id": bisect_id }),
+    )
+    .await?;
     destroy(&service, &id).await?;
     service.cancel().await?;
     Ok(())

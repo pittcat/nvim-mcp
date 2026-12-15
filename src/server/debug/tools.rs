@@ -22,12 +22,12 @@ use tracing::instrument;
 use crate::server::core::NeovimMcpServer;
 
 use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
-use super::profile::{DEFAULT_SAMPLES, ProfileOptions, run_profile};
+use super::profile::{DEFAULT_SAMPLES, ProfileOptions, run_profile_resolved};
 use super::replay::{
-    DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health, run_steps,
+    DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health_resolved, run_steps,
 };
 use super::sandbox::{
-    LaunchOptions, PluginSource, PluginSpec, Sandbox, SandboxMode, SandboxSpec, plan,
+    LaunchOptions, PluginSource, PluginSpec, Sandbox, SandboxMode, SandboxSpec, resolve,
 };
 use super::session::{ConnectionRef, SandboxHandle, SandboxStatus, TraceHandle, TraceState};
 use super::snapshot::{
@@ -282,8 +282,12 @@ pub struct SandboxRequest {
     #[serde(default)]
     pub plugins: Vec<PluginSpec>,
     pub label: Option<String>,
-    /// Required for modes that run caller-supplied configuration
+    /// Required for modes that run caller-supplied configuration or add seed
+    /// or data directories
     pub confirm_trusted: Option<bool>,
+    /// Digest returned by `action: "plan"` that the caller reviewed; required
+    /// together with `confirm_trusted: true` and must match the recomputed plan
+    pub trust_digest: Option<String>,
     /// Steps for `run` and `compare`
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -292,7 +296,8 @@ pub struct SandboxRequest {
     /// Host XDG data directory copied into the private XDG data directory
     #[serde(default)]
     pub seed_data_from: Option<PathBuf>,
-    /// Host data directories linked read-only into the search path
+    /// Host data directories added to the runtimepath in place (not read-only;
+    /// sets isolation_not_guaranteed)
     #[serde(default)]
     pub data_dirs: Vec<PathBuf>,
     /// Allow network access (default false)
@@ -390,6 +395,9 @@ pub struct BisectRequest {
     /// Required when the bisect changes the configuration the experiment was
     /// confirmed for (for example a clean experiment, or a new plugin list).
     pub confirm_trusted: Option<bool>,
+    /// Digest of the full bisect plan returned by the refused start; required
+    /// together with `confirm_trusted: true` and must match the recomputed plan
+    pub trust_digest: Option<String>,
 }
 
 impl NeovimMcpServer {
@@ -1168,7 +1176,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_sandbox",
-        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs links host data read-only; network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration runs with your user permissions and requires confirm_trusted bound to the plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). The working instance is not modified",
+        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs adds host data directories to the runtimepath in place (not read-only, isolation_not_guaranteed=true); network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration, and clean/minimal runs with seed_data_from or data_dirs, require confirm_trusted=true plus trust_digest equal to the recomputed plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). The working instance is not modified",
         annotations(title = "Debug: sandbox", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -1185,6 +1193,7 @@ impl NeovimMcpServer {
             plugins,
             label,
             confirm_trusted,
+            trust_digest,
             steps,
             timeout_ms,
             seed_data_from,
@@ -1216,7 +1225,8 @@ impl NeovimMcpServer {
                     ttl_ms,
                     plugin_source,
                 };
-                let plan = plan(&spec).map_err(invalid_params)?;
+                let resolved = resolve(&spec).map_err(invalid_params)?;
+                let plan = resolved.plan(&spec);
                 if action == SandboxAction::Plan {
                     return tool_result(envelope(
                         session_target,
@@ -1225,22 +1235,32 @@ impl NeovimMcpServer {
                         None,
                     ));
                 }
-                if plan.executes_user_code && !confirm_trusted.unwrap_or(false) {
-                    return Err(McpError::invalid_request(
-                        format!(
-                            "{} mode runs the configuration at {}; review the plan and call again with confirm_trusted=true",
-                            plan.mode.as_str(),
-                            plan.entry.clone().unwrap_or_default()
-                        ),
-                        Some(json!({
-                            "error_type": "confirmation_required",
-                            "plan": plan,
-                        })),
-                    ));
+                if plan.requires_confirmation {
+                    let confirmed = confirm_trusted == Some(true);
+                    let digest_matches =
+                        trust_digest.as_deref() == Some(plan.trust_digest.as_str());
+                    if !confirmed || !digest_matches {
+                        let reason = if !confirmed {
+                            "confirm_trusted=true is required"
+                        } else {
+                            "trust_digest is missing or does not match the current plan (inputs or resolved paths changed)"
+                        };
+                        return Err(McpError::invalid_request(
+                            format!(
+                                "{} mode with entry {} requires confirmation: {reason}; review the new plan and call again with confirm_trusted=true and trust_digest equal to plan.trust_digest",
+                                plan.mode.as_str(),
+                                plan.entry.clone().unwrap_or_default()
+                            ),
+                            Some(json!({
+                                "error_type": "confirmation_required",
+                                "plan": plan,
+                            })),
+                        ));
+                    }
                 }
 
                 let id = self.debug_session.next_id("exp");
-                let sandbox = Sandbox::create(&id, &spec, &LaunchOptions::default())
+                let sandbox = Sandbox::create_resolved(&id, &spec, &resolved, &LaunchOptions::default())
                     .await
                     .map_err(|e| {
                         McpError::internal_error(
@@ -1680,8 +1700,9 @@ impl NeovimMcpServer {
                 plugins,
             )
             .await?;
-        let plan = plan(&spec).map_err(invalid_params)?;
-        if plan.executes_user_code {
+        let resolved = resolve(&spec).map_err(invalid_params)?;
+        let plan = resolved.plan(&spec);
+        if plan.requires_confirmation {
             let confirmed = match &experiment_id {
                 Some(id) => {
                     self.debug_session
@@ -1694,12 +1715,16 @@ impl NeovimMcpServer {
             };
             if !confirmed {
                 return Err(McpError::invalid_request(
-                    "this mode runs caller-supplied configuration; create an experiment with confirm_trusted=true and pass its experiment_id",
-                    Some(json!({ "error_type": "confirmation_required", "plan": plan })),
+                    "this configuration requires a confirmed experiment; create or recreate an experiment with confirm_trusted=true and trust_digest matching this plan, then pass its experiment_id",
+                    Some(json!({
+                        "error_type": "confirmation_required",
+                        "plan": plan,
+                        "suggested_action": "recreate_experiment",
+                    })),
                 ));
             }
         }
-        let report = check_health(&spec, &component, step_timeout(timeout_ms))
+        let report = check_health_resolved(&spec, &resolved, &component, step_timeout(timeout_ms))
             .await
             .map_err(|e| {
                 McpError::internal_error(
@@ -1761,7 +1786,21 @@ impl NeovimMcpServer {
                 )));
             }
         }
-        let report = run_profile(&handle.spec, &options).await?;
+        let resolved = resolve(&handle.spec).map_err(invalid_params)?;
+        let plan = resolved.plan(&handle.spec);
+        if plan.requires_confirmation
+            && handle.confirmed_digest.as_deref() != Some(plan.trust_digest.as_str())
+        {
+            return Err(McpError::invalid_request(
+                "the experiment configuration does not match its confirmed plan; create the experiment again with confirm_trusted=true and trust_digest matching the new plan",
+                Some(json!({
+                    "error_type": "confirmation_required",
+                    "plan": plan,
+                    "suggested_action": "recreate_experiment",
+                })),
+            ));
+        }
+        let report = run_profile_resolved(&handle.spec, &resolved, &options).await?;
         tool_result(envelope(
             json!({ "experiment_id": experiment_id, "mode": handle.spec.mode }),
             report,
@@ -1772,7 +1811,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_bisect_plugins",
-        description = "Runs configuration: narrow a stable failure to a plugin combination with fresh instances per trial (start/status/cancel). Changing the confirmed configuration requires confirm_trusted; plugin load errors and failures on a different assertion invalidate a trial, and unfilterable configurations or unstable failure identities are reported as inconclusive",
+        description = "Runs configuration: narrow a stable failure to a plugin combination with fresh instances per trial (start/status/cancel). Changing the confirmed configuration requires confirm_trusted=true plus trust_digest from the returned plan; plugin load errors and failures on a different assertion invalidate a trial, and unfilterable configurations or unstable failure identities are reported as inconclusive",
         annotations(title = "Debug: bisect plugins", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -1787,6 +1826,7 @@ impl NeovimMcpServer {
             budget,
             timeout_ms,
             confirm_trusted,
+            trust_digest,
         }): Parameters<BisectRequest>,
     ) -> Result<CallToolResult, McpError> {
         self.debug_session.reap_idle().await;
@@ -1811,33 +1851,31 @@ impl NeovimMcpServer {
                         "steps must contain at least one assert step",
                     ));
                 }
-                let spec_changed = spec.mode != handle.spec.mode
-                    || serde_json::to_value(&spec.plugins).ok()
-                        != serde_json::to_value(&handle.spec.plugins).ok();
-                let plan = plan(&spec);
-                let needs_confirmation = match &plan {
-                    Ok(plan) => {
-                        plan.executes_user_code
-                            && handle.confirmed_digest.as_deref()
-                                != Some(plan.trust_digest.as_str())
+                let resolved = resolve(&spec).map_err(invalid_params)?;
+                let plan = resolved.plan(&spec);
+                let needs_confirmation = plan.requires_confirmation
+                    && handle.confirmed_digest.as_deref() != Some(plan.trust_digest.as_str());
+                if needs_confirmation {
+                    let confirmed = confirm_trusted == Some(true);
+                    let digest_matches =
+                        trust_digest.as_deref() == Some(plan.trust_digest.as_str());
+                    if !confirmed || !digest_matches {
+                        let reason = if !confirmed {
+                            "confirm_trusted=true is required"
+                        } else {
+                            "trust_digest is missing or does not match the new bisect plan"
+                        };
+                        return Err(McpError::invalid_request(
+                            format!(
+                                "starting bisect changes the configuration to mode bisect with {} plugin(s): {reason}; review the plan and call again with confirm_trusted=true and trust_digest equal to plan.trust_digest",
+                                spec.plugins.len()
+                            ),
+                            Some(json!({
+                                "error_type": "confirmation_required",
+                                "plan": plan,
+                            })),
+                        ));
                     }
-                    Err(_) => spec_changed,
-                };
-                if needs_confirmation && !confirm_trusted.unwrap_or(false) {
-                    let plan_value = match &plan {
-                        Ok(plan) => json!(plan),
-                        Err(error) => json!({ "error": error }),
-                    };
-                    return Err(McpError::invalid_request(
-                        format!(
-                            "starting bisect changes the configuration to mode bisect with {} plugin(s); review the plan and call again with confirm_trusted=true",
-                            spec.plugins.len()
-                        ),
-                        Some(json!({
-                            "error_type": "confirmation_required",
-                            "plan": plan_value,
-                        })),
-                    ));
                 }
                 let budget = budget.unwrap_or(DEFAULT_BUDGET).clamp(4, 512);
                 let job = BisectJob::new(
@@ -1845,8 +1883,13 @@ impl NeovimMcpServer {
                     budget,
                     self.debug_session.now_ms(),
                 );
-                let runner = SandboxTrialRunner::new(spec, steps, step_timeout(timeout_ms))
-                    .with_cancel(job.subscribe_cancel());
+                let runner = SandboxTrialRunner::new(
+                    spec,
+                    resolved,
+                    steps,
+                    step_timeout(timeout_ms),
+                )
+                .with_cancel(job.subscribe_cancel());
                 if matches!(
                     original_mode,
                     Some(SandboxMode::UserConfig) | Some(SandboxMode::Custom)

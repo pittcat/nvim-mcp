@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::replay::{Step, Verdict, run_steps};
-use super::sandbox::{LaunchOptions, PluginSpec, Sandbox, SandboxSpec};
+use super::sandbox::{LaunchOptions, PluginSpec, ResolvedInput, Sandbox, SandboxSpec};
 
 pub const DEFAULT_BUDGET: usize = 32;
 
@@ -633,6 +633,9 @@ pub async fn run_bisect(
 /// Runs each trial in a fresh sandbox with only the named plugins enabled.
 pub struct SandboxTrialRunner {
     pub spec: SandboxSpec,
+    /// The resolved inputs that were confirmed for this search. Trials only
+    /// enable subsets of this plugin list.
+    pub resolved: ResolvedInput,
     pub steps: Vec<Step>,
     pub timeout: Duration,
     /// Cancellation signal of the owning job, if any.
@@ -669,9 +672,15 @@ async fn cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
 }
 
 impl SandboxTrialRunner {
-    pub fn new(spec: SandboxSpec, steps: Vec<Step>, timeout: Duration) -> Self {
+    pub fn new(
+        spec: SandboxSpec,
+        resolved: ResolvedInput,
+        steps: Vec<Step>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             spec,
+            resolved,
             steps,
             timeout,
             cancel: None,
@@ -722,7 +731,7 @@ impl TrialRunner for SandboxTrialRunner {
                 .collect(),
             ..Default::default()
         };
-        let create = Sandbox::create("bisect-trial", &self.spec, &options);
+        let create = Sandbox::create_resolved("bisect-trial", &self.spec, &self.resolved, &options);
         tokio::pin!(create);
         let mut sandbox = tokio::select! {
             result = &mut create => match result {

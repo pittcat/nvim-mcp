@@ -99,9 +99,16 @@ up, and respect the user's authorization. Do not widen a read request into a
 write.
 
 `debug_sandbox` with `user_config`, `custom` or `bisect` runs copied
-configuration with the current user's permissions. Process isolation is not
-permission isolation. Use those modes only after the user confirms that the
-configuration is trusted, and pass `confirm_trusted` bound to the plan digest.
+configuration with the current user's permissions, and clean/minimal runs
+with `seed_data_from` or `data_dirs` also need confirmation. Process isolation
+is not permission isolation. Use those modes only after the user confirms
+that the configuration is trusted: call `action: "plan"`, show the plan and
+obtain confirmation, then call `action: "create"` with `confirm_trusted: true`
+and the exact `trust_digest` from that plan. If the server returns
+`confirmation_required`, show the new plan and ask again instead of retrying
+with the old digest. The digest proves the inputs match the plan; it does not
+prove the user read the plan and does not freeze file contents at a path.
+`data_dirs` are added to the runtimepath in place, not read-only.
 
 ## Separate observation from inference
 

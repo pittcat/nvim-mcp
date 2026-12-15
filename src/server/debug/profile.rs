@@ -12,7 +12,7 @@ use rmcp::ErrorData as McpError;
 use serde_json::{Value, json};
 
 use super::replay::{DEFAULT_STEP_TIMEOUT, Step, run_steps};
-use super::sandbox::{LaunchOptions, Sandbox, SandboxSpec};
+use super::sandbox::{LaunchOptions, ResolvedInput, Sandbox, SandboxSpec, resolve};
 use super::{LUA_PROFILE, now_rfc3339};
 
 /// Loaded with `--cmd` before the configuration, so it can wrap Lua autocmd
@@ -315,12 +315,25 @@ fn aggregate_callbacks_by_plugin(runs: &[Value]) -> Vec<Value> {
 }
 
 /// Profile an experiment configuration in fresh instrumented instances.
+#[allow(dead_code)]
 ///
 /// The first instance starts cold (empty XDG directories); later instances
 /// start warm from the first instance's XDG tree. Every instance is destroyed
 /// before the next one starts, including when a step times out or the caller
 /// goes away.
 pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result<Value, McpError> {
+    let resolved = resolve(spec).map_err(|message| {
+        McpError::invalid_params(message, Some(json!({ "error_type": "invalid_plan" })))
+    })?;
+    run_profile_resolved(spec, &resolved, options).await
+}
+
+/// Profile using inputs that were already resolved and checked by the caller.
+pub async fn run_profile_resolved(
+    spec: &SandboxSpec,
+    resolved: &ResolvedInput,
+    options: &ProfileOptions,
+) -> Result<Value, McpError> {
     let samples = options.samples.clamp(1, MAX_SAMPLES);
     let want_startup = options.measures.iter().any(|m| m == "startup");
     let want_callbacks = options.measures.iter().any(|m| m == "callbacks");
@@ -345,7 +358,7 @@ pub async fn run_profile(spec: &SandboxSpec, options: &ProfileOptions) -> Result
             seed_xdg: seed.as_ref().map(|dir| dir.path().join("xdg")),
             profile_measures: options.measures.clone(),
         };
-        let mut sandbox = Sandbox::create(&format!("profile-{index}"), spec, &launch)
+        let mut sandbox = Sandbox::create_resolved(&format!("profile-{index}"), spec, resolved, &launch)
             .await
             .map_err(|e| {
                 McpError::internal_error(

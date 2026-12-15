@@ -14,9 +14,10 @@ configuration rule.
 ## Measure
 
 1. **Plan and create an experiment.** Follow `nvim-plugin-dev` steps 1 to 3:
-   `debug_sandbox` with `action: "plan"`, then `action: "create"` with a
-   trusted `confirm_trusted` when the mode runs caller configuration. Keep the
-   `experiment_id`.
+   `debug_sandbox` with `action: "plan"`, then `action: "create"` with
+   `confirm_trusted: true` and the plan's `trust_digest` when the plan
+   requires confirmation. Keep the `experiment_id`. If the configuration
+   changed, a new plan and digest are required.
 2. **Choose measures.** Call `debug_profile` with `experiment_id` and one or
    more `measures`:
    - `startup`: cold and warm start-up samples;

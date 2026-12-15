@@ -437,6 +437,90 @@ async fn test_invalid_connection_id_handling() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 #[traced_test]
+async fn test_debug_sandbox_confirmation_protocol_over_mcp() -> Result<(), Box<dyn std::error::Error>>
+{
+    let service = create_mcp_service!();
+    let config = get_testdata_path("debug/config")
+        .to_string_lossy()
+        .to_string();
+
+    let mut plan_args = Map::new();
+    plan_args.insert("action".to_string(), Value::String("plan".to_string()));
+    plan_args.insert("mode".to_string(), Value::String("user_config".to_string()));
+    plan_args.insert("config_path".to_string(), Value::String(config.clone()));
+    let planned = service
+        .call_tool(call_tool_req("debug_sandbox", Some(plan_args)))
+        .await?;
+    let plan_text = planned
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .map(|text| text.text.clone())
+        .expect("plan text");
+    let plan_json: Value = serde_json::from_str(&plan_text)?;
+    let digest = plan_json["data"]["plan"]["trust_digest"]
+        .as_str()
+        .expect("trust digest")
+        .to_string();
+
+    // Boolean only and mismatched digest both return structured error.data.
+    for (label, confirmed, supplied) in [
+        ("boolean only", Some(true), None),
+        ("digest only", None, Some(digest.clone())),
+        ("wrong digest", Some(true), Some("wrong".to_string())),
+    ] {
+        let mut args = Map::new();
+        args.insert("action".to_string(), Value::String("create".to_string()));
+        args.insert("mode".to_string(), Value::String("user_config".to_string()));
+        args.insert("config_path".to_string(), Value::String(config.clone()));
+        if let Some(value) = confirmed {
+            args.insert("confirm_trusted".to_string(), Value::Bool(value));
+        }
+        if let Some(value) = supplied {
+            args.insert("trust_digest".to_string(), Value::String(value));
+        }
+        let error = service
+            .call_tool(call_tool_req("debug_sandbox", Some(args)))
+            .await
+            .expect_err(label);
+        match error {
+            rmcp::ServiceError::McpError(data) => {
+                let structured = data.data.expect("structured error data");
+                assert_eq!(structured["error_type"], "confirmation_required", "{label}");
+                assert_eq!(
+                    structured["plan"]["trust_digest"].as_str().is_some(),
+                    true,
+                    "{label} returns the new plan"
+                );
+            }
+            other => panic!("{label} did not return an MCP error: {other}"),
+        }
+    }
+
+    let mut list_args = Map::new();
+    list_args.insert("action".to_string(), Value::String("list".to_string()));
+    let listed = service
+        .call_tool(call_tool_req("debug_sandbox", Some(list_args)))
+        .await?;
+    let list_text = listed
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .map(|text| text.text.clone())
+        .expect("list text");
+    let list_json: Value = serde_json::from_str(&list_text)?;
+    assert_eq!(
+        list_json["data"]["experiments"].as_array().map(Vec::len),
+        Some(0),
+        "refused creates must leave the experiment list unchanged"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_complete_workflow() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing complete workflow");
 
