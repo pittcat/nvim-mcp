@@ -32,8 +32,15 @@ the read-only default and the resource fallback.
    ```
 
    `start` is 0-based and inclusive; `end` is 0-based and exclusive; `-1`
-   means end of buffer. Prefer the buffer ID over a path so the read reflects
-   unsaved content. Only fall back to a path when the buffer is not open.
+   means end of document. The same range applies to buffer IDs, relative
+   paths and absolute paths; a valid empty range returns empty text. A
+   negative `start`, `end < -1`, reversed or out-of-range range returns a
+   parameter error with the range and line count, so callers that relied on
+   lenient truncation must clamp using `list_buffers` line counts or handle
+   the error. Invalid or unloaded buffers return a clear parameter error.
+   Prefer the buffer ID over a path so the read reflects unsaved content
+   (`buffer_id: 0` is the current buffer). Only fall back to a path when the
+   buffer is not open.
    Pass `expected` when the answer depends on the exact revision you already
    observed. The target checks buffer, path and changedtick in the same call
    and refuses with `context_changed` instead of returning text from a
@@ -153,6 +160,8 @@ listing was not available.
 
 - Long files must be read in ranges; do not dump the whole buffer.
 - A range is a line range in the buffer, not a byte range in the file.
+- Out-of-range reads are refused rather than truncated; do not retry the
+  same range expecting partial text.
 - Cursor reads return zero-based row and column values; state that convention
   when quoting them.
 - The read tools do not evaluate LSP semantics; for diagnostics use

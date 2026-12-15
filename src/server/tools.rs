@@ -195,6 +195,25 @@ macro_rules! include_files {
     }};
 }
 
+/// Map target-side read validation failures to parameter errors while
+/// keeping the structured `context_changed` refusal.
+fn read_document_error(error: crate::neovim::NeovimError) -> McpError {
+    if let crate::neovim::NeovimError::Api(message) = &error {
+        for (prefix, error_type) in [
+            ("invalid_params:", "invalid_params"),
+            ("invalid_buffer:", "invalid_buffer"),
+        ] {
+            if let Some(rest) = message.strip_prefix(prefix) {
+                return McpError::invalid_params(
+                    rest.trim_start().to_string(),
+                    Some(serde_json::json!({ "error_type": error_type })),
+                );
+            }
+        }
+    }
+    context_changed_error(error)
+}
+
 /// Map a target-side `context_changed` refusal to a re-selectable MCP error.
 fn context_changed_error(error: crate::neovim::NeovimError) -> McpError {
     if let crate::neovim::NeovimError::Api(message) = &error
@@ -596,7 +615,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "read",
-        description = "Read document content with universal document identification"
+        description = "Read document content with universal document identification; start/end are 0-based and end is exclusive, -1 means end of document, invalid ranges return parameter errors with the range and line count"
     )]
     #[instrument(skip_all)]
     pub async fn read_document_tool(
@@ -614,7 +633,7 @@ impl NeovimMcpServer {
         let content = client
             .read_document_checked(document, start, end, expected)
             .await
-            .map_err(context_changed_error)?;
+            .map_err(read_document_error)?;
         tracing::debug!(context_id = %context_id, "Read document: {} bytes", content.len());
         Ok(CallToolResult::success(vec![Content::text(content)]))
     }

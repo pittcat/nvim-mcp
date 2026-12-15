@@ -716,3 +716,204 @@ async fn test_read_document_checked_refuses_changed_context() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_read_document_unifies_line_ranges_across_identifiers() {
+    use crate::neovim::DocumentIdentifier;
+
+    let project_root = std::path::PathBuf::from(current_project_root());
+    let base = tempfile::Builder::new()
+        .prefix("nvim-mcp-read-range-")
+        .tempdir_in(&project_root)
+        .expect("project-root temp dir");
+    let path = base.path().join("range.txt");
+    std::fs::write(&path, "A\nB\nC\n").unwrap();
+    let relative = path.strip_prefix(&project_root).unwrap().to_path_buf();
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+    let buffer = current_buffer(&client).await;
+
+    let identifiers = [
+        DocumentIdentifier::BufferId(buffer),
+        DocumentIdentifier::ProjectRelativePath(relative.clone()),
+        DocumentIdentifier::AbsolutePath(path.clone()),
+    ];
+    let ranges = [
+        (0, 1, "A"),
+        (1, 2, "B"),
+        (2, -1, "C"),
+        (1, 1, ""),
+        (3, 3, ""),
+        (0, -1, "A\nB\nC"),
+    ];
+    for identifier in &identifiers {
+        for (start, end, expected) in ranges {
+            let content = client
+                .read_document_checked(identifier.clone(), start, end, None)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{identifier:?} read [{start}, {end}) failed: {error}")
+                });
+            assert_eq!(
+                content, expected,
+                "{identifier:?} read [{start}, {end}) returned wrong content"
+            );
+        }
+    }
+
+    // Buffer 0 keeps reading the current buffer.
+    let current = client
+        .read_document_checked(DocumentIdentifier::BufferId(0), 1, 2, None)
+        .await
+        .expect("buffer 0 reads the current buffer");
+    assert_eq!(current, "B");
+
+    // Invalid ranges are parameter errors that name the range and line count.
+    for (start, end, range_text, reason) in [
+        (-1, 1, "[-1, 1)", "start must be >= 0"),
+        (0, -2, "[0, -2)", "end must be >= -1"),
+        (2, 1, "[2, 1)", "start must not exceed end"),
+        (0, 4, "[0, 4)", "exceeds"),
+        (4, -1, "[4, -1)", "exceeds"),
+        (4, 4, "[4, 4)", "exceeds"),
+    ] {
+        for identifier in &identifiers {
+            let error = client
+                .read_document_checked(identifier.clone(), start, end, None)
+                .await
+                .expect_err("invalid range must be refused");
+            let message = error.to_string();
+            assert!(message.contains(range_text), "{identifier:?}: {message}");
+            assert!(message.contains("3 line(s)"), "{identifier:?}: {message}");
+            assert!(message.contains(reason), "{identifier:?}: {message}");
+        }
+    }
+
+    // Invalid and unloaded buffers have explicit reasons.
+    let invalid = client
+        .read_document_checked(DocumentIdentifier::BufferId(999_999), 0, 1, None)
+        .await
+        .expect_err("invalid buffer must be refused");
+    assert!(
+        invalid.to_string().contains("invalid buffer id: 999999"),
+        "{invalid}"
+    );
+    let unloaded_path = format!("/tmp/unloaded-{}.txt", generate_random_id());
+    let unloaded = client
+        .execute_lua(&format!(
+            "return vim.fn.bufadd({})",
+            serde_json::to_string(&unloaded_path).unwrap()
+        ))
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap() as u64;
+    let error = client
+        .read_document_checked(DocumentIdentifier::BufferId(unloaded), 0, 1, None)
+        .await
+        .expect_err("unloaded buffer must be refused");
+    assert!(error.to_string().contains("is not loaded"), "{error}");
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_read_document_empty_chinese_and_unsaved_buffers() {
+    use crate::neovim::DocumentIdentifier;
+
+    let project_root = std::path::PathBuf::from(current_project_root());
+    let base = tempfile::Builder::new()
+        .prefix("nvim-mcp-read-special-")
+        .tempdir_in(&project_root)
+        .expect("project-root temp dir");
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    // Empty file: one logical empty line, valid empty ranges return "".
+    let empty = base.path().join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let empty_rel = empty.strip_prefix(&project_root).unwrap().to_path_buf();
+    open_scratch_file(&client, &empty).await;
+    let empty_buffer = current_buffer(&client).await;
+    let empty_ids = [
+        DocumentIdentifier::BufferId(empty_buffer),
+        DocumentIdentifier::ProjectRelativePath(empty_rel),
+        DocumentIdentifier::AbsolutePath(empty.clone()),
+    ];
+    for identifier in &empty_ids {
+        for (start, end) in [(0, -1), (0, 1), (0, 0), (1, 1)] {
+            let content = client
+                .read_document_checked(identifier.clone(), start, end, None)
+                .await
+                .unwrap_or_else(|error| panic!("{identifier:?} [{start}, {end}): {error}"));
+            assert_eq!(content, "", "{identifier:?} [{start}, {end})");
+        }
+        let error = client
+            .read_document_checked(identifier.clone(), 0, 2, None)
+            .await
+            .expect_err("out of range on empty file");
+        assert!(error.to_string().contains("1 line(s)"), "{error}");
+    }
+
+    // Chinese text slicing by line, not byte.
+    let chinese = base.path().join("chinese.txt");
+    std::fs::write(&chinese, "中文\n第二行\n").unwrap();
+    let chinese_rel = chinese.strip_prefix(&project_root).unwrap().to_path_buf();
+    open_scratch_file(&client, &chinese).await;
+    let chinese_buffer = current_buffer(&client).await;
+    let chinese_ids = [
+        DocumentIdentifier::BufferId(chinese_buffer),
+        DocumentIdentifier::ProjectRelativePath(chinese_rel),
+        DocumentIdentifier::AbsolutePath(chinese.clone()),
+    ];
+    for identifier in &chinese_ids {
+        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")] {
+            let content = client
+                .read_document_checked(identifier.clone(), start, end, None)
+                .await
+                .unwrap();
+            assert_eq!(content, expected, "{identifier:?} [{start}, {end})");
+        }
+    }
+
+    // Unsaved modifications are visible through the buffer only.
+    let saved = base.path().join("saved.txt");
+    std::fs::write(&saved, "A\nB\nC\n").unwrap();
+    let saved_rel = saved.strip_prefix(&project_root).unwrap().to_path_buf();
+    open_scratch_file(&client, &saved).await;
+    let saved_buffer = current_buffer(&client).await;
+    client
+        .execute_lua(&format!(
+            "vim.api.nvim_buf_set_lines({saved_buffer}, 1, 2, false, {{ 'B-edited' }})"
+        ))
+        .await
+        .unwrap();
+    let edited = client
+        .read_document_checked(DocumentIdentifier::BufferId(saved_buffer), 0, -1, None)
+        .await
+        .unwrap();
+    assert_eq!(edited, "A\nB-edited\nC");
+    let edited_current = client
+        .read_document_checked(DocumentIdentifier::BufferId(0), 0, -1, None)
+        .await
+        .unwrap();
+    assert_eq!(edited_current, "A\nB-edited\nC");
+    for identifier in [
+        DocumentIdentifier::ProjectRelativePath(saved_rel),
+        DocumentIdentifier::AbsolutePath(saved.clone()),
+    ] {
+        let on_disk = client
+            .read_document_checked(identifier.clone(), 0, -1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            on_disk, "A\nB\nC",
+            "{identifier:?} must read the saved file, not unsaved changes"
+        );
+    }
+}

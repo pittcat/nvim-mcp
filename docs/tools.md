@@ -131,7 +131,13 @@ establishment phase:
     buffer, path, or revision no longer matches
   - Returns: Document content as text
   - Notes: Supports reading from buffer IDs, project-relative paths, and
-    absolute file paths with optional line range specification
+    absolute file paths with the same 0-based half-open line range. `end: -1`
+    resolves to the line count and valid empty ranges return empty text.
+    Negative `start`, `end < -1`, reversed or out-of-range ranges return a
+    parameter error naming the range and line count instead of truncating;
+    callers that relied on lenient clamping must adjust. Invalid or unloaded
+    buffers return a parameter error with a clear reason; `buffer_id: 0` reads
+    the current buffer, and unsaved edits appear only via buffer IDs
 
 ## Code Execution
 

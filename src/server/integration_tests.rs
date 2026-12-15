@@ -6,7 +6,7 @@ use hyper::service::service_fn;
 use rmcp::{
     Peer, RoleClient,
     model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents},
-    serde_json::{Map, Value},
+    serde_json::{Map, Value, json},
     service::ServiceExt,
     transport::{ConfigureCommandExt, TokioChildProcess},
 };
@@ -514,6 +514,248 @@ async fn test_debug_sandbox_confirmation_protocol_over_mcp() -> Result<(), Box<d
         Some(0),
         "refused creates must leave the experiment list unchanged"
     );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+async fn exec_lua_json(
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    connection_id: &str,
+    code: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut args = Map::new();
+    args.insert(
+        "connection_id".to_string(),
+        Value::String(connection_id.to_string()),
+    );
+    args.insert("code".to_string(), Value::String(code.to_string()));
+    args.insert("format".to_string(), Value::String("json".to_string()));
+    let result = service
+        .call_tool(call_tool_req("exec_lua", Some(args)))
+        .await?;
+    let text = result
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .map(|text| text.text.clone())
+        .expect("exec_lua text");
+    Ok(serde_json::from_str(&text)?)
+}
+
+async fn open_buffer_and_id(
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    connection_id: &str,
+    path: &std::path::Path,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let quoted = serde_json::to_string(&path.to_string_lossy())?;
+    exec_lua_json(
+        service,
+        connection_id,
+        &format!("vim.cmd.edit(vim.fn.fnameescape({quoted}))"),
+    )
+    .await?;
+    let current = exec_lua_json(service, connection_id, "return vim.api.nvim_get_current_buf()")
+        .await?;
+    Ok(current["result"].as_u64().expect("buffer id"))
+}
+
+async fn call_read_tool(
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    connection_id: &str,
+    document: Value,
+    start: i64,
+    end: i64,
+) -> Result<String, rmcp::model::ErrorData> {
+    let mut args = Map::new();
+    args.insert(
+        "connection_id".to_string(),
+        Value::String(connection_id.to_string()),
+    );
+    args.insert("document".to_string(), document);
+    args.insert("start".to_string(), Value::from(start));
+    args.insert("end".to_string(), Value::from(end));
+    match service
+        .call_tool(call_tool_req("read", Some(args)))
+        .await
+    {
+        Ok(result) => Ok(result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default()),
+        Err(rmcp::ServiceError::McpError(error)) => Err(error),
+        Err(other) => panic!("unexpected transport error: {other}"),
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_read_tool_line_ranges_match_across_document_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _guard) = setup_connected_service!();
+    let cwd = std::env::current_dir()?;
+    let base = tempfile::Builder::new()
+        .prefix("nvim-mcp-read-tool-")
+        .tempdir_in(&cwd)?;
+    let path = base.path().join("range.txt");
+    std::fs::write(&path, "A\nB\nC\n")?;
+    let relative = path
+        .strip_prefix(&cwd)?
+        .to_string_lossy()
+        .into_owned();
+    let buffer = open_buffer_and_id(&service, &connection_id, &path).await?;
+
+    let documents = [
+        json!({ "buffer_id": buffer }),
+        json!({ "project_relative_path": relative }),
+        json!({ "absolute_path": path.to_string_lossy() }),
+    ];
+    for document in &documents {
+        for (start, end, expected) in [
+            (0, 1, "A"),
+            (1, 2, "B"),
+            (2, -1, "C"),
+            (1, 1, ""),
+            (3, 3, ""),
+            (0, -1, "A\nB\nC"),
+        ] {
+            let content = call_read_tool(&service, &connection_id, document.clone(), start, end)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{document} [{start}, {end}) failed: {error:?}")
+                });
+            assert_eq!(
+                content, expected,
+                "{document} [{start}, {end}) returned wrong content"
+            );
+        }
+    }
+    let by_zero = call_read_tool(
+        &service,
+        &connection_id,
+        json!({ "buffer_id": 0 }),
+        1,
+        2,
+    )
+    .await?;
+    assert_eq!(by_zero, "B");
+
+    for (start, end, range_text, reason) in [
+        (-1, 1, "[-1, 1)", "start must be >= 0"),
+        (0, -2, "[0, -2)", "end must be >= -1"),
+        (2, 1, "[2, 1)", "start must not exceed end"),
+        (0, 4, "[0, 4)", "exceeds"),
+        (4, -1, "[4, -1)", "exceeds"),
+        (4, 4, "[4, 4)", "exceeds"),
+    ] {
+        for document in &documents {
+            let error = call_read_tool(&service, &connection_id, document.clone(), start, end)
+                .await
+                .expect_err("invalid range must be a parameter error");
+            assert_eq!(error.code, rmcp::model::ErrorCode(-32602), "{error:?}");
+            assert_eq!(
+                error.data.as_ref().unwrap()["error_type"],
+                json!("invalid_params")
+            );
+            let message = error.message.to_string();
+            assert!(message.contains(range_text), "{document}: {message}");
+            assert!(message.contains("3 line(s)"), "{document}: {message}");
+            assert!(message.contains(reason), "{document}: {message}");
+        }
+    }
+
+    let invalid = call_read_tool(
+        &service,
+        &connection_id,
+        json!({ "buffer_id": 999_999 }),
+        0,
+        1,
+    )
+    .await
+    .expect_err("invalid buffer id");
+    assert_eq!(invalid.code, rmcp::model::ErrorCode(-32602));
+    assert_eq!(
+        invalid.data.as_ref().unwrap()["error_type"],
+        json!("invalid_buffer")
+    );
+    assert!(
+        invalid.message.contains("invalid buffer id: 999999"),
+        "{invalid:?}"
+    );
+
+    // Empty file.
+    let empty = base.path().join("empty.txt");
+    std::fs::write(&empty, "")?;
+    let empty_relative = empty.strip_prefix(&cwd)?.to_string_lossy().into_owned();
+    let empty_buffer = open_buffer_and_id(&service, &connection_id, &empty).await?;
+    for document in [
+        json!({ "buffer_id": empty_buffer }),
+        json!({ "project_relative_path": empty_relative }),
+        json!({ "absolute_path": empty.to_string_lossy() }),
+    ] {
+        for (start, end) in [(0, -1), (0, 1), (0, 0), (1, 1)] {
+            let content = call_read_tool(&service, &connection_id, document.clone(), start, end)
+                .await
+                .unwrap();
+            assert_eq!(content, "", "{document} [{start}, {end})");
+        }
+        let error = call_read_tool(&service, &connection_id, document.clone(), 0, 2)
+            .await
+            .expect_err("out of range on empty file");
+        assert_eq!(error.code, rmcp::model::ErrorCode(-32602));
+        assert!(error.message.contains("1 line(s)"), "{error:?}");
+    }
+
+    // Multi-byte lines split by logical line.
+    let chinese = base.path().join("chinese.txt");
+    std::fs::write(&chinese, "中文\n第二行\n")?;
+    let chinese_relative = chinese
+        .strip_prefix(&cwd)?
+        .to_string_lossy()
+        .into_owned();
+    let chinese_buffer = open_buffer_and_id(&service, &connection_id, &chinese).await?;
+    for document in [
+        json!({ "buffer_id": chinese_buffer }),
+        json!({ "project_relative_path": chinese_relative }),
+        json!({ "absolute_path": chinese.to_string_lossy() }),
+    ] {
+        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")] {
+            let content = call_read_tool(&service, &connection_id, document.clone(), start, end)
+                .await
+                .unwrap();
+            assert_eq!(content, expected, "{document} [{start}, {end})");
+        }
+    }
+
+    // Unsaved edits appear only through the buffer identifier.
+    let saved = base.path().join("saved.txt");
+    std::fs::write(&saved, "A\nB\nC\n")?;
+    let saved_relative = saved.strip_prefix(&cwd)?.to_string_lossy().into_owned();
+    let saved_buffer = open_buffer_and_id(&service, &connection_id, &saved).await?;
+    exec_lua_json(
+        &service,
+        &connection_id,
+        &format!("vim.api.nvim_buf_set_lines({saved_buffer}, 1, 2, false, {{ 'B-edited' }})"),
+    )
+    .await?;
+    let edited = call_read_tool(
+        &service,
+        &connection_id,
+        json!({ "buffer_id": saved_buffer }),
+        0,
+        -1,
+    )
+    .await?;
+    assert_eq!(edited, "A\nB-edited\nC");
+    for document in [
+        json!({ "project_relative_path": saved_relative }),
+        json!({ "absolute_path": saved.to_string_lossy() }),
+    ] {
+        let on_disk = call_read_tool(&service, &connection_id, document.clone(), 0, -1).await?;
+        assert_eq!(on_disk, "A\nB\nC", "{document}");
+    }
 
     service.cancel().await?;
     Ok(())
