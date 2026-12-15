@@ -11,11 +11,15 @@ use rmcp::{
 };
 use tracing::instrument;
 
-use super::core::{NeovimMcpServer, connect_target, find_get_all_targets};
+use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_all_targets};
 use super::lua_tools;
 use crate::{
     logging::{connection_context_id, preview_text, request_context_id},
-    neovim::{DocumentIdentifier, NeovimClient, Position, string_or_struct},
+    neovim::{
+        DocumentIdentifier, NeovimClient, Position,
+        selection::{self, SelectionCriteria},
+        string_or_struct,
+    },
 };
 
 /// Check if the given address looks like a Unix socket path that should not be used with connect_tcp
@@ -63,6 +67,9 @@ fn is_unix_socket_path(address: &str) -> bool {
 pub struct ConnectNvimRequest {
     /// target can be a unix socket path or a TCP address
     pub target: String,
+    /// Optional identity to verify before this connection is bound
+    #[serde(default)]
+    pub expected: Option<ExpectedIdentity>,
 }
 
 /// New parameter struct for connection-aware requests
@@ -70,6 +77,42 @@ pub struct ConnectNvimRequest {
 pub struct ConnectionRequest {
     /// Unique identifier for the target Neovim instance
     pub connection_id: String,
+}
+
+/// Optional filters for listing discovered instances
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct ListInstancesRequest {
+    /// Include instances from every project. Defaults to the current project.
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Criteria used to resolve exactly one instance
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct InstanceSelector {
+    /// Match the instance's reported process ID
+    #[serde(default)]
+    pub pid: Option<u64>,
+    /// Match an exact address or one of its discovered aliases
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Match a project root or a subdirectory of it
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Require this file to be loaded in the instance; the file is never opened
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+impl From<&InstanceSelector> for SelectionCriteria {
+    fn from(selector: &InstanceSelector) -> Self {
+        Self {
+            pid: selector.pid,
+            target: selector.target.clone(),
+            project: selector.project.clone(),
+            file: selector.file.clone(),
+        }
+    }
 }
 
 /// Lua execution request
@@ -159,6 +202,10 @@ impl NeovimMcpServer {
             get_targets,
             connect,
             read,
+            list_instances,
+            inspect_instance,
+            resolve_instance,
+            connection_status,
         }
     }
 
@@ -192,11 +239,145 @@ impl NeovimMcpServer {
         Ok(CallToolResult::success(vec![Content::json(targets)?]))
     }
 
+    #[tool(
+        description = "List discovered Neovim instances from plugin, native runtime and explicit addresses"
+    )]
+    #[instrument(skip_all)]
+    pub async fn list_instances(
+        &self,
+        Parameters(ListInstancesRequest { all }): Parameters<ListInstancesRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let list = selection::list_instances(all).await;
+        Ok(CallToolResult::success(vec![Content::json(list)?]))
+    }
+
+    #[tool(
+        description = "Inspect one verified instance: identity, project, loaded buffers and probe capabilities"
+    )]
+    #[instrument(skip_all)]
+    pub async fn inspect_instance(
+        &self,
+        Parameters(selector): Parameters<InstanceSelector>,
+    ) -> Result<CallToolResult, McpError> {
+        let criteria = SelectionCriteria::from(&selector);
+        if criteria.is_empty() {
+            return Err(McpError::invalid_params(
+                "inspect_instance needs at least one of pid, target, project or file",
+                None,
+            ));
+        }
+        let report = selection::resolve_instances(&criteria, false).await;
+        match report.resolution {
+            selection::SelectionResolution::Unique(facts) => {
+                let (buffers, buffer_warning) =
+                    selection::buffer_summary(&facts.instance.target).await;
+                let mut warnings = report.warnings;
+                let buffers_readable = buffer_warning.is_none();
+                if let Some(warning) = buffer_warning {
+                    warnings.push(warning);
+                }
+                Ok(CallToolResult::success(vec![Content::json(
+                    serde_json::json!({
+                        "status": "unique",
+                        "instance": facts.instance,
+                        "buffers": buffers,
+                        "capabilities": {
+                            "read_only_probe": true,
+                            "loaded_buffers": buffers_readable,
+                        },
+                        "warnings": warnings,
+                        "complete": report.complete,
+                    }),
+                )?]))
+            }
+            selection::SelectionResolution::Ambiguous(candidates) => Err(McpError::invalid_params(
+                "instance selection is ambiguous; choose one candidate",
+                Some(serde_json::json!({
+                    "status": "ambiguous",
+                    "candidates": candidates,
+                    "warnings": report.warnings,
+                })),
+            )),
+            selection::SelectionResolution::NotFound { reason } => Err(McpError::invalid_params(
+                reason,
+                Some(serde_json::json!({
+                    "status": "not_found",
+                    "warnings": report.warnings,
+                    "complete": report.complete,
+                })),
+            )),
+        }
+    }
+
+    #[tool(
+        description = "Resolve exactly one discovered instance without connecting; returns candidates when ambiguous"
+    )]
+    #[instrument(skip_all)]
+    pub async fn resolve_instance(
+        &self,
+        Parameters(selector): Parameters<InstanceSelector>,
+    ) -> Result<CallToolResult, McpError> {
+        let criteria = SelectionCriteria::from(&selector);
+        if criteria.is_empty() {
+            return Err(McpError::invalid_params(
+                "resolve_instance needs at least one of pid, target, project or file",
+                None,
+            ));
+        }
+        let report = selection::resolve_instances(&criteria, false).await;
+        match report.resolution {
+            selection::SelectionResolution::Unique(facts) => {
+                Ok(CallToolResult::success(vec![Content::json(
+                    serde_json::json!({
+                        "status": "unique",
+                        "instance": facts.instance,
+                        "warnings": report.warnings,
+                        "complete": report.complete,
+                    }),
+                )?]))
+            }
+            selection::SelectionResolution::Ambiguous(candidates) => Err(McpError::invalid_params(
+                "instance selection is ambiguous; choose one candidate",
+                Some(serde_json::json!({
+                    "status": "ambiguous",
+                    "candidates": candidates,
+                    "warnings": report.warnings,
+                })),
+            )),
+            selection::SelectionResolution::NotFound { reason } => Err(McpError::invalid_params(
+                reason,
+                Some(serde_json::json!({
+                    "status": "not_found",
+                    "warnings": report.warnings,
+                    "complete": report.complete,
+                })),
+            )),
+        }
+    }
+
+    #[tool(
+        description = "Report this session's bindings: generation, state, identity and last probe time"
+    )]
+    #[instrument(skip_all)]
+    pub async fn connection_status(&self) -> Result<CallToolResult, McpError> {
+        let connections = self.refresh_connection_liveness().await;
+        let count = connections.len();
+        Ok(CallToolResult::success(vec![Content::json(
+            serde_json::json!({
+                "connections": connections,
+                "count": count,
+            }),
+        )?]))
+    }
+
     #[tool]
     #[instrument(skip_all)]
     pub async fn connect(
         &self,
-        Parameters(ConnectNvimRequest { target: path }): Parameters<ConnectNvimRequest>,
+        Parameters(ConnectNvimRequest {
+            target: path,
+            expected,
+        }): Parameters<ConnectNvimRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = request_context_id(&ctx, "connect");
@@ -214,7 +395,8 @@ impl NeovimMcpServer {
         // Dispatch to the path or TCP transport based on the target string.
         let client = connect_target(&path).await?;
 
-        self.setup_new_client(&connection_id, client, &ctx).await?;
+        self.setup_new_client(&connection_id, client, expected.as_ref(), &ctx)
+            .await?;
 
         if let Some(old_client) = old_client {
             self.stop_traces_on_client(&connection_id, old_client.as_ref())
@@ -236,7 +418,10 @@ impl NeovimMcpServer {
     #[instrument(skip_all)]
     pub async fn connect_tcp(
         &self,
-        Parameters(ConnectNvimRequest { target: address }): Parameters<ConnectNvimRequest>,
+        Parameters(ConnectNvimRequest {
+            target: address,
+            expected,
+        }): Parameters<ConnectNvimRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = request_context_id(&ctx, "connect_tcp");
@@ -275,7 +460,7 @@ impl NeovimMcpServer {
         let mut client = NeovimClient::default();
         client.connect_tcp(&address).await?;
 
-        self.setup_new_client(&connection_id, Arc::new(client), &ctx)
+        self.setup_new_client(&connection_id, Arc::new(client), expected.as_ref(), &ctx)
             .await?;
 
         if let Some(old_client) = old_client {

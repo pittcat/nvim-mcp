@@ -38,11 +38,25 @@ pub enum DiscoverySource {
     Native,
 }
 
+impl DiscoverySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Environment => "environment",
+            Self::Plugin => "plugin",
+            Self::Native => "native",
+        }
+    }
+}
+
 /// One verified Neovim instance.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DiscoveredInstance {
     pub target: String,
     pub source: DiscoverySource,
+    /// Additional addresses that reach the same process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub identity: InstanceIdentity,
     /// Git root of the instance's live working directory, or the canonical
     /// directory when it is not inside a repository.
@@ -99,6 +113,14 @@ pub struct DiscoveryReport {
     /// False when the round budget was exhausted before every candidate was
     /// probed; the reported instances are still valid.
     pub complete: bool,
+}
+
+/// Project root of the process's current working directory.
+pub fn current_project_root() -> String {
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    resolve_project_root(&cwd)
 }
 
 /// Whether an address belongs to this service's debug sandbox.
@@ -158,8 +180,23 @@ fn git_root(dir: &str) -> Option<String> {
     (!root.is_empty()).then(|| root.to_string())
 }
 
+/// Overrides the plugin socket directory (used by tests and embedders).
+pub const PLUGIN_DIR_ENV: &str = "NVIM_MCP_PLUGIN_DIR";
+/// Overrides the Neovim runtime directory (used by tests and embedders).
+pub const RUNTIME_DIR_ENV: &str = "NVIM_MCP_RUNTIME_DIR";
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The directory where the Lua plugin writes its sockets.
 fn plugin_dir() -> PathBuf {
+    if let Some(dir) = env_dir(PLUGIN_DIR_ENV) {
+        return dir;
+    }
     if cfg!(target_os = "windows") {
         std::env::var("TEMP")
             .map(PathBuf::from)
@@ -191,6 +228,9 @@ pub fn default_runtime_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        if let Some(dir) = env_dir(RUNTIME_DIR_ENV) {
+            return vec![dir];
+        }
         if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
             && !runtime.is_empty()
         {
@@ -334,7 +374,8 @@ fn scope_for(target: &str) -> IdentityScope {
     }
 }
 
-async fn connect_candidate(
+/// Open one transient read-only channel to a candidate address.
+pub(crate) async fn connect_candidate(
     target: &str,
 ) -> Result<Arc<dyn NeovimClientTrait + Send + Sync>, NeovimError> {
     if scope_for(target) == IdentityScope::Remote {
@@ -465,6 +506,7 @@ async fn probe_candidate(
         ProbeOutcome::Found(DiscoveredInstance {
             target: candidate.target,
             source: candidate.source,
+            aliases: Vec::new(),
             identity,
             project_root: project_root_found,
         }),
@@ -534,14 +576,18 @@ pub async fn discover_instances(options: &DiscoveryOptions) -> DiscoveryReport {
     }
 
     found.sort_by_key(|(index, _)| *index);
-    let mut seen = HashSet::new();
-    let mut instances = Vec::with_capacity(found.len());
+    let mut index_by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut instances: Vec<DiscoveredInstance> = Vec::with_capacity(found.len());
     for (_, instance) in found {
         let key = match instance.identity.pid {
             Some(pid) => format!("{:?}:{pid}", instance.identity.scope),
             None => instance.target.clone(),
         };
-        if seen.insert(key) {
+        if let Some(&existing) = index_by_key.get(&key) {
+            instances[existing].aliases.push(instance.target);
+        } else {
+            index_by_key.insert(key, instances.len());
             instances.push(instance);
         }
     }

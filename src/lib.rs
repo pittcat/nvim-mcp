@@ -6,6 +6,10 @@ mod server;
 #[cfg(test)]
 pub mod test_utils;
 
+pub use neovim::selection::{
+    BufferSummary, InstanceList, InstanceSummary, SelectionCriteria, SelectionResolution,
+    buffer_summary, list_instances, resolve_instances,
+};
 pub use server::{
     NeovimMcpServer,
     core::{

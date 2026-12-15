@@ -42,6 +42,7 @@ pub struct ConnectionRecord {
     pub generation: u64,
     pub identity: Option<InstanceIdentity>,
     pub state: ConnectionState,
+    pub last_probe_ms: Option<u64>,
 }
 
 /// A coherent, cloned view of one connection taken under a single lock pass.
@@ -53,6 +54,7 @@ pub struct ConnectionSnapshot {
     pub generation: u64,
     pub identity: Option<InstanceIdentity>,
     pub state: ConnectionState,
+    pub last_probe_ms: Option<u64>,
 }
 
 /// The result of a liveness probe for one connection, ready for listing.
@@ -65,6 +67,34 @@ pub struct ConnectionStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<InstanceIdentity>,
     pub state: ConnectionState,
+    /// Unix milliseconds of the last completed liveness probe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_probe_ms: Option<u64>,
+}
+
+/// Optional identity the caller expects a target to have at bind time.
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct ExpectedIdentity {
+    /// Expected process ID reported by the instance
+    #[serde(default)]
+    pub pid: Option<u64>,
+    /// Expected `v:servername`
+    #[serde(default)]
+    pub servername: Option<String>,
+}
+
+impl ExpectedIdentity {
+    pub fn is_empty(&self) -> bool {
+        self.pid.is_none() && self.servername.is_none()
+    }
+
+    fn matches(&self, identity: &InstanceIdentity) -> bool {
+        self.pid.is_none_or(|pid| identity.pid == Some(pid))
+            && self
+                .servername
+                .as_deref()
+                .is_none_or(|name| identity.servername.as_deref() == Some(name))
+    }
 }
 
 /// The identity scope implied by a target string.
@@ -237,6 +267,7 @@ impl NeovimMcpServer {
                 generation: 0,
                 identity: None,
                 state: ConnectionState::Active,
+                last_probe_ms: None,
             });
         let generation = entry.generation.saturating_add(1);
         let target = client.target();
@@ -246,6 +277,7 @@ impl NeovimMcpServer {
             generation,
             identity,
             state: ConnectionState::Active,
+            last_probe_ms: Some(now_millis()),
         };
         generation
     }
@@ -261,6 +293,7 @@ impl NeovimMcpServer {
                 generation: record.generation,
                 identity: record.identity.clone(),
                 state: record.state,
+                last_probe_ms: record.last_probe_ms,
             }
         })
     }
@@ -278,6 +311,7 @@ impl NeovimMcpServer {
                     generation: record.generation,
                     identity: record.identity.clone(),
                     state: record.state,
+                    last_probe_ms: record.last_probe_ms,
                 }
             })
             .collect()
@@ -298,6 +332,15 @@ impl NeovimMcpServer {
             && entry.generation == generation
         {
             entry.state = ConnectionState::Unresponsive;
+        }
+    }
+
+    /// Record the time of the last completed probe for this generation.
+    fn mark_probed_if(&self, connection_id: &str, generation: u64, probed_at: u64) {
+        if let Some(mut entry) = self.nvim_clients.get_mut(connection_id)
+            && entry.generation == generation
+        {
+            entry.last_probe_ms = Some(probed_at);
         }
     }
 
@@ -325,23 +368,29 @@ impl NeovimMcpServer {
             .await
             {
                 Ok(identity) => {
+                    let probed_at = now_millis();
                     self.update_identity_if(&snap.connection_id, snap.generation, identity.clone());
+                    self.mark_probed_if(&snap.connection_id, snap.generation, probed_at);
                     statuses.push(ConnectionStatus {
                         connection_id: snap.connection_id,
                         target: snap.target,
                         generation: snap.generation,
                         identity: Some(identity),
                         state: ConnectionState::Active,
+                        last_probe_ms: Some(probed_at),
                     });
                 }
                 Err(NeovimError::Timeout(_)) => {
+                    let probed_at = now_millis();
                     self.mark_unresponsive(&snap.connection_id, snap.generation);
+                    self.mark_probed_if(&snap.connection_id, snap.generation, probed_at);
                     statuses.push(ConnectionStatus {
                         connection_id: snap.connection_id,
                         target: snap.target,
                         generation: snap.generation,
                         identity: snap.identity,
                         state: ConnectionState::Unresponsive,
+                        last_probe_ms: Some(probed_at),
                     });
                 }
                 Err(e) => {
@@ -691,11 +740,47 @@ impl NeovimMcpServer {
         &self,
         connection_id: &String,
         client: SharedNeovimClient,
+        expected: Option<&ExpectedIdentity>,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         let context_id = request_context_id(ctx, "setup_client");
         let mut should_notify = self.nvim_clients.is_empty();
         info!(context_id = %context_id, "Registering new client: {}", connection_id);
+
+        let target = client.target().unwrap_or_default();
+        let identity = crate::neovim::probe_identity(
+            client.as_ref(),
+            identity_scope_for(&target),
+            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
+        .ok();
+
+        if let Some(expected) = expected
+            && !expected.is_empty()
+        {
+            let Some(identity) = identity.as_ref() else {
+                let _ = client.disconnect().await;
+                return Err(McpError::internal_error(
+                    "Could not verify the target's identity before binding; disconnect it explicitly to replace the binding",
+                    None,
+                ));
+            };
+            if !expected.matches(identity) {
+                let observed = serde_json::to_value(identity).unwrap_or_default();
+                let _ = client.disconnect().await;
+                return Err(McpError::invalid_params(
+                    "Target identity does not match the expected instance",
+                    Some(serde_json::json!({
+                        "expected": {
+                            "pid": expected.pid,
+                            "servername": expected.servername,
+                        },
+                        "observed": observed,
+                    })),
+                ));
+            }
+        }
 
         // Discover and register Lua tools for this connection
         if let Err(e) =
@@ -711,14 +796,6 @@ impl NeovimMcpServer {
             should_notify = true;
         }
 
-        let target = client.target().unwrap_or_default();
-        let identity = crate::neovim::probe_identity(
-            client.as_ref(),
-            identity_scope_for(&target),
-            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
-        )
-        .await
-        .ok();
         self.install_client_with_identity(connection_id, client, identity);
 
         if should_notify {
@@ -750,6 +827,14 @@ impl Default for NeovimMcpServer {
 /// Generate BLAKE3 hash from input string
 pub fn b3sum(input: &str) -> String {
     blake3::hash(input.as_bytes()).to_hex().to_string()
+}
+
+/// Unix milliseconds, used for probe timestamps.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Get git root directory

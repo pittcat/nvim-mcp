@@ -59,6 +59,11 @@ impl ServerHandler for NeovimMcpServer {
                 "Tool Registration Overview",
                 Some("Overview of all tools and their connection mappings"),
             ),
+            new_resource(
+                "nvim-instances://",
+                "Discovered Neovim Instances",
+                Some("Verified instances in the current project, with aliases and warnings"),
+            ),
         ];
 
         // Add connection-specific resources
@@ -116,6 +121,20 @@ impl ServerHandler for NeovimMcpServer {
                         serde_json::to_string_pretty(&connections).map_err(|e| {
                             McpError::internal_error(
                                 "Failed to serialize connections",
+                                Some(json!({"error": e.to_string()})),
+                            )
+                        })?,
+                        uri,
+                    )],
+                })
+            }
+            "nvim-instances://" => {
+                let list = crate::neovim::selection::list_instances(false).await;
+                Ok(ReadResourceResult {
+                    contents: vec![ResourceContents::text(
+                        serde_json::to_string_pretty(&list).map_err(|e| {
+                            McpError::internal_error(
+                                "Failed to serialize instances",
                                 Some(json!({"error": e.to_string()})),
                             )
                         })?,

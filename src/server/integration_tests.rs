@@ -2100,3 +2100,390 @@ async fn test_same_path_new_pid_routes_to_new_instance() -> Result<(), Box<dyn s
 
     Ok(())
 }
+
+// ---- Discovery queries (U5) ----
+
+#[cfg(unix)]
+mod discovery_queries {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command as StdCommand, Stdio};
+    use std::time::{Duration, Instant};
+
+    use rmcp::{
+        model::ResourceContents,
+        serde_json::{Map, Value, json},
+        service::{RoleClient, RunningService, ServiceExt},
+        transport::TokioChildProcess,
+    };
+
+    use crate::test_utils::get_compiled_binary;
+
+    use super::{ReadResourceRequestParams, call_tool_req};
+
+    type Mcp = RunningService<RoleClient, ()>;
+
+    /// Isolated discovery directories and a project fixture so host instances
+    /// are never observed.
+    struct Sandbox {
+        temp: tempfile::TempDir,
+        runtime: PathBuf,
+        plugin: PathBuf,
+        project: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let temp = tempfile::TempDir::new().expect("tempdir");
+            let runtime = temp.path().join("runtime");
+            let plugin = temp.path().join("plugin");
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let project = std::fs::canonicalize(project).unwrap();
+            Self {
+                temp,
+                runtime,
+                plugin,
+                project,
+            }
+        }
+
+        fn other_project(&self) -> PathBuf {
+            let dir = self.temp.path().join("other");
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::canonicalize(dir).unwrap()
+        }
+
+        async fn start_nvim(
+            &self,
+            socket_name: &str,
+            cwd: Option<&Path>,
+            file: Option<&Path>,
+        ) -> Nvim {
+            let socket = self.runtime.join(socket_name);
+            let mut command = StdCommand::new("nvim");
+            command
+                .args(["-n", "-i", "NONE", "-u", "NONE", "--headless", "--listen"])
+                .arg(&socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            if let Some(file) = file {
+                command.arg(file);
+            }
+            let mut child = command.spawn().expect("start nvim");
+            let started = Instant::now();
+            loop {
+                if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(10) {
+                    let _ = child.kill();
+                    panic!("nvim did not listen on {}", socket.display());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Nvim { child, socket }
+        }
+
+        async fn service(&self, cwd: &Path) -> Mcp {
+            let mut command = tokio::process::Command::new(get_compiled_binary());
+            command
+                .args(["--connect", "manual"])
+                .current_dir(cwd)
+                .env("NVIM_MCP_PLUGIN_DIR", &self.plugin)
+                .env("NVIM_MCP_RUNTIME_DIR", &self.runtime)
+                .env_remove("NVIM");
+            ().serve(TokioChildProcess::new(command).expect("spawn nvim-mcp"))
+                .await
+                .expect("serve nvim-mcp")
+        }
+
+        fn cli_list(&self, cwd: &Path, all: bool) -> Value {
+            let mut command = StdCommand::new(get_compiled_binary());
+            command.args(["instances", "list", "--json"]);
+            if all {
+                command.arg("--all");
+            }
+            let output = command
+                .current_dir(cwd)
+                .env("NVIM_MCP_PLUGIN_DIR", &self.plugin)
+                .env("NVIM_MCP_RUNTIME_DIR", &self.runtime)
+                .env_remove("NVIM")
+                .output()
+                .expect("run nvim-mcp");
+            assert!(
+                output.status.success(),
+                "CLI list failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).expect("CLI list should print JSON")
+        }
+    }
+
+    struct Nvim {
+        child: Child,
+        socket: PathBuf,
+    }
+
+    impl Nvim {
+        fn pid(&self) -> u64 {
+            self.child.id() as u64
+        }
+
+        fn socket(&self) -> String {
+            self.socket.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Nvim {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    async fn call_json(service: &Mcp, name: &str, arguments: Value) -> Result<Value, String> {
+        let mut map = Map::new();
+        if let Some(object) = arguments.as_object() {
+            for (key, value) in object {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        match service.call_tool(call_tool_req(name, Some(map))).await {
+            Ok(result) => {
+                let text = result
+                    .content
+                    .first()
+                    .and_then(|content| content.as_text())
+                    .map(|content| content.text.clone())
+                    .unwrap_or_default();
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("{name} returned invalid JSON: {e}: {text}"))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn read_instances(service: &Mcp) -> Result<Value, Box<dyn std::error::Error>> {
+        let result = service
+            .read_resource(ReadResourceRequestParams {
+                meta: None,
+                uri: "nvim-instances://".to_string(),
+            })
+            .await?;
+        let text = result
+            .contents
+            .into_iter()
+            .find_map(|content| match content {
+                ResourceContents::TextResourceContents { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    fn instance_pids(list: &Value) -> Vec<u64> {
+        list["instances"]
+            .as_array()
+            .expect("instances array")
+            .iter()
+            .filter_map(|instance| instance["pid"].as_u64())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_instances_matches_cli_and_does_not_bind() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let listed = call_json(&service, "list_instances", json!({"all": true}))
+            .await
+            .expect("list_instances");
+        assert_eq!(instance_pids(&listed), vec![nvim.pid()]);
+        assert_eq!(listed["instances"][0]["source"], "native");
+
+        let resource = read_instances(&service).await?;
+        assert_eq!(
+            instance_pids(&resource),
+            vec![nvim.pid()],
+            "the resource must report the same process set"
+        );
+
+        let cli = sandbox.cli_list(&sandbox.project, true);
+        assert_eq!(
+            instance_pids(&cli),
+            instance_pids(&listed),
+            "CLI JSON and MCP must report the same process set"
+        );
+
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(
+            status["count"], 0,
+            "queries must not register a connection: {status}"
+        );
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inspect_instance_reports_identity_and_buffers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox.start_nvim("native.sock", None, Some(&file)).await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let inspected = call_json(&service, "inspect_instance", json!({"pid": nvim.pid()}))
+            .await
+            .expect("inspect_instance");
+        assert_eq!(inspected["status"], "unique");
+        assert_eq!(inspected["instance"]["identity"]["pid"], nvim.pid());
+        assert_eq!(inspected["instance"]["target"], nvim.socket());
+        assert_eq!(inspected["capabilities"]["read_only_probe"], true);
+        let buffers = inspected["buffers"]["loaded"]
+            .as_array()
+            .expect("loaded buffers");
+        assert!(
+            buffers
+                .iter()
+                .any(|buffer| buffer.as_str() == Some(file.to_string_lossy().as_ref())),
+            "buffers should include the loaded fixture: {buffers:?}"
+        );
+
+        let other = sandbox.other_project();
+        let conflict = call_json(
+            &service,
+            "inspect_instance",
+            json!({"pid": nvim.pid(), "project": other}),
+        )
+        .await
+        .expect_err("a pid outside the requested project must not match");
+        assert!(conflict.contains("no instance matched"), "{conflict}");
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_instance_reports_ambiguity_and_narrows_by_pid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let first = sandbox
+            .start_nvim("first.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let second = sandbox
+            .start_nvim("second.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let ambiguous = call_json(
+            &service,
+            "resolve_instance",
+            json!({"project": sandbox.project, "file": "src/main.rs"}),
+        )
+        .await
+        .expect_err("two instances with the same file must be ambiguous");
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+
+        let inspected = call_json(
+            &service,
+            "inspect_instance",
+            json!({"project": sandbox.project, "file": "src/main.rs"}),
+        )
+        .await
+        .expect_err("inspect_instance must reject an ambiguous selection");
+        assert!(inspected.contains("ambiguous"), "{inspected}");
+
+        let narrowed = call_json(&service, "resolve_instance", json!({"pid": second.pid()}))
+            .await
+            .expect("a pid must narrow the selection");
+        assert_eq!(narrowed["status"], "unique");
+        assert_eq!(narrowed["instance"]["target"], second.socket());
+        assert_ne!(narrowed["instance"]["identity"]["pid"], first.pid());
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_verifies_expected_identity_and_status_prunes_exited()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let nvim = sandbox.start_nvim("native.sock", None, None).await;
+        let service = sandbox.service(&sandbox.project).await;
+        let target = nvim.socket();
+
+        let mismatch = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": nvim.pid() + 1}}),
+        )
+        .await
+        .expect_err("a mismatched expected pid must be rejected");
+        assert!(
+            mismatch.contains("identity does not match") || mismatch.contains("does not match"),
+            "{mismatch}"
+        );
+        let after_mismatch = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(
+            after_mismatch["count"], 0,
+            "a rejected bind must not register a connection: {after_mismatch}"
+        );
+
+        let connected = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": nvim.pid()}}),
+        )
+        .await
+        .expect("a matching expected pid must bind");
+        assert_eq!(connected["status"], "connected");
+        let connection_id = connected["connection_id"].as_str().unwrap().to_string();
+
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status["count"], 1);
+        let entry = &status["connections"][0];
+        assert_eq!(entry["connection_id"], connection_id);
+        assert_eq!(entry["state"], "active");
+        assert_eq!(entry["identity"]["pid"], nvim.pid());
+        assert!(
+            entry["generation"].as_u64().unwrap() >= 1,
+            "a bound connection has a generation: {entry}"
+        );
+        assert!(
+            entry["last_probe_ms"].as_u64().is_some(),
+            "a probe records its completion time: {entry}"
+        );
+
+        drop(nvim);
+        let pruned = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(
+            pruned["count"], 0,
+            "an exited instance must be pruned: {pruned}"
+        );
+
+        service.cancel().await?;
+        Ok(())
+    }
+}

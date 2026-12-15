@@ -3,6 +3,7 @@ mod connection;
 pub mod discovery;
 mod error;
 pub mod identity;
+pub mod selection;
 
 #[cfg(test)]
 pub mod integration_tests;

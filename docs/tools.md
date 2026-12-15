@@ -11,6 +11,7 @@ from Neovim Lua are described under [Dynamic tools](#dynamic-tools).
 
 - **`connect`**: Connect via Unix socket/named pipe
   - Parameters: `target` (string) - Socket path from get_targets
+  - Optional: `expected` (`pid`, `servername`) - verify the instance before binding
   - Returns: `connection_id` (string) - Deterministic connection identifier
 
 - **`connect_tcp`**: Connect via TCP
@@ -20,6 +21,38 @@ from Neovim Lua are described under [Dynamic tools](#dynamic-tools).
 
 - **`disconnect`**: Disconnect from specific Neovim instance
   - Parameters: `connection_id` (string) - Connection identifier to disconnect
+
+## Instance Discovery
+
+These tools discover verified instances without registering a connection. They
+are available even when nothing is connected yet.
+
+- **`list_instances`**: Discover verified instances
+  - Parameters: `all` (boolean, optional) - Include every project
+    instead of the current one
+  - Returns: `instances` (array with `pid`, `target`, `source`, `aliases`,
+    `project_root`, `version`), `warnings`, `complete`
+  - An empty list is a successful result
+
+- **`inspect_instance`**: Inspect exactly one instance
+  - Parameters: at least one of `pid` (number), `target` (string),
+    `project` (string), `file` (string)
+  - Returns: identity, project, loaded-buffer summary and probe capabilities
+  - `file` only matches an already-loaded buffer; it is never opened
+  - Ambiguous or empty selections return the candidates or the unmet criteria
+
+- **`resolve_instance`**: Resolve one instance for a follow-up operation
+  - Parameters: at least one of `pid`, `target`, `project`, `file`
+  - Returns the unique verified instance or the candidate list
+  - Does not register a connection
+
+- **`connection_status`**: Report this session's bindings
+  - Returns: `connections` (`connection_id`, `target`, `generation`, `state`,
+    `identity`, `last_probe_ms`) and `count`
+  - Confirmed-dead connections are removed; empty is a success
+
+The `nvim-instances://` resource returns the same process set as
+`list_instances` for the current project.
 
 ## Connection Error Handling
 

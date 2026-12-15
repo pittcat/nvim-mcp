@@ -19,8 +19,9 @@ use rmcp::{
 use tracing::{error, info, warn};
 
 use nvim_mcp::{
-    NeovimMcpServer, TargetKind, auto_connect_current_project_targets, auto_connect_single_target,
-    classify_target, http_transport, logging::init_logging,
+    NeovimMcpServer, SelectionCriteria, SelectionResolution, TargetKind,
+    auto_connect_current_project_targets, auto_connect_single_target, buffer_summary,
+    classify_target, http_transport, list_instances, logging::init_logging, resolve_instances,
 };
 use skills::{INSTALL_AFTER_HELP, SETUP_GUIDE, SKILLS_LONG_HELP, TOP_LEVEL_LONG_HELP};
 
@@ -138,6 +139,63 @@ enum Commands {
     /// Print the offline setup guide for Neovim and MCP clients
     #[command(long_about = SETUP_GUIDE)]
     Setup,
+    /// Discover, inspect and check Neovim instances
+    Instances {
+        #[command(subcommand)]
+        command: InstancesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum InstancesCommand {
+    /// List verified instances (current project by default)
+    List(InstancesListArgs),
+    /// Inspect one verified instance
+    Inspect(InstancesInspectArgs),
+    /// Report reachability of verified instances
+    Status(InstancesStatusArgs),
+}
+
+#[derive(Args)]
+struct InstancesListArgs {
+    /// Include instances from every project
+    #[arg(long)]
+    all: bool,
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("selector")
+        .required(true)
+        .multiple(true)
+        .args(["pid", "target", "project", "file"])
+))]
+struct InstancesInspectArgs {
+    /// Match the instance's reported process ID
+    #[arg(long)]
+    pid: Option<u64>,
+    /// Match an exact address
+    #[arg(long)]
+    target: Option<String>,
+    /// Match a project root or a subdirectory of it
+    #[arg(long)]
+    project: Option<String>,
+    /// Require this file to be loaded (never opened)
+    #[arg(long)]
+    file: Option<String>,
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct InstancesStatusArgs {
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -199,6 +257,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         match command {
             Commands::Skills { command } => run_skills(command)?,
             Commands::Setup => print!("{SETUP_GUIDE}"),
+            Commands::Instances { command } => run_instances(command).await?,
         }
         return Ok(());
     }
@@ -262,6 +321,163 @@ fn run_install(args: InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     Ok(())
+}
+
+async fn run_instances(command: InstancesCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        InstancesCommand::List(args) => {
+            let list = list_instances(args.all).await;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                render_instance_list(&list);
+            }
+            for warning in &list.warnings {
+                eprintln!("warning: {warning}");
+            }
+            Ok(())
+        }
+        InstancesCommand::Inspect(args) => {
+            let criteria = SelectionCriteria {
+                pid: args.pid,
+                target: args.target,
+                project: args.project,
+                file: args.file,
+            };
+            let report = resolve_instances(&criteria, false).await;
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+            match report.resolution {
+                SelectionResolution::Unique(facts) => {
+                    let (buffers, buffer_warning) = buffer_summary(&facts.instance.target).await;
+                    if let Some(warning) = &buffer_warning {
+                        eprintln!("warning: {warning}");
+                    }
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "unique",
+                                "instance": facts.instance,
+                                "buffers": buffers,
+                                "complete": report.complete,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "pid: {}",
+                            facts
+                                .instance
+                                .identity
+                                .pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "-".to_string())
+                        );
+                        println!("target: {}", facts.instance.target);
+                        println!("source: {}", facts.instance.source.as_str());
+                        println!(
+                            "project: {}",
+                            facts.instance.project_root.as_deref().unwrap_or("-")
+                        );
+                        println!(
+                            "cwd: {}",
+                            facts.instance.identity.cwd.as_deref().unwrap_or("-")
+                        );
+                        println!(
+                            "servername: {}",
+                            facts.instance.identity.servername.as_deref().unwrap_or("-")
+                        );
+                        println!(
+                            "version: {}",
+                            facts.instance.identity.version.as_deref().unwrap_or("-")
+                        );
+                        if !facts.instance.aliases.is_empty() {
+                            println!("aliases: {}", facts.instance.aliases.join(", "));
+                        }
+                        println!(
+                            "buffers ({} loaded{}):",
+                            buffers.total,
+                            if buffers.truncated { ", truncated" } else { "" }
+                        );
+                        for buffer in &buffers.loaded {
+                            println!("  {buffer}");
+                        }
+                    }
+                    Ok(())
+                }
+                SelectionResolution::Ambiguous(candidates) => {
+                    let mut message = String::from("instance selection is ambiguous; candidates:");
+                    for candidate in candidates {
+                        message.push_str(&format!(
+                            "\n  pid={} target={}",
+                            candidate
+                                .identity
+                                .pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            candidate.target
+                        ));
+                    }
+                    Err(message.into())
+                }
+                SelectionResolution::NotFound { reason } => Err(reason.into()),
+            }
+        }
+        InstancesCommand::Status(args) => {
+            let list = list_instances(false).await;
+            if args.json {
+                let instances: Vec<_> = list
+                    .instances
+                    .iter()
+                    .map(|instance| {
+                        serde_json::json!({
+                            "reachable": true,
+                            "pid": instance.pid,
+                            "target": instance.target,
+                            "project": instance.project_root,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "instances": instances,
+                        "warnings": list.warnings,
+                        "complete": list.complete,
+                    }))?
+                );
+            } else {
+                render_instance_list(&list);
+            }
+            for warning in &list.warnings {
+                eprintln!("warning: {warning}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_instance_list(list: &nvim_mcp::InstanceList) {
+    if list.instances.is_empty() {
+        println!("No Neovim instances found.");
+        return;
+    }
+    for instance in &list.instances {
+        println!(
+            "pid={} source={} target={} project={}",
+            instance
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            instance.source,
+            instance.target,
+            instance.project_root.as_deref().unwrap_or("-")
+        );
+        if !instance.aliases.is_empty() {
+            println!("  aliases: {}", instance.aliases.join(", "));
+        }
+    }
 }
 
 async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
