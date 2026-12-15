@@ -18,15 +18,16 @@ Status labels:
 | Manifest and list | `cargo test --test skills_catalog` | verified: 3 passed |
 | Help, dispatch and exit codes | `cargo test --test skills_cli` | verified: 12 passed |
 | Install, preview and conflicts | `cargo test --test skills_install` | verified: 8 passed |
+| Instance discovery, selection and CLI | `cargo test --test instances_cli` | verified: 14 passed |
 | Private manifest unit tests | `cargo test --bin nvim-mcp skills::` | verified: 23 passed (nine-entry catalog) |
-| Package and offline install | `scripts/check-skills-package.sh` | verified: 15 package files; the Cargo binary passed list/install checks with proxy variables pointed at a closed port and `CARGO_NET_OFFLINE=true`; the Nix binary was skipped |
-| Full regression suite | `./scripts/run-test.sh --no-fail-fast -- --show-output` with `HTTP_PROXY`/`HTTPS_PROXY` and lowercase variants unset | verified: 198 passed, 0 failed (153 lib, 22 binary, 3 catalog, 12 CLI, 8 install) |
+| Package and offline install | `scripts/check-skills-package.sh` | verified: nine catalog entries; the Cargo binary passed list/install checks with proxy variables pointed at a closed port and `CARGO_NET_OFFLINE=true`; the Nix binary was skipped |
+| Full regression suite | `./scripts/run-test.sh --no-fail-fast -- --show-output` with `NO_PROXY`/`no_proxy` set to `127.0.0.1,localhost` | verified: 301 passed, 0 failed (241 lib, 23 binary, 14 instances, 3 catalog, 12 CLI, 8 install) |
 
 The full suite was first run with the environment's `HTTP_PROXY` pointing at an
 internal proxy; eight existing HTTP integration tests then failed because that
-proxy redirected `127.0.0.1` traffic. Re-running with only the proxy variables
-unset made all tests pass, so the earlier failures are an environment artifact,
-not a regression.
+proxy redirected `127.0.0.1` traffic. Re-running with `NO_PROXY` and `no_proxy`
+covering `127.0.0.1,localhost` made all tests pass, so the earlier failures are
+an environment artifact, not a regression.
 
 The install tests cover spaces and Chinese characters in the target path,
 relative and absolute directories, duplicate names, byte-for-byte file
@@ -173,7 +174,7 @@ included.
 
 ### U5-U7: distribution, install and help
 
-- Eight unique entries are listed outside the source tree; `shared` is not an
+- Nine unique entries are listed outside the source tree; `shared` is not an
   entry. **verified** by `tests/skills_catalog.rs`.
 - Missing dependencies, duplicate target paths and name mismatches fail the
   manifest unit tests. **verified** by `src/skills/catalog.rs` tests.
@@ -203,13 +204,13 @@ included.
 ### U8: package and real clients
 
 1. The published crate contains every skill file; the binary built from the
-   crate with `--offline` lists and installs eight entries, runs the installed
+   crate with `--offline` lists and installs nine entries, runs the installed
    Lua rules and handles a conflict. **verified** by
    `scripts/check-skills-package.sh` for the Cargo binary: 15 required files
    were listed, the release build from the extracted crate succeeded with
    `--offline`, and the install checks ran with proxy variables pointed at a
    closed port and `CARGO_NET_OFFLINE=true`. The clean-directory install
-   produced eight entries, the installed `tests/skills_lua.py` run passed 11
+   produced nine entries, the installed `tests/skills_lua.py` run passed 11
    checks, the reinstall reported `0 create`, and the forced reinstall
    restored a modified file. The same `check_binary` function runs for the Nix
    artifact, but `nix` is not installed here, so the Nix binary remains
@@ -235,6 +236,37 @@ included.
    tools. The per-entry positive/neighboring routing was not exercised by a
    model, so that part remains **unverified**; the routing table above records
    the expected split.
+
+### Multi-instance evidence
+
+- Target parsing and dispatch (U1): `tests/instances_cli.rs` covers IPv4,
+  bracketed IPv6, socket paths, refused connections, two PIDs under one
+  project root, `a` versus `a.other`, project names containing dots and
+  brackets, zero results, duplicate files, explicit cross-directory targets,
+  identity conflicts, a target that exits after resolution, and the
+  management-command help and argument conflicts. **verified** by
+  `cargo test --test instances_cli` (14 passed).
+- Selection refusal and generation binding (U7):
+  `src/server/hybrid_router.rs` unit tests prove the reserved `connection_id`
+  is stripped before strict-schema validation and that a replaced generation
+  is refused between lookup and call. `src/neovim/integration_tests.rs` proves
+  `navigate` and `read` reject a changed context with `context_changed`.
+  **verified** by the lib/binary test targets.
+- HTTP session isolation and recovery (U3, U6): the server integration tests
+  cover two sessions on one process, a session-local manual binding, and
+  recovery when the observed target changes. **verified** by
+  `cargo test --bin nvim-mcp`.
+- Skill/tool consistency: `src/server/tools.rs`
+  (`skills_only_name_existing_tools_and_parameters`) scans every backticked
+  identifier in the `SKILL.md` files and requires each to be a real tool name,
+  a schema parameter or an allowlisted token; `changedtick` was added to that
+  allowlist for the guarded `expected` parameter. **verified** by the binary
+  test target.
+- The two-editor, mixed plugin/native, model-driven end-to-end conversation
+  (selection, refusal, before/after markers, post-exit listing) was not
+  recorded as a live transcript in this environment. The tool-level behavior
+  is machine-verified above; the model's routing choice remains
+  **unverified**.
 
 ## Environment limits
 

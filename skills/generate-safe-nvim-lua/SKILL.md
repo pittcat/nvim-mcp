@@ -17,6 +17,17 @@ permission boundary (it runs with the user's permissions), so confirm trust
 before running it, and never copy sandbox-only code into an `exec_lua` call
 on the working instance. See `references/connection-safety.md`.
 
+# Offline use
+
+Generating and reviewing Lua works without a running Neovim, an MCP
+connection or the Neovim plugin: the templates, preflight rules and
+structured output are self-contained. Only when the result is handed to a
+caller that actually executes it through `exec_lua` does the target need to be
+verified — identify the instance, confirm the buffer and path, and pass
+`expected` where the operation depends on the current file. This skill does
+not require those MCP tools or the plugin to be installed, and it does not
+perform that execution-time check itself.
+
 # Purpose
 
 This skill generates **safe, conservative, template-first Neovim Lua** for `exec_lua`.

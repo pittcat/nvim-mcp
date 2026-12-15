@@ -13,9 +13,13 @@ Read `references/connection-safety.md` first.
 
 ## Workflow
 
-1. **Pin the instance and buffer.** Call `debug_get_environment` and keep the
-   buffer ID and file type. Call `list_buffers` when the user did not name the
-   buffer.
+1. **Pin the instance, buffer and workspace.** If no connection is bound, use
+   `list_instances` and `inspect_instance` to pick the intended editor. Call
+   `debug_get_environment` and keep the `connection_id`, PID, working
+   directory and the buffer ID and file type. Call `list_buffers` when the
+   user did not name the buffer. Re-run `debug_get_environment` after the
+   binding changes; two editors can open the same project, so never carry
+   client or diagnostics evidence from one instance to the other.
 2. **Inspect the LSP state.** Call `debug_inspect_lsp` with `buffer` (buffer
    ID) and no `log_tail` by default. Read:
    - attached clients and their IDs;
@@ -62,7 +66,10 @@ from `debug_get_environment`.
 
 More than one client may attach to the same buffer. Report each client
 separately and state which one supplies `definition`, diagnostics or the
-formatter. Do not merge capabilities from different clients.
+formatter. Do not merge capabilities from different clients. In the same
+spirit, do not merge LSP state from different instances: a client attached in
+one editor proves nothing about a buffer open in another, even when the buffer
+path and project match.
 
 ## Escalation
 
@@ -83,3 +90,6 @@ formatter. Do not merge capabilities from different clients.
   server's design.
 - Client-side behavior that cannot be reproduced through the MCP tools is
   reported as unverified.
+- The report is bound to one instance and one buffer. State the PID and
+  buffer ID with the conclusion, and re-probe instead of reusing an earlier
+  answer after the user switches buffer, project or instance.

@@ -16,6 +16,16 @@ permission boundary (it runs with the user's permissions); do not treat a
 sandboxed script as safe to send to the working instance. See
 `references/connection-safety.md`.
 
+# Offline use
+
+Rewriting works without a running Neovim, an MCP connection or the Neovim
+plugin: detection rules and approved templates are self-contained. The target
+instance only needs verification when the rewritten Lua is actually executed
+through `exec_lua` — then the caller identifies the instance, confirms the
+buffer and path, and passes `expected` when the operation depends on the
+current file. This skill does not make the plugin or any MCP tool a
+prerequisite for a rewrite, and it does not run the rewritten code.
+
 # Purpose
 
 This skill repairs **existing Neovim Lua** that is unsafe, deprecated, too free-form, or too risky to send directly to `exec_lua`.

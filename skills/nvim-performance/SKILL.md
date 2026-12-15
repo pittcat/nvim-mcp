@@ -35,6 +35,15 @@ configuration rule.
    beyond the measured measures.
 6. **Clean up.** Destroy the experiment and report any residue.
 
+## Trace ownership
+
+A `debug_trace` record belongs to the session and instance that created it.
+Record the `connection_id` and PID with every trace. Disconnecting or
+replacing the connection ends its traces: report them as interrupted, do not
+resume sampling on the new connection, and do not mix samples from different
+generations in one median. Start a new trace only after the new instance has
+been identified and its environment re-read.
+
 ## Plugin conflicts
 
 Use `debug_bisect_plugins` only when all of the following hold:
@@ -73,6 +82,8 @@ released when the session closes. Report that cleanup when it matters.
 ## Output
 
 - The experiment ID, mode and PID.
+- For any trace, the owning `connection_id` and PID, and whether a disconnect
+  interrupted it.
 - Measures used, sample count, and cold/warm labeling.
 - Medians, not single samples.
 - Attribution with `unknown` kept separate.

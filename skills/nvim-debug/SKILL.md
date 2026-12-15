@@ -14,8 +14,13 @@ Read `references/connection-safety.md` first. Read
 
 ## Workflow
 
-1. **Pin the instance.** Call `debug_get_environment`. Report the PID,
-   working directory, configuration root and entry, and the current buffer.
+1. **Pin the instance.** If no connection is bound, call `list_instances` and
+   `inspect_instance` to pick one; confirm the binding with
+   `connection_status`. Call `debug_get_environment`. Report the
+   `connection_id`, PID, working directory, configuration root and entry, and
+   the current buffer. Every later probe must target that same instance. To
+   answer a question about a different instance, select it explicitly and
+   re-run `debug_get_environment`; never reuse evidence across instances.
 2. **Read messages first.** Call `debug_get_messages` with a small `limit`.
    Recent messages often name the failing plugin or command.
 3. **Select the probe.** Follow `references/symptoms.md`. Ask the narrowest
@@ -64,7 +69,10 @@ fires:
 A trace records that an event fired, not how often a registered callback ran.
 Event payload text is truncated. A trace that reaches its duration without
 `stop` removes its listeners and data; disconnecting or replacing the
-connection clears every trace that shares it.
+connection clears every trace that shares it. A trace belongs to the session
+and instance that created it: do not collect samples from a replaced
+connection, and report a trace broken by a disconnect as interrupted rather
+than as new timing evidence.
 
 Use `debug_snapshot` to compare configuration states: create a snapshot,
 change or restart, create another, then `action: "diff"`. Snapshots stay
@@ -95,3 +103,7 @@ buffers listed as `uncomparable` as unknown, not as changes.
   buffer; the live instance is never modified to create one.
 - State clearly when a client-side behavior cannot be reproduced from the
   MCP side.
+- Messages, traces and probe results come from one instance. Do not merge
+  them across two editors, and do not attribute a message from one instance
+  to another project. When several instances share a project, say which PID
+  and `connection_id` produced each finding.

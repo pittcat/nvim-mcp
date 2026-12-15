@@ -12,6 +12,18 @@ current user's permissions, so process isolation is not permission isolation.
 Read `references/connection-safety.md` first, especially the trusted
 configuration rule.
 
+## User instance and sandbox
+
+The sandbox is a separate Neovim process owned by the server, not the editor
+the user is working in. Sandbox instances are excluded from connection
+discovery (`NVIM_MCP_DISABLE`), so `list_instances` never returns them; a
+sandboxed probe is reached through its `experiment_id`, never through a
+discovered `connection_id`. When a probe's target is unclear, compare
+`debug_get_environment` PID with the experiment PID instead of assuming the
+sandbox and the working instance are the same. Never send sandbox-only code
+to the working instance and never "fix" the user's editor by editing it from
+the sandbox.
+
 ## The loop
 
 Follow this order. Every step names the tool and parameters that implement

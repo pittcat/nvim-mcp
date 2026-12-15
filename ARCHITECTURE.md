@@ -44,28 +44,31 @@ nvim-mcp 是一个基于 Rust 的 MCP (Model Context Protocol) 服务器，作�
 
 ```mermaid
 sequenceDiagram
-    participant User as 用户 (tmux)
-    participant MCP as nvim-mcp Server
-    participant Nvim as Neovim (Project X)
+    participant User as 用户 / Agent
+    participant Srv as nvim-mcp (CLI 或 MCP)
+    participant Disc as Discovery
+    participant Nvim as Neovim 实例
 
-    Note over User,Nvim: 启动阶段
-    User->>MCP: cargo run -- --connect auto
-    MCP->>MCP: 获取当前项目路径 (git root)
-    MCP->>MCP: 扫描 /tmp/nvim-mcp.{project}.*.sock
-    MCP->>Nvim: 通过 socket 建立 msgpack-rpc 连接
-    Nvim-->>MCP: 返回 connection_id (BLAKE3 hash)
+    Note over User,Disc: 发现与选择
+    User->>Srv: instances list / resolve_instance
+    Srv->>Disc: 插件 Socket + 原生 Socket + $NVIM + 显式地址
+    Disc->>Nvim: 限时只读探测（存活 + 工作区归属）
+    Nvim-->>Disc: PID / cwd / git root / Buffer 摘要（或超时）
+    Disc-->>Srv: 候选列表（身份、代次、存活、归属）
+    Srv-->>User: 候选；歧义时返回候选而不是猜测
 
-    Note over User,Nvim: 工具发现阶段
-    MCP->>Nvim: 执行 Lua: discover_tools()
-    Nvim-->>MCP: 返回动态工具定义
-    MCP->>MCP: 注册到 HybridToolRouter
+    Note over User,Nvim: 连接
+    User->>Srv: connect / connect_tcp（可带 expected 身份）
+    Srv->>Nvim: 校验身份后建立 msgpack-rpc
+    Nvim-->>Srv: connection_id + generation
+    Srv-->>User: 绑定结果（会话内有效）
 
-    Note over User,Nvim: 交互阶段
-    User->>MCP: 调用工具 (如 read)
-    MCP->>MCP: HybridRouter 路由到对应处理
-    MCP->>Nvim: 发送 nvim 命令
-    Nvim-->>MCP: 返回响应
-    MCP-->>User: 返回格式化结果
+    Note over User,Nvim: 执行
+    User->>Srv: navigate / read（expected buffer/path/changedtick）
+    Srv->>Srv: 固定客户端与代次，锁外不按 ID 重查
+    Srv->>Nvim: 同一次目标端调用内校验后执行
+    Nvim-->>Srv: 结果 或 context_changed
+    Srv-->>User: 结果 / 重新选择 / 重新读取提示
 ```
 
 ---
@@ -97,8 +100,8 @@ sequenceDiagram
 ### 3.2 Socket 文件命名规则
 
 ```rust
-// 核心代码: src/server/core.rs
-format!("{temp_dir}/nvim-mcp.{escaped_project_path}.{pid}.sock")
+// 插件入口: lua/nvim-mcp/init.lua
+// {temp_dir}/nvim-mcp.{escaped_project_path}.{pid}.sock
 
 // 实际示例:
 // /tmp/nvim-mcp.%home%user%projects%myapp.12345.sock
@@ -106,30 +109,29 @@ format!("{temp_dir}/nvim-mcp.{escaped_project_path}.{pid}.sock")
 // /tmp/nvim-mcp.%home%user%work%other.23456.sock      ← 不同项目
 ```
 
+解析时按末尾数字段拆出 PID，并把转义根作为整体比较，不把项目路径拼进
+glob。百分号转义存在碰撞，命中后用实时 cwd 与 git root 复核归属。
+
 ### 3.3 项目识别流程
 
 ```mermaid
 flowchart TD
-    A[MCP Server 启动] --> B{--connect 参数}
-    B -->|auto| C[获取当前工作目录]
-    B -->|manual| D[等待手动连接]
-    B -->|socket路径| E[直接连接指定目标]
+    A[nvim-mcp 启动或 instances 查询] --> B{来源}
+    B -->|插件 Socket| C[按 PID 与转义根筛选]
+    B -->|原生 Socket| D[扫描受信任的运行目录]
+    B -->|$NVIM / 显式地址| E[直接作为候选]
+    B -->|sandbox / NVIM_MCP_DISABLE| X[排除]
 
-    C --> F[查找 git root]
-    F -->|成功| G[使用 git root 作为项目标识]
-    F -->|失败| H[使用当前目录作为标识]
-
-    G --> I["扫描 /tmp/nvim-mcp.{project}.*.sock"]
-    H --> I
-
-    I --> J{找到匹配?}
-    J -->|是| K[建立连接并返回 connection_id]
-    J -->|否| L[继续运行，等待手动连接]
-    K --> M[发现并注册 Lua 工具]
-
-    style A fill:#e1f5ff
-    style K fill:#d4edda
-    style L fill:#fff3cd
+    C --> F[限时最小探测]
+    D --> F
+    E --> F
+    F --> G{探测结果}
+    G -->|可确认归属| H[候选：PID/cwd/git root]
+    G -->|超时| I[保留并标记 unresponsive]
+    G -->|确认死亡| J[从列表剔除，不删除文件]
+    H --> K[resolve / inspect 后 connect]
+    I --> K
+    K --> L[发现并注册 Lua 工具]
 ```
 
 ---
@@ -178,24 +180,57 @@ flowchart TD
 ```mermaid
 classDiagram
     class NeovimMcpServer {
-        +Arc~DashMap~ nvim_clients
+        +DashMap~String, ConnectionRecord~ nvim_clients
         +HybridToolRouter hybrid_router
-        +Option~String~ connect_mode
-        +generate_shorter_connection_id(target)
-        +get_connection(id)
-        +register_dynamic_tool(conn_id, tool)
+        +Arc~DebugSession~ debug_session
+        +Option~ConnectMode~ connect_mode
+        +Option~SessionStartup~ startup
+        +install_client_with_identity(id, client, identity)
+        +connection_snapshot(id) Option
+        +get_connection_pinned(id) PinnedConnection
+        +remove_connection_if(id, generation)
     }
 
-    class DashMap~K,V~ {
+    class ConnectionRecord {
+        +String target
+        +SharedNeovimClient client
+        +InstanceIdentity identity
+        +u64 generation
+        +ProbeState liveness
+    }
+
+    class ConnectionSnapshot {
         +String connection_id
-        +Box~dyn NeovimClientTrait~ client
+        +String target
+        +SharedNeovimClient client
+        +InstanceIdentity identity
+        +u64 generation
     }
 
-    class NeovimClient {
-        +Arc~Mutex~Neovim~ nvim
-        +Option~String~ target
-        +connect_path(path)
-        +execute_lua(code)
+    class PinnedConnection {
+        +String connection_id
+        +SharedNeovimClient client
+        +u64 generation
+    }
+
+    class InstanceIdentity {
+        +u32 pid
+        +PathBuf cwd
+        +Option~PathBuf~ project_root
+        +String address
+    }
+
+    class InstanceCandidate {
+        +String target
+        +InstanceIdentity identity
+        +Liveness liveness
+        +Source source
+    }
+
+    class SessionStartup {
+        +Vec~StartupTarget~ targets
+        +Mutex gate
+        +AtomicBool attempted
     }
 
     class HybridToolRouter {
@@ -211,11 +246,17 @@ classDiagram
         +String connection_id
     }
 
-    NeovimMcpServer --> DashMap : manages
-    DashMap --> NeovimClient : contains
+    NeovimMcpServer --> ConnectionRecord : owns
+    ConnectionRecord --> InstanceIdentity : carries
+    NeovimMcpServer ..> ConnectionSnapshot : produces
+    NeovimMcpServer ..> PinnedConnection : pins per call
     NeovimMcpServer --> HybridToolRouter : uses
+    NeovimMcpServer --> SessionStartup : per HTTP session
     HybridToolRouter --> DynamicToolsStorage : owns
 ```
+
+代次（`generation`）与客户端、身份作为一条记录原子替换；读取方拿到
+`PinnedConnection` 后在调用前复核代次，避免“查找与调用之间被重连替换”。
 
 ---
 
@@ -263,43 +304,29 @@ classDiagram
 
 ## 6. 资源 URI 系统
 
-### 6.1 连接作用域资源
+### 6.1 全局资源
 
-```mermaid
-graph TD
-    root["nvim://"]
-    conn1["nvim:connection_id_a/"]
-    conn2["nvim:connection_id_b/"]
-    res1["buffer://42"]
-    res4["buffer://15"]
+| URI | 内容 | 作用域 |
+| --- | --- | --- |
+| `nvim-instances://` | 发现的实例候选：PID、cwd、项目根、地址、存活与来源 | 会话 |
+| `nvim-connections://` | 已建立的连接：`connection_id`、目标、身份、代次与状态 | 会话 |
+| `nvim-tools://` | 已连接实例的动态工具定义 | 会话 |
+| `nvim-tools://{connection_id}` | 单个连接的工具定义 | 会话 |
 
-    root --> conn1
-    root --> conn2
-    conn1 --> res1
-    conn2 --> res4
-```
+资源按会话隔离：HTTP 会话各自持有连接表、资源和工具视图；一个会话的
+手动绑定不会被另一个会话继承。列表资源只读，不隐式建立连接。
 
 ### 6.2 URI 格式
 
 ```
-┌────────────────────────────────────────────────────────────────────────────┐
-│                          Resource URI Patterns                              │
-├────────────────────────────────────────────────────────────────────────────┤
-│                                                                            │
-│  基础格式:  nvim:{connection_id}://{resource_type}/{identifier}            │
-│                                                                            │
-│  ┌─────────────────────────────────────────────────────────────────────┐  │
-│  │ Connection 1 (abc123):                                              │  │
-│  │   nvim:abc123://buffer/42        → Buffer 42 的内容                  │  │
-│  └─────────────────────────────────────────────────────────────────────┘  │
-│                                                                            │
-│  ┌─────────────────────────────────────────────────────────────────────┐  │
-│  │ Connection 2 (xyz789):                                              │  │
-│  │   nvim:xyz789://buffer/15        → Buffer 15 的内容                  │  │
-│  └─────────────────────────────────────────────────────────────────────┘  │
-│                                                                            │
-└────────────────────────────────────────────────────────────────────────────┘
+nvim-instances://             → 候选实例列表
+nvim-connections://           → 当前会话的连接列表
+nvim-tools://                 → 所有已连接实例的工具
+nvim-tools://{connection_id}  → 指定连接的工具
 ```
+
+旧文档中的 `nvim:{connection_id}://buffer/{id}` 形式不再作为资源入口；
+Buffer 内容通过 `read` 工具按 `connection_id` 与 `buffer_id` 读取。
 
 ---
 
@@ -488,14 +515,15 @@ cargo run -- --connect manual
 
 ### KTD3 连接可共享，记录归会话
 
-- 连接表 `nvim_clients` 在所有服务会话间共享；每条记录是一个
-  `ConnectionRecord`，把客户端、目标与代次作为整体原子替换；删除前核对
-  代次，避免误删新连接。
+- 连接表 `nvim_clients` 按会话隔离；每条记录是一个 `ConnectionRecord`，把
+  客户端、目标、身份与代次作为整体原子替换；删除前核对代次，避免误删新
+  连接。只读探测在锁外执行并限时，超时保留记录并标记，确认死亡才剔除。
 - 追踪、快照、实验实例和 bisect 任务保存在每个会话私有的 `DebugSession`
-  中；服务端登记各会话的弱引用，共享连接断开或替换时清除所有会话的追踪。
-- `server_for_http_session()` 为新 HTTP 会话新建记录表；同一会话的克隆和
-  恢复沿用原表。会话关闭（含 HTTP `DELETE`）时取消并回收后台任务与实验
-  子进程。
+  中；连接断开或替换时清除该会话的追踪。
+- `server_for_http_session()` 为新 HTTP 会话新建记录表；模板只携带启动
+  目标的描述（地址与捕获身份），会话首次访问时复核身份后重连，绝不把
+  模板或其它会话的实时句柄直接继承给新会话。同一会话的克隆和恢复沿用
+  原表。会话关闭（含 HTTP `DELETE`）时取消并回收后台任务与实验子进程。
 - 句柄记录创建时的代次，同址重连后旧句柄失效。
 - 调试工具跨 await 只持有可克隆的客户端句柄（`Arc<dyn NeovimClientTrait>`）。
 
@@ -540,3 +568,61 @@ cargo run -- --connect manual
 - 既有任意 Lua 执行能力要求所有客户端可信；新增调试入口不改变这一点。
 - 不自动修改用户配置，不联网安装插件，不保留常驻全量日志；消息与 LSP
   日志只在请求时返回。
+
+---
+
+## 12. 多实例管理与会话隔离
+
+### 12.1 发现来源
+
+候选来自四条路径，统一进入同一轮限时探测：
+
+| 来源 | 说明 |
+| --- | --- |
+| `explicit` | 调用方给出的地址（`--connect`、`--listen`） |
+| `environment` | `$NVIM` 指向的原生地址 |
+| `plugin` | 插件在项目目录生成的 `nvim-mcp.{escaped}.{pid}.sock` |
+| `native` | 当前用户运行目录中的原生 Socket（优先 `XDG_RUNTIME_DIR`，其次 `TMPDIR`/`/tmp`） |
+
+探测规则：并发上限 8，单目标 2 秒，整轮 5 秒；超预算时返回已确认结果并
+附不完整警告。探测只读，不加载插件、不切换窗口、不删除文件。无法确认
+属主的 Socket、链接和普通文件被跳过。`NVIM_MCP_DISABLE` 与沙箱私有路径
+一律排除。
+
+### 12.2 身份与工作区
+
+每个实例由 `InstanceIdentity` 描述：PID、实时 cwd、地址与可用的项目根。
+项目根取自实例的全局 cwd 的 git 根，不是仓库时回退到规范化目录。窗口
+局部目录、当前文件与项目根分列，不互相冒充。用户给出子目录时按路径组件
+筛选，避免前缀误匹配。
+
+### 12.3 绑定与恢复
+
+- 连接以 `connection_id` 为键；每条记录携带代次。替换时先验证新通道，
+  再原子提交，失败保留旧通道。
+- 旧 ID 或旧代次返回 `stale_connection`，附恢复提示；调用方需重新选择，
+  不能从历史对话恢复裸 ID。
+- 自动模式只为原绑定做有限退避恢复；手动模式要求显式 `reconnect`。
+  主动断开、会话结束或证据不足时停止恢复。
+- HTTP 会话首次访问时按模板中的启动目标重连并复核身份，同地址的新进程
+  不会被当作原实例继承。
+
+### 12.4 执行边界
+
+`navigate`、`read`、任意 Lua、动态工具与跟踪都走会话绑定检查：
+
+- 一次调用内取出 `PinnedConnection`（客户端 + 代次），调用前复核代次；
+  禁止“按 ID 再查另一条通道”。
+- 依赖当前文件的调用可带 `expected`（`buffer_id`、`path`、可选
+  `changedtick`），在目标端同一次 Lua 调用中校验后执行。
+- 失败语义分离：歧义返回候选，身份变化返回重新选择，上下文漂移返回
+  `context_changed` 与 `suggested_action: re-read`。
+- 动态工具调用先从参数中剥离服务端保留字段，再按插件原 schema 校验。
+
+### 12.5 CLI 与 MCP 一致性
+
+`nvim-mcp instances list|inspect|status|watch|resolve` 与 MCP 的
+`list_instances`、`inspect_instance`、`connection_status`、
+`resolve_instance` 使用同一发现与选择实现，输出相同的进程集合。CLI
+不启动 stdio 服务，也不隐式注册连接。`watch` 先输出快照，随后每行一个
+事件（新增、离开、上下文变化、恢复）。

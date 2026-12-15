@@ -15,54 +15,88 @@ identification, the resource fallback and the read-only default.
 ## Workflow
 
 1. **Name the project.** Ask for or confirm the project root the user is
-   working in. The user may also name a concrete socket or TCP target.
+   working in. The user may also name a concrete pid, socket, or TCP target.
 2. **List candidates.**
-   - Read `nvim-connections://` for existing connections.
-   - If nothing is registered, call `get_targets` to list plugin sockets.
-     Sockets are named `/tmp/nvim-mcp.<escaped-project-root>.<pid>.sock`.
-   - For a TCP endpoint use `connect_tcp`; for a socket path use `connect`.
-3. **Select by evidence.** For each candidate, compare the working directory
-   and configuration root from `debug_get_environment` with the project. Also
-   compare PID and the current buffer when several instances share the
-   project. Ask the user when the evidence is ambiguous; do not use the first
-   connection by default.
-4. **Report the basis.** Return:
-   - the connection ID and target;
-   - the Neovim PID, version, configuration root and entry, working
-     directory, and the sanitized launch summary (`clean`, whether `--listen`
-     was used, number of start-up commands). Do not request or echo the raw
-     process arguments; they can carry unrelated paths or sensitive values
-     from start-up commands;
+   - Read `nvim-instances://` or call `list_instances` for the verified
+     process set. It works without a plugin and without an existing
+     connection.
+   - Read `nvim-connections://` or call `connection_status` for this
+     session's bindings.
+   - Call `resolve_instance` with the pid, target, project or file the user
+     named. It returns the unique instance or the candidates; it never
+     registers a connection.
+   - Call `inspect_instance` for the identity and loaded-buffer summary of one
+     process.
+3. **Select by evidence.** Compare the working directory, project root, pid
+   and current buffer with the project. Ask the user when the evidence is
+   ambiguous; do not use the first connection by default.
+4. **Bind only when needed.** `connect` with a socket, or `connect_tcp` with
+   an address such as `127.0.0.1:6666`. Binding verifies the identity again;
+   a same-address replacement process must not be accepted silently.
+5. **Report the basis.** Return:
+   - the `connection_id` and target, plus the pid and generation when the
+     session reports them;
+   - the working directory, configuration root and entry, and the sanitized
+     launch summary (`clean`, whether `--listen` was used, number of start-up
+     commands). Do not request or echo raw process arguments; they can carry
+     unrelated paths or sensitive values from start-up commands;
    - the current buffer, window and cursor;
    - the available tools, from `nvim-tools://{connection_id}` or, when that
      resource is unavailable, the static tools plus the dynamic tools
      reported for the connection.
-5. **Continue or hand off.** Point the user to the specific skill for the next
+6. **Continue or hand off.** Point the user to the specific skill for the next
    step instead of doing unrelated reads here.
+
+## Without the plugin
+
+Modern Neovim exposes a native runtime socket even when the plugin is absent.
+`list_instances` and `resolve_instance` probe those runtime directories and
+`$NVIM`; an explicit `--listen` address can also be passed to `connect` or
+`connect_tcp`. A native address carries no project name, so confirm the
+working directory and project root before claiming the instance belongs to the
+user's project. Debug sandboxes (`NVIM_MCP_DISABLE`) are excluded from
+discovery and must never be offered as the user's instance.
+
+When the MCP server cannot be reached at all, use the standalone CLI:
+`nvim-mcp instances list` (add `--all` for every project), `inspect`, `status`,
+`watch` and `resolve` with `--json` for machine output. The CLI never
+registers a connection.
 
 ## Empty connection
 
 A successful registration only proves that the MCP client can start the
-server. An empty connection list means no live Neovim target was found; it
+server. An empty instance list means no live Neovim process was verified; it
 does not mean the project is connected.
 
 1. Check that Neovim is running in the project.
-2. Check that the plugin is loaded and `require("nvim-mcp").setup({})` ran.
-   The plugin calls `vim.fn.serverstart()` with a project-derived path.
-3. Re-run `get_targets`. If the socket is missing, start Neovim with
-   `--listen` for a manual target.
-4. Connect and repeat the verification in step 3 of the workflow.
+2. Call `list_instances` again. If the plugin is not installed, look for the
+   native runtime socket and `$NVIM` before concluding that nothing exists.
+3. If no target is found, ask the user to start Neovim with `--listen` and use
+   that address.
+4. Connect and repeat the identity verification in step 3 of the workflow.
 
-## Stale connection
+## Stale or replaced connection
 
 When a call returns `error_type: "stale_connection"` with
-`suggested_action: "reconnect"`, re-run `get_targets`, reconnect and verify
-the instance again. A reconnect keeps the deterministic connection ID for the
-same target, but the process behind it may be a new Neovim. Re-check the PID
-and working directory before reporting success.
+`suggested_action: "reconnect"`, re-run `list_instances`, verify the original
+identity, then call `reconnect`. A reconnect keeps the deterministic
+connection ID for the same target but only re-binds the original identity; a
+new process at the same address is a different instance and must be selected
+again. Re-check the pid and working directory before reporting success.
+
+In auto mode the session may recover a dead binding on its own with bounded
+backoff. Confirm the recovered generation before continuing. Manual mode never
+recovers on its own; use `reconnect` or `disconnect` and connect again.
 
 Never replay a timed-out `exec_lua` automatically. The code may still be
 running in the instance.
+
+## Sessions
+
+HTTP sessions do not inherit each other's manual bindings. A connection made
+in one session is invisible to another, and closing one session must not
+disturb the other. After a session is recreated, rediscover the instance;
+do not reuse a raw connection ID from an earlier conversation.
 
 ## Output
 
@@ -78,8 +112,11 @@ unverified.
 
 ## Limits
 
-- `get_targets` only finds sockets created by the plugin; a manually started
-  TCP listener must be reported by the user.
+- Discovery cannot enumerate a target the operating system does not expose: a
+  remote Neovim, a restricted container, or a platform without a runtime
+  directory must be reported by the user as an explicit address.
 - The connection ID identifies a target string, not a project or a buffer.
+  The generation, not the ID, proves that the channel is still the one you
+  validated.
 - This skill does not prove that a client-side registration is valid; that is
   checked by the client's own configuration commands.

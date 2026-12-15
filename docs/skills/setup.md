@@ -87,6 +87,13 @@ Without a plugin manager, start a listening instance manually:
 nvim --listen 127.0.0.1:6666
 ```
 
+The plugin is not required to be found. Without it the server enumerates
+native Neovim sockets under the trusted per-user run directory, honours
+`$NVIM` and accepts explicit `--listen` addresses. Instances started by the
+server's own sandboxes and anything marked `NVIM_MCP_DISABLE` are excluded.
+A native socket carries no project name, so its workspace is probed before it
+is offered as a candidate.
+
 ## 3. Register the MCP client
 
 stdio is the primary transport. The program prints these commands but never
@@ -106,12 +113,31 @@ nvim-mcp --connect 127.0.0.1:6666
 nvim-mcp --connect /tmp/nvim.sock
 ```
 
+Discovery and selection are also available from the CLI without starting the
+MCP server:
+
+```bash
+nvim-mcp instances list --json
+nvim-mcp instances inspect --all --json
+nvim-mcp instances status --json
+nvim-mcp instances resolve --project . --json
+nvim-mcp instances watch --json
+```
+
+The CLI prints the same process set as the MCP tools. `watch` prints a snapshot
+first, then one event per line for added, removed, changed-context and
+recovered instances.
+
 For an HTTP server instead of stdio:
 
 ```bash
 nvim-mcp --http-port 8080 --connect auto
 claude mcp add -s local --transport http nvim http://127.0.0.1:8080
 ```
+
+Each HTTP session has its own connection table. Two sessions may point at the
+same or different instances; a manual binding made in one session is not
+inherited by another, and an expired session must be initialized again.
 
 ## 4. Verify the connection
 
@@ -120,18 +146,26 @@ layer in order:
 
 1. Registration exists: `codex mcp list` or `claude mcp list`.
 2. The server is running: the client starts it from the registered command.
-3. **Connections are visible.** Ask the agent to read `nvim-connections://`.
-   When that resource is unavailable, call `get_targets`. An empty result can
-   also come from `manual` mode or from no live socket, so treat it as "not
-   verified", not as success.
-4. **Connect only when nothing is listed.** Call `connect` with a socket from
-   `get_targets`, or `connect_tcp` with an address such as `127.0.0.1:6666`.
-   Keep the returned `connection_id`; every later call needs it.
-5. **Prove the instance.** Call `debug_get_environment` with that
+3. **Instances are visible.** Read `nvim-instances://`, or call
+   `list_instances`. A live instance reports PID, project root and address;
+   an unresponsive one is kept and marked while a confirmed-dead one is
+   dropped. When the resource is unavailable, call `get_targets`. An empty
+   result can also come from `manual` mode or from no live socket, so treat
+   it as "not verified", not as success.
+4. **Select an instance.** Call `resolve_instance` when the project is known,
+   and `inspect_instance` to compare candidates. Ambiguity is answered with
+   the candidate list, not with an arbitrary pick. `connection_status` reports
+   the current binding and its generation.
+5. **Connect only when nothing is listed.** Call `connect` with a socket from
+   `get_targets`, or `connect_tcp` with an address such as `127.0.0.1:6666`,
+   optionally with the expected identity. Keep the returned `connection_id`;
+   every later call needs it. A replaced or stale ID returns
+   `stale_connection` with a recovery hint; select again instead of reusing it.
+6. **Prove the instance.** Call `debug_get_environment` with that
    `connection_id` and compare the working directory, configuration root, PID
    and current buffer with the project the user named. Ask the user when the
    evidence is ambiguous; do not use the first connection by default.
-6. **Read on demand.** Call `cursor_position` and then `read` with the same
+7. **Read on demand.** Call `cursor_position` and then `read` with the same
    `connection_id`:
 
    ```json
@@ -142,13 +176,20 @@ layer in order:
    means end of buffer. The `buffer_id` comes from `cursor_position` or
    `list_buffers`, not from the example. Reading by buffer ID includes unsaved
    changes.
-7. **Check the unsaved flag.** The `buffer.modified` field from
+8. **Guard the context.** When an operation depends on the current file, pass
+   `expected` with `buffer_id`, `path` and optionally `changedtick` from the
+   evidence you just read. A mismatch returns `context_changed` with a
+   `suggested_action` of `re-read`; re-read and retry instead of forcing the
+   operation. A write that times out reports an unknown result and must not
+   be re-sent.
+9. **Check the unsaved flag.** The `buffer.modified` field from
    `debug_get_environment` (or `list_buffers`) tells whether the content you
    quoted is saved. Report that flag with the range.
 
 An empty connection list means no live target was found. Check that Neovim
 runs in the project and that the plugin called `setup`, then repeat steps 3
-to 6.
+to 8. Without the plugin, confirm the native socket exists and that the
+server is allowed to read the run directory.
 
 ## 5. Two transport hops
 
@@ -167,9 +208,12 @@ be registered while its server cannot reach any Neovim socket.
 | Symptom | Check |
 | --- | --- |
 | Client lists no server | The registered command path; `nvim-mcp --version` |
-| Connection list is empty | Neovim running, plugin `setup`, `get_targets` |
-| Several instances, wrong one used | `debug_get_environment` PID, cwd, buffer |
-| Stale connection error | Re-run `get_targets`, connect, re-verify |
+| Connection list is empty | Neovim running, plugin `setup` or a native socket; `list_instances` |
+| Several instances, wrong one used | `inspect_instance` PID/cwd/buffer, then `resolve_instance` |
+| Same project opened twice | Compare PID and `connection_status`; do not merge evidence |
+| Stale connection error | Select again with `resolve_instance`, then connect |
+| `context_changed` on navigate/read | Re-read the buffer and retry with fresh `expected` |
+| Second HTTP session sees a stale target | Re-initialize the session; bindings are per session |
 | Jump or diagnostics missing | `nvim-lsp-debug` and `debug_inspect_lsp` |
 | Plugin loaded from the wrong path | `debug_inspect_runtime`, `debug_inspect_plugin` |
 | Skills not discovered | The directory the client actually reads |

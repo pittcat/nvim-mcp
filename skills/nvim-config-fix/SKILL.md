@@ -25,10 +25,14 @@ Read `references/connection-safety.md` first. The default is read-only.
 
 ## Workflow
 
-1. **Identify the working instance (read-only).** Call
-   `debug_get_environment` with `connection_id` and compare PID, working
-   directory, configuration root and buffer with the project the user named.
-   Call `debug_get_messages` for recent errors.
+1. **Identify the working instance (read-only).** If no connection is bound,
+   use `list_instances` and `inspect_instance` to pick the user's editor;
+   sandbox instances are excluded from discovery, so a listed instance is a
+   real editor, not an experiment. Call `debug_get_environment` with
+   `connection_id` and compare PID, working directory, configuration root and
+   buffer with the project the user named. Call `debug_get_messages` for
+   recent errors. Re-check the PID before every later probe: the read-only
+   findings must come from the user's instance, not from a sandbox.
 2. **Run focused read-only probes.** Depending on the symptom:
    - `debug_inspect_option` for option values and where they were last set;
    - `debug_inspect_keymap` for mappings and their definitions;
@@ -109,3 +113,6 @@ Read `references/connection-safety.md` first. The default is read-only.
   services may not be reproducible in the sandbox; report that limit.
 - `link` and `data_dirs` make the plan read the working tree;
   `isolation_not_guaranteed` is marked in that case.
+- Sandboxes are separate instances excluded from discovery. Do not present a
+  sandbox result as the user's live state, and do not leave an experiment
+  running after the report; cleanup is part of the delivered result.

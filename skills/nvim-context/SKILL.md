@@ -26,13 +26,18 @@ the read-only default and the resource fallback.
      "connection_id": "<id>",
      "document": { "buffer_id": 3 },
      "start": 40,
-     "end": 60
+     "end": 60,
+     "expected": { "buffer_id": 3, "changedtick": 12 }
    }
    ```
 
    `start` is 0-based and inclusive; `end` is 0-based and exclusive; `-1`
    means end of buffer. Prefer the buffer ID over a path so the read reflects
    unsaved content. Only fall back to a path when the buffer is not open.
+   Pass `expected` when the answer depends on the exact revision you already
+   observed. The target checks buffer, path and changedtick in the same call
+   and refuses with `context_changed` instead of returning text from a
+   different buffer or a newer edit.
 4. **Read the selection.** `read` takes line ranges, not editor selection
    marks. Read the *active* selection from the current anchor and cursor, not
    from the historical `'<` and `'>` marks, which may belong to an earlier
@@ -121,17 +126,28 @@ the read-only default and the resource fallback.
 ## Several instances
 
 When two instances edit a file with the same name, compare the working
-directory, buffer name, line count and modified state from
-`debug_get_environment`. If only one instance has unsaved changes and the user
-asked about those changes, use it and say why. Otherwise ask; never merge
-content from two instances.
+directory, pid, buffer name, line count and modified state from
+`debug_get_environment` or `inspect_instance`. If only one instance has unsaved
+changes and the user asked about those changes, use it and say why. Otherwise
+ask; never merge content from two instances.
+
+The same rule applies inside one instance: two buffers can share a file name,
+and two windows can show different buffers. Read by the buffer ID plus
+`expected` buffer and changedtick rather than by the displayed name.
+
+## After the editor moves
+
+A buffer switch, a reload, or an edit invalidates a selection made earlier.
+When a read or navigate returns `context_changed`, re-read the environment
+and the buffer, then choose again. Do not retry the same `expected` values;
+they describe the state that no longer exists.
 
 ## Missing resources
 
 If `nvim-connections://` is unavailable, discover the target with
-`get_targets`, connect with `connect` or `connect_tcp`, then continue with
-`debug_get_environment` and `read`. Report that the resource listing was not
-available.
+`list_instances` or `resolve_instance`, connect with `connect` or `connect_tcp`,
+then continue with `debug_get_environment` and `read`. Report that the resource
+listing was not available.
 
 ## Limits
 

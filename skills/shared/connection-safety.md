@@ -18,36 +18,77 @@ resource would have produced.
 
 ## Identify the instance first
 
-1. Call `debug_get_environment` for the chosen `connection_id`. It returns the
-   Neovim PID, version, configuration root and entry, launch arguments,
-   working directory, window, buffer, cursor, mode and capabilities.
-2. Compare the working directory, buffer name and process identity with the
+1. Call `list_instances` for the current project. It returns one record per
+   verified process with pid, target, source, aliases, project root and
+   version. Pass `all` only when the user named another project.
+2. Call `inspect_instance` with the pid or target the user named. It returns
+   the identity, the working directory, the loaded-buffer summary and the
+   supported probes. A file selector matches only an already-loaded buffer; it
+   never opens a file.
+3. Call `debug_get_environment` on a `connection_id` when you need the live
+   window, cursor, mode or configuration entry of a bound instance.
+4. Compare the working directory, buffer name and process identity with the
    project the user named. A socket path or a successful connect alone is not
    proof that the instance is the right one.
-3. When several instances share a project, compare PID, working directory,
+5. When several instances share a project, compare pid, working directory,
    buffer and modified state. If the evidence cannot select one instance, ask
-   the user. Never take the first connection by default.
+   the user. Never take the first connection by default. Ambiguous selections
+   return the candidates; report them instead of choosing silently.
 
 Connection IDs are deterministic BLAKE3 hashes of the target string, so the
 same target keeps the same ID across sessions. The ID identifies the target,
-not the project or the buffer.
+not the project or the buffer. The session binding adds a generation: the same
+ID may point at a replaced process, and only a matching generation proves it is
+still the channel you validated.
 
 ## Discover and recover connections
 
-- Read `nvim-connections://` for the active connections and
-  `nvim-tools://{connection_id}` for the tools of one connection. When the
-  resource interface is unavailable, use `get_targets`, `connect` and
-  `debug_get_environment` instead. Do not treat an unavailable resource as an
-  empty project.
-- `get_targets` lists sockets created by the plugin; pass a socket path to
-  `connect`. Use `connect_tcp` only for TCP targets such as
-  `127.0.0.1:6666`.
+- Read `nvim-connections://` for this session's bindings, `nvim-instances://`
+  for the verified process set, and `nvim-tools://{connection_id}` for the
+  tools of one connection. When the resource interface is unavailable, use
+  `list_instances`, `resolve_instance`, `connect` and `debug_get_environment`
+  instead. Do not treat an unavailable resource as an empty project.
+- `get_targets` lists sockets created by the plugin. Modern Neovim also exposes
+  a native runtime socket even when the plugin is absent; `list_instances` and
+  `resolve_instance` cover both. `$NVIM` and an explicit `--listen` address
+  are also accepted.
+- `connect` takes a socket path and verifies the instance identity at bind
+  time. Use `connect_tcp` only for TCP targets such as `127.0.0.1:6666`.
 - A stale connection reports `error_type: "stale_connection"` and
-  `suggested_action: "reconnect"`. Re-run `get_targets`, connect again and
-  re-verify the instance identity before continuing.
+  `suggested_action: "reconnect"`. Re-run `list_instances`, verify the
+  identity, then `reconnect` or connect again. `reconnect` only re-binds the
+  original identity; it never attaches a replacement process with the same
+  address.
 - A timeout on `exec_lua` means the caller stopped waiting. The code may still
   be running. Never replay a timed-out `exec_lua` automatically; ask the user
   or inspect the buffer state first.
+- When the MCP server is unavailable, the standalone CLI answers the same
+  questions: `nvim-mcp instances list`, `inspect`, `status`, `watch` and
+  `resolve`. Add `--json` for machine output. The CLI never registers a
+  connection and never starts the service.
+
+## Keep each session separate
+
+HTTP sessions share the process but not their bindings. A manual connection
+created in one session is invisible to another session, and losing one session
+must not remove or replace the other's connection. After a session is
+recreated, rediscover the instance instead of reusing a raw ID from an earlier
+conversation. Do not present an address hash as proof of identity across
+sessions.
+
+## Guard the selected context
+
+A selection made from a listing can go stale before the write lands.
+`navigate` and `read` accept an optional `expected` object with `buffer_id`,
+`path` and `changedtick`. The target verifies it in the same call and refuses
+with `error_type: "context_changed"` and `suggested_action: "re-read"` when the
+document drifted, so a stale selection never edits or quotes another buffer.
+Pass `expected` whenever the operation depends on a specific buffer or
+revision, and re-read after a refusal rather than retrying the same values.
+
+A timeout reports that the result is unknown. Do not resend a write that may
+have landed; re-read the buffer to learn the actual state first.
+
 
 ## Default to read-only
 

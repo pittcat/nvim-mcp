@@ -12,6 +12,15 @@ scenarios.
 ## Features
 
 - **Multi-Connection Support**: Manage multiple concurrent Neovim instances
+  with per-instance identity, PID and workspace attribution
+- **Instance Discovery**: Find instances with or without the plugin, through
+  native sockets, `$NVIM` or an explicit address; inspect and resolve the
+  intended one before acting
+- **Session Isolation**: Each HTTP session has its own connections, tools and
+  traces; a replaced instance is reported instead of inherited
+- **Guarded Execution**: `navigate` and `read` accept an `expected` buffer,
+  path and `changedtick`, and return `context_changed` instead of acting on a
+  moved editor
 - **Universal Document Identifier**: Work with files by buffer ID, relative path,
   or absolute path
 - **MCP Resources**: Structured buffer and connection data via connection-aware URI schemes
@@ -84,6 +93,19 @@ claude mcp add -s local nvim -- nvim-mcp --log-file . \
 # List active connections
 claude "list @nvim-connections://"
 ```
+
+To inspect instances before connecting, use the CLI without starting the MCP
+server:
+
+```bash
+nvim-mcp instances list --json
+nvim-mcp instances resolve --project . --json
+nvim-mcp instances watch --json
+```
+
+The plugin is optional for discovery: native sockets, `$NVIM` and explicit
+`--listen` addresses are also supported. Sandbox instances and anything marked
+`NVIM_MCP_DISABLE` are excluded.
 
 ### 3. Install the agent skills (optional)
 
