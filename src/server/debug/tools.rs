@@ -26,7 +26,9 @@ use super::profile::{DEFAULT_SAMPLES, ProfileOptions, run_profile};
 use super::replay::{
     DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health, run_steps,
 };
-use super::sandbox::{LaunchOptions, PluginSpec, Sandbox, SandboxMode, SandboxSpec, plan};
+use super::sandbox::{
+    LaunchOptions, PluginSource, PluginSpec, Sandbox, SandboxMode, SandboxSpec, plan,
+};
 use super::session::{ConnectionRef, SandboxHandle, SandboxStatus, TraceHandle, TraceState};
 use super::snapshot::{
     ALL_SECTIONS, build_snapshot, collect_from_client, collect_from_sandbox, diff_snapshots,
@@ -257,6 +259,7 @@ pub enum SandboxAction {
     Destroy,
     Run,
     Compare,
+    Reload,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -298,6 +301,12 @@ pub struct SandboxRequest {
     pub startup_timeout_ms: Option<u64>,
     /// Idle lifetime in milliseconds (default 900000)
     pub ttl_ms: Option<u64>,
+    /// Custom plugin loading mode: `copy` (default) or `link`
+    pub plugin_source: Option<PluginSource>,
+    /// Module prefixes cleared by the `reload` action
+    pub module_prefixes: Option<Vec<String>>,
+    /// Optional explicit setup call replayed by `reload`
+    pub setup: Option<super::replay::ReloadSetup>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1173,6 +1182,9 @@ impl NeovimMcpServer {
             allow_network,
             startup_timeout_ms,
             ttl_ms,
+            plugin_source,
+            module_prefixes,
+            setup,
         }): Parameters<SandboxRequest>,
     ) -> Result<CallToolResult, McpError> {
         self.debug_session.reap_idle().await;
@@ -1192,6 +1204,7 @@ impl NeovimMcpServer {
                     allow_network,
                     startup_timeout_ms,
                     ttl_ms,
+                    plugin_source,
                 };
                 let plan = plan(&spec).map_err(invalid_params)?;
                 if action == SandboxAction::Plan {
@@ -1252,6 +1265,7 @@ impl NeovimMcpServer {
                         "pid": pid,
                         "private_root": private_root,
                         "network_allowed": plan.network_allowed,
+                        "isolation_not_guaranteed": plan.isolation_not_guaranteed,
                         "ttl_ms": plan.ttl_ms,
                         "plan": plan,
                     }),
@@ -1409,6 +1423,49 @@ impl NeovimMcpServer {
                     Vec::new(),
                     None,
                 ))
+            }
+            SandboxAction::Reload => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for reload"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let mut inner = handle.inner.lock().await;
+                if inner.sandbox.is_none() {
+                    return Err(invalid(format!("experiment {id} is closed")));
+                }
+                let params = super::replay::ReloadParams {
+                    plugin_dirs: plugin_dirs
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect(),
+                    module_prefixes: module_prefixes.unwrap_or_default(),
+                    setup,
+                };
+                inner.status = SandboxStatus::Running;
+                let (target, result) = {
+                    let sandbox = inner.sandbox.as_ref().expect("checked above");
+                    let target = sandbox.target_value();
+                    let result = super::replay::reload_sandbox(sandbox, &params).await;
+                    (target, result)
+                };
+                handle.touch(self.debug_session.now_ms());
+                inner.status = SandboxStatus::Ready;
+                match result {
+                    Ok(data) => {
+                        let mut data = data;
+                        if let Some(object) = data.as_object_mut() {
+                            object.insert("experiment_id".to_string(), json!(id));
+                        }
+                        tool_result(envelope(target, data, Vec::new(), None))
+                    }
+                    Err(message) => Err(McpError::internal_error(
+                        format!("reload failed: {message}"),
+                        Some(json!({ "error_type": "reload_failed", "experiment_id": id })),
+                    )),
+                }
             }
         }
     }

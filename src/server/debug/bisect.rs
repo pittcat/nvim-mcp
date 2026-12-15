@@ -783,6 +783,7 @@ mod tests {
             dir: std::path::PathBuf::from(format!("/plugins/{name}")),
             module: None,
             dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+            source: crate::server::debug::sandbox::PluginSource::Copy,
         }
     }
 

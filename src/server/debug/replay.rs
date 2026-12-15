@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::sandbox::{Sandbox, SandboxError, SandboxSpec};
-use super::{LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RUNTIME, now_rfc3339};
+use super::{LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RELOAD, LUA_RUNTIME, now_rfc3339};
 
 /// Default deadline for one step.
 pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +18,26 @@ pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default deadline for a `wait` step.
 pub const DEFAULT_WAIT_MS: u64 = 5_000;
+
+/// Explicit setup call allowed for a controlled reload (KTD5).
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ReloadSetup {
+    /// Module that exposes `setup()`
+    pub module: String,
+    /// Explicit config passed to `setup`; omit to call `setup()` without args
+    #[serde(default)]
+    pub config: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ReloadParams {
+    #[serde(default)]
+    pub plugin_dirs: Vec<String>,
+    #[serde(default)]
+    pub module_prefixes: Vec<String>,
+    #[serde(default)]
+    pub setup: Option<ReloadSetup>,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -47,6 +67,16 @@ pub enum Step {
         probe: String,
         #[serde(default)]
         params: Value,
+    },
+    /// Clear plugin modules, re-run plugin scripts and optionally call setup.
+    Reload {
+        /// Plugin directories; empty uses every plugin of the experiment
+        #[serde(default)]
+        plugin_dirs: Vec<String>,
+        #[serde(default)]
+        module_prefixes: Vec<String>,
+        #[serde(default)]
+        setup: Option<ReloadSetup>,
     },
     /// Compare a probe result or a Lua expression with an expected value.
     Assert {
@@ -193,6 +223,7 @@ fn step_kind(step: &Step) -> &'static str {
         Step::Trigger { .. } => "trigger",
         Step::Wait { .. } => "wait",
         Step::Query { .. } => "query",
+        Step::Reload { .. } => "reload",
         Step::Assert { .. } => "assert",
     }
 }
@@ -275,7 +306,9 @@ local output = vim.api.nvim_exec2("messages", { output = true }).output or ""
 return { data = { text = output } }
 "#;
 
-/// Probes that a `query` step or an assertion can run.
+/// Timeout for one controlled reload call.
+pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn probe_source(probe: &str) -> Option<(&'static str, &'static str)> {
     Some(match probe {
         "keymap" => (LUA_CONFIG, "keymap"),
@@ -439,6 +472,60 @@ async fn eval_step(
     sandbox.eval(lua, &params, limit).await
 }
 
+fn resolve_reload_dirs(sandbox: &Sandbox, requested: &[String]) -> Result<Vec<String>, String> {
+    if requested.is_empty() {
+        return Ok(sandbox
+            .plugin_roots
+            .iter()
+            .map(|(_, dir)| dir.display().to_string())
+            .collect());
+    }
+    let mut out = Vec::new();
+    for raw in requested {
+        if let Some((_, dir)) = sandbox.plugin_roots.iter().find(|(label, _)| label == raw) {
+            out.push(dir.display().to_string());
+            continue;
+        }
+        let path = std::path::Path::new(raw);
+        if let Ok(canonical) = path.canonicalize() {
+            if let Some((_, dir)) = sandbox
+                .plugin_roots
+                .iter()
+                .find(|(_, dir)| dir.canonicalize().ok().as_deref() == Some(canonical.as_path()))
+            {
+                out.push(dir.display().to_string());
+                continue;
+            }
+            if let Some(root) = sandbox.root_path()
+                && let Ok(root_canonical) = root.canonicalize()
+                && canonical.starts_with(&root_canonical)
+            {
+                out.push(canonical.display().to_string());
+                continue;
+            }
+            return Err(format!(
+                "reload directory {raw} is outside the experiment's plugin directories"
+            ));
+        }
+        // A missing directory is passed through so the Lua report records it
+        // as skipped instead of failing the whole reload.
+        out.push(raw.clone());
+    }
+    Ok(out)
+}
+
+/// Run the controlled reload Lua and return `{ reloaded, skipped, errors }`.
+pub async fn reload_sandbox(sandbox: &Sandbox, params: &ReloadParams) -> Result<Value, String> {
+    let plugin_dirs = resolve_reload_dirs(sandbox, &params.plugin_dirs)?;
+    let request = json!({
+        "plugin_dirs": plugin_dirs,
+        "module_prefixes": params.module_prefixes,
+        "setup": params.setup,
+    });
+    let value = sandbox.eval(LUA_RELOAD, &request, RELOAD_TIMEOUT).await?;
+    probe_data(value).map_err(|(_, message)| message)
+}
+
 async fn execute_step(
     sandbox: &Sandbox,
     index: usize,
@@ -529,6 +616,21 @@ async fn execute_step(
         Step::Query { probe, params } => run_probe_step(sandbox, probe, params, timeout)
             .await
             .map_err(|e| (StepStatus::Error, e)),
+        Step::Reload {
+            plugin_dirs,
+            module_prefixes,
+            setup,
+        } => {
+            let params = ReloadParams {
+                plugin_dirs: plugin_dirs.clone(),
+                module_prefixes: module_prefixes.clone(),
+                setup: setup.clone(),
+            };
+            match reload_sandbox(sandbox, &params).await {
+                Ok(data) => Ok(data),
+                Err(message) => Err((StepStatus::Error, message)),
+            }
+        }
         Step::Assert {
             query,
             lua,
@@ -595,7 +697,7 @@ async fn execute_step(
     outcome
 }
 
-fn probe_data(value: Value) -> Result<Value, (StepStatus, String)> {
+pub(crate) fn probe_data(value: Value) -> Result<Value, (StepStatus, String)> {
     if let Some(error) = value.get("error") {
         let message = error
             .get("message")

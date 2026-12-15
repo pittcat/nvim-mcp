@@ -10,7 +10,7 @@ use tracing_test::traced_test;
 
 use super::profile::{ProfileOptions, run_profile};
 use super::replay::Step;
-use super::sandbox::{Sandbox, SandboxMode, SandboxSpec};
+use super::sandbox::{Sandbox, SandboxMode, SandboxSpec, copy_tree};
 use super::test_support::*;
 
 async fn create(service: &Mcp, arguments: Value) -> Result<Value, ToolError> {
@@ -1891,6 +1891,308 @@ async fn test_sandbox_ttl_list_remaining_renew_and_expire() -> TestResult {
         !std::path::Path::new(&root).exists(),
         "expired private directory must be removed"
     );
+    service.cancel().await?;
+    Ok(())
+}
+
+
+// =============================================================================
+// U2: plugin loading and controlled reload
+// =============================================================================
+
+fn copy_fixture_plugin(
+    source: &str,
+    token: &str,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let keep = std::env::temp_dir().join(format!("nvim-mcp-dbg-test-{token}-plugin"));
+    if keep.exists() {
+        std::fs::remove_dir_all(&keep)?;
+    }
+    let src = std::path::PathBuf::from(fixture(source));
+    copy_tree(&src, &keep, &src)?;
+    Ok(keep)
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_custom_without_config_path_loads_only_declared_plugin() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/plugin-dev")],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        created["data"]["plan"]["entry"],
+        json!("generated minimal custom entry")
+    );
+    let answer = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "return vim.g.nvim_mcp_generated_custom_init" },
+            { "type": "lua", "code": "return vim.g.plugin_dev_plugin_loaded" },
+            { "type": "lua", "code": "return vim.g.plugin_dev_after_loaded" },
+            { "type": "query", "probe": "environment" }
+        ]),
+    )
+    .await?;
+    let report = &answer["data"]["run"];
+    assert_eq!(step_status(report, 0), "ok");
+    assert_eq!(report["steps"][0]["result"]["returned"], json!(true));
+    assert_eq!(report["steps"][1]["result"]["returned"], json!(1));
+    let entry = report["steps"][3]["result"]["config"]["entry"]
+        .as_str()
+        .unwrap();
+    assert!(entry.ends_with("custom/init.lua"), "{entry}");
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_link_vs_copy_reload_reads_changed_plugin() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let link_plugin = copy_fixture_plugin("debug/plugins/plugin-dev", "link")?;
+    let copy_plugin = copy_fixture_plugin("debug/plugins/plugin-dev", "copy")?;
+
+    // Link mode: edits are visible immediately after reload.
+    let linked = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [link_plugin],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(linked["data"]["isolation_not_guaranteed"], json!(true));
+    assert_eq!(
+        linked["data"]["plan"]["isolation_not_guaranteed"],
+        json!(true)
+    );
+    assert!(
+        linked["data"]["plan"]["risks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("隔离不成立"))
+    );
+    let link_id = linked["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = run(
+        &service,
+        &link_id,
+        json!([{ "type": "lua", "code": "return require('plugin_dev').version" }]),
+    )
+    .await?;
+    assert_eq!(
+        first["data"]["run"]["steps"][0]["result"]["returned"],
+        json!("v1")
+    );
+    let lua_file = link_plugin.join("lua/plugin_dev/init.lua");
+    let original = std::fs::read_to_string(&lua_file)?;
+    std::fs::write(&lua_file, original.replace("\"v1\"", "\"v2\""))?;
+    let changed = run(
+        &service,
+        &link_id,
+        json!([
+            { "type": "reload" },
+            { "type": "lua", "code": "return require('plugin_dev').version" }
+        ]),
+    )
+    .await?;
+    assert_eq!(step_status(&changed["data"]["run"], 0), "ok", "{changed}");
+    assert_eq!(
+        changed["data"]["run"]["steps"][1]["result"]["returned"],
+        json!("v2")
+    );
+    destroy(&service, &link_id).await?;
+
+    // Copy mode: same edits stay invisible after reload, and the plan says why.
+    let copied = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [copy_plugin],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(copied["data"]["isolation_not_guaranteed"], json!(false));
+    let copy_id = copied["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = run(
+        &service,
+        &copy_id,
+        json!([{ "type": "lua", "code": "return require('plugin_dev').version" }]),
+    )
+    .await?;
+    assert_eq!(
+        before["data"]["run"]["steps"][0]["result"]["returned"],
+        json!("v1")
+    );
+    let copy_lua = copy_plugin.join("lua/plugin_dev/init.lua");
+    let original = std::fs::read_to_string(&copy_lua)?;
+    std::fs::write(&copy_lua, original.replace("\"v1\"", "\"v2\""))?;
+    let same = run(
+        &service,
+        &copy_id,
+        json!([
+            { "type": "reload" },
+            { "type": "lua", "code": "return require('plugin_dev').version" }
+        ]),
+    )
+    .await?;
+    assert_eq!(step_status(&same["data"]["run"], 0), "ok", "{same}");
+    assert_eq!(
+        same["data"]["run"]["steps"][1]["result"]["returned"],
+        json!("v1")
+    );
+    destroy(&service, &copy_id).await?;
+
+    let _ = std::fs::remove_dir_all(&link_plugin);
+    let _ = std::fs::remove_dir_all(&copy_plugin);
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_reload_reports_errors_clears_modules_and_replays_setup() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let plugin = copy_fixture_plugin("debug/plugins/plugin-dev", "reload-errors")?;
+    std::fs::write(
+        plugin.join("plugin").join("zz_bad.lua"),
+        "this is not lua (",
+    )?;
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [plugin],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Load the module and set an unrelated cache entry, then reload with a
+    // prefix and an explicit setup call.
+    let loaded = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "require('plugin_dev'); package.loaded['keepme'] = {}; return true" }
+        ]),
+    )
+    .await?;
+    assert_eq!(step_status(&loaded["data"]["run"], 0), "ok", "{loaded}");
+
+    let reloaded = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "reload",
+                "module_prefixes": ["plugin_dev", "no.such.prefix"]
+            },
+            { "type": "lua", "code": "return package.loaded['plugin_dev'] == nil" },
+            { "type": "lua", "code": "return package.loaded['keepme'] ~= nil" },
+            {
+                "type": "reload",
+                "setup": { "module": "plugin_dev", "config": { "value": "custom" } }
+            },
+            { "type": "lua", "code": "return vim.g.plugin_dev_setup_count" },
+            { "type": "lua", "code": "return vim.g.plugin_dev_setup_value" }
+        ]),
+    )
+    .await?;
+    let report = &reloaded["data"]["run"];
+    assert_eq!(step_status(report, 0), "ok", "{reloaded}");
+    let reload_result = &report["steps"][0]["result"];
+    assert!(
+        !array(&reload_result["errors"]).is_empty(),
+        "syntax error must be reported: {reload_result}"
+    );
+    assert!(
+        array(&reload_result["reloaded"])
+            .iter()
+            .any(|entry| entry["type"] == json!("script")
+                && entry["name"].as_str().unwrap().ends_with("plugin_dev.lua")),
+        "{reload_result}"
+    );
+    assert!(
+        array(&reload_result["reloaded"])
+            .iter()
+            .any(|entry| entry["type"] == json!("script")
+                && entry["name"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("plugin_dev_after.lua")),
+        "{reload_result}"
+    );
+    assert!(
+        array(&reload_result["reloaded"])
+            .iter()
+            .any(|entry| entry["type"] == json!("module") && entry["name"] == json!("plugin_dev")),
+        "{reload_result}"
+    );
+    assert!(
+        array(&reload_result["skipped"])
+            .iter()
+            .any(|entry| entry["type"] == json!("module_prefix")
+                && entry["name"] == json!("no.such.prefix")),
+        "{reload_result}"
+    );
+    // The syntax error does not stop the rest of the reload.
+    assert_eq!(
+        report["steps"][1]["result"]["returned"],
+        json!(true),
+        "{reloaded}"
+    );
+    assert_eq!(report["steps"][2]["result"]["returned"], json!(true));
+    assert_eq!(step_status(report, 3), "ok", "{reloaded}");
+    assert_eq!(report["steps"][4]["result"]["returned"], json!(1));
+    assert_eq!(report["steps"][5]["result"]["returned"], json!("custom"));
+
+    // Reload without explicit setup skips it rather than replaying blindly.
+    let skipped_setup = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "reload", "experiment_id": id }),
+    )
+    .await?;
+    assert!(
+        array(&skipped_setup["data"]["skipped"])
+            .iter()
+            .any(|entry| entry["type"] == json!("setup")),
+        "{skipped_setup}"
+    );
+    destroy(&service, &id).await?;
+    let _ = std::fs::remove_dir_all(&plugin);
     service.cancel().await?;
     Ok(())
 }

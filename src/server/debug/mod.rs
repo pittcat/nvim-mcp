@@ -51,6 +51,7 @@ pub const LUA_TRACE: &str = include_str!("../lua/debug/trace.lua");
 pub const LUA_LANGUAGE: &str = include_str!("../lua/debug/language.lua");
 pub const LUA_HIGHLIGHTS: &str = include_str!("../lua/debug/highlights.lua");
 pub const LUA_PROFILE: &str = include_str!("../lua/debug/profile.lua");
+pub const LUA_RELOAD: &str = include_str!("../lua/debug/reload.lua");
 
 /// Clamp a requested page size into the supported range.
 pub fn page_size(limit: Option<usize>) -> usize {
@@ -65,7 +66,7 @@ fn encoded_len(value: &Value) -> usize {
     serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
 }
 
-fn truncate_string(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_string(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
