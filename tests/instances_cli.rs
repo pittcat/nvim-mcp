@@ -413,11 +413,102 @@ mod discovery {
         let output = sandbox.run_in(&project, &["instances", "--help"]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let text = stdout(&output);
-        for subcommand in ["list", "inspect", "status"] {
+        for subcommand in ["list", "inspect", "status", "watch"] {
             assert!(
                 text.contains(subcommand),
                 "help should list {subcommand}: {text}"
             );
         }
+    }
+
+    /// A foreground watch process: stdout lines are delivered as they arrive.
+    struct WatchProcess {
+        child: Child,
+        rx: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl WatchProcess {
+        fn spawn(sandbox: &Sandbox, cwd: &Path) -> Self {
+            let mut child = Command::new(BIN)
+                .args(["instances", "watch", "--json", "--interval-ms", "100"])
+                .current_dir(cwd)
+                .env("NVIM_MCP_PLUGIN_DIR", &sandbox.plugin)
+                .env("NVIM_MCP_RUNTIME_DIR", &sandbox.runtime)
+                .env_remove("NVIM")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn instances watch");
+            let stdout = child.stdout.take().expect("watch stdout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { child, rx }
+        }
+
+        fn next_event(&self, timeout: Duration) -> Value {
+            let line = self
+                .rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| panic!("no watch event within {timeout:?}"));
+            serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("watch line is not JSON: {line}: {e}"))
+        }
+    }
+
+    impl Drop for WatchProcess {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Watch emits a first snapshot, then an appearance for a new instance and
+    /// a departure once an instance exits, one JSON event per line.
+    #[test]
+    fn watch_emits_snapshot_then_appearance_and_departure() {
+        let sandbox = Sandbox::new();
+        let project = sandbox.project("watch");
+        let mut first = sandbox.start_nvim("first.sock", &project, None);
+        let watch = WatchProcess::spawn(&sandbox, &project);
+
+        let snapshot = watch.next_event(Duration::from_secs(15));
+        assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+        let pids: Vec<u64> = snapshot["instances"]
+            .as_array()
+            .expect("instances array")
+            .iter()
+            .filter_map(|instance| instance["pid"].as_u64())
+            .collect();
+        assert!(
+            pids.contains(&first.pid()),
+            "the first snapshot should include the started instance: {snapshot}"
+        );
+
+        let second = sandbox.start_nvim("second.sock", &project, None);
+        let appeared = loop {
+            let event = watch.next_event(Duration::from_secs(15));
+            if event["event"] == "appeared" && event["instance"]["pid"] == second.pid() {
+                break event;
+            }
+        };
+        assert_eq!(appeared["instance"]["pid"], second.pid());
+
+        first.child.kill().expect("kill first nvim");
+        first.child.wait().expect("reap first nvim");
+        let departed = loop {
+            let event = watch.next_event(Duration::from_secs(15));
+            if event["event"] == "departed" && event["pid"] == first.pid() {
+                break event;
+            }
+        };
+        assert_eq!(departed["reason"], "gone", "{departed}");
     }
 }

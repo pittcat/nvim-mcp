@@ -1,6 +1,7 @@
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use rmcp::{ErrorData as McpError, RoleServer, service::RequestContext};
@@ -11,6 +12,7 @@ use crate::{
     neovim::{
         DiscoveryOptions, IdentityScope, InstanceIdentity, NeovimClientTrait, NeovimError,
         discover_instances,
+        monitor::{Backoff, pick_recovery_target},
     },
     server::{
         debug::session::DebugSession,
@@ -134,6 +136,30 @@ fn startup_identity_matches(expected: &InstanceIdentity, actual: &InstanceIdenti
         }
 }
 
+/// Minimum pause between auto-mode liveness rounds.
+const AUTO_REFRESH_INTERVAL_MS: u64 = 5_000;
+/// Base delay of the bounded auto-recovery backoff.
+const AUTO_RECOVERY_BASE: Duration = Duration::from_secs(5);
+/// Cap of the bounded auto-recovery backoff.
+const AUTO_RECOVERY_CAP: Duration = Duration::from_secs(60);
+/// Auto mode gives up on a dead binding after this many failed recoveries.
+const AUTO_RECOVERY_MAX_ATTEMPTS: u32 = 5;
+
+/// Auto-mode recovery bookkeeping for one connection ID.
+#[derive(Debug, Clone, Copy)]
+struct RecoveryAttempt {
+    attempt: u32,
+    next_attempt_ms: u64,
+}
+
+/// Per-session auto-mode refresh state. A single gate serializes rounds, so
+/// overlapping requests never probe or recover the same binding twice.
+struct AutoRecovery {
+    gate: tokio::sync::Mutex<()>,
+    last_round_ms: AtomicU64,
+    attempts: DashMap<String, RecoveryAttempt>,
+}
+
 /// How a connection target string should be dialed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
@@ -201,6 +227,8 @@ pub struct NeovimMcpServer {
     /// Startup targets a fresh HTTP session must reconnect on first use. The
     /// template carries descriptors only, never another session's live handles.
     startup: Option<Arc<SessionStartup>>,
+    /// Auto-mode refresh and bounded recovery state for this session.
+    auto_recovery: Arc<AutoRecovery>,
 }
 
 impl NeovimMcpServer {
@@ -220,6 +248,11 @@ impl NeovimMcpServer {
             debug_session,
             connect_locks: Arc::new(DashMap::new()),
             startup: None,
+            auto_recovery: Arc::new(AutoRecovery {
+                gate: tokio::sync::Mutex::new(()),
+                last_round_ms: AtomicU64::new(0),
+                attempts: DashMap::new(),
+            }),
         }
     }
 
@@ -335,6 +368,15 @@ impl NeovimMcpServer {
         }
     }
 
+    /// Mark a record active again only if it is still the expected generation.
+    fn mark_active(&self, connection_id: &str, generation: u64) {
+        if let Some(mut entry) = self.nvim_clients.get_mut(connection_id)
+            && entry.generation == generation
+        {
+            entry.state = ConnectionState::Active;
+        }
+    }
+
     /// Record the time of the last completed probe for this generation.
     fn mark_probed_if(&self, connection_id: &str, generation: u64, probed_at: u64) {
         if let Some(mut entry) = self.nvim_clients.get_mut(connection_id)
@@ -370,6 +412,7 @@ impl NeovimMcpServer {
                 Ok(identity) => {
                     let probed_at = now_millis();
                     self.update_identity_if(&snap.connection_id, snap.generation, identity.clone());
+                    self.mark_active(&snap.connection_id, snap.generation);
                     self.mark_probed_if(&snap.connection_id, snap.generation, probed_at);
                     statuses.push(ConnectionStatus {
                         connection_id: snap.connection_id,
@@ -733,6 +776,310 @@ impl NeovimMcpServer {
                 continue;
             }
             self.install_client_with_identity(&connection_id, client, Some(identity));
+        }
+    }
+
+    /// Whether this session auto-connects and therefore auto-refreshes.
+    pub fn is_auto_mode(&self) -> bool {
+        self.connect_mode.as_deref() == Some("auto")
+    }
+
+    /// Forget any pending auto-recovery state for a connection ID.
+    pub fn clear_recovery_state(&self, connection_id: &str) {
+        self.auto_recovery.attempts.remove(connection_id);
+    }
+
+    fn recovery_ready(&self, connection_id: &str, now: u64) -> bool {
+        match self.auto_recovery.attempts.get(connection_id) {
+            Some(entry) => {
+                entry.attempt < AUTO_RECOVERY_MAX_ATTEMPTS && now >= entry.next_attempt_ms
+            }
+            None => true,
+        }
+    }
+
+    /// Record a failed auto-recovery and schedule the next attempt with
+    /// exponential backoff. Returns `true` once the attempt budget is spent.
+    fn record_failed_attempt(&self, connection_id: &str, now: u64) -> bool {
+        let mut entry = self
+            .auto_recovery
+            .attempts
+            .entry(connection_id.to_string())
+            .or_insert(RecoveryAttempt {
+                attempt: 0,
+                next_attempt_ms: now,
+            });
+        let attempt = entry.attempt.saturating_add(1);
+        entry.attempt = attempt;
+        if attempt >= AUTO_RECOVERY_MAX_ATTEMPTS {
+            entry.next_attempt_ms = u64::MAX;
+            true
+        } else {
+            let delay = Backoff::new(AUTO_RECOVERY_BASE, AUTO_RECOVERY_CAP)
+                .delay_for(attempt - 1)
+                .as_millis() as u64;
+            entry.next_attempt_ms = now.saturating_add(delay);
+            false
+        }
+    }
+
+    /// Re-establish a dead binding under the same connection ID, using only a
+    /// verified identity match from a fresh discovery round.
+    ///
+    /// The binding is replaced only when it is still at the probed generation,
+    /// so an explicit disconnect or a concurrent replacement is never undone.
+    async fn recover_connection(
+        &self,
+        connection_id: &str,
+        snapshot: &ConnectionSnapshot,
+    ) -> Result<ConnectionSnapshot, McpError> {
+        let Some(expected) = snapshot.identity.clone() else {
+            return Err(McpError::invalid_request(
+                "Cannot recover this binding: its identity was never verified",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "unknown_identity",
+                })),
+            ));
+        };
+
+        // A binding that was explicitly disconnected or replaced must never be
+        // resurrected, so refuse before doing any costly discovery.
+        if self.connection_generation(connection_id) != Some(snapshot.generation) {
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+
+        let report = discover_instances(&DiscoveryOptions {
+            all_projects: true,
+            ..Default::default()
+        })
+        .await;
+        let Some(target) = pick_recovery_target(&expected, &report.instances) else {
+            return Err(McpError::invalid_request(
+                "No instance with the original identity is currently visible",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "no_matching_instance",
+                    "warnings": report.warnings,
+                })),
+            ));
+        };
+
+        let connect_lock = self.connect_lock(&target);
+        let _guard = connect_lock.lock().await;
+
+        let binding_unchanged =
+            || self.connection_generation(connection_id) == Some(snapshot.generation);
+        if !binding_unchanged() {
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+
+        let client = connect_target(&target).await?;
+        let identity = match crate::neovim::probe_identity(
+            client.as_ref(),
+            identity_scope_for(&target),
+            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(identity) => identity,
+            Err(e) => {
+                let _ = client.disconnect().await;
+                return Err(e.into());
+            }
+        };
+
+        if !binding_unchanged() {
+            let _ = client.disconnect().await;
+            return Err(McpError::invalid_request(
+                "The binding changed during recovery; it was left untouched",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "binding_changed",
+                })),
+            ));
+        }
+        if !startup_identity_matches(&expected, &identity) {
+            let _ = client.disconnect().await;
+            return Err(McpError::invalid_request(
+                "The recovered target no longer matches the original identity",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "identity_mismatch",
+                })),
+            ));
+        }
+
+        self.stop_traces_on_client(connection_id, snapshot.client.as_ref())
+            .await;
+        self.install_client_with_identity(connection_id, client, Some(identity));
+        let _ = snapshot.client.disconnect().await;
+
+        self.connection_snapshot(connection_id).ok_or_else(|| {
+            McpError::internal_error(
+                "The recovered binding disappeared immediately after install",
+                Some(serde_json::json!({ "connection_id": connection_id })),
+            )
+        })
+    }
+
+    /// Explicit recovery for the `reconnect` tool: probe the current channel
+    /// first, and only replace it once it is confirmed dead.
+    pub async fn reconnect_connection(
+        &self,
+        connection_id: &str,
+    ) -> Result<serde_json::Value, McpError> {
+        let Some(snapshot) = self.connection_snapshot(connection_id) else {
+            return Err(McpError::invalid_request(
+                format!("No Neovim connection found for ID: {connection_id}"),
+                None,
+            ));
+        };
+        let scope = snapshot
+            .target
+            .as_deref()
+            .map(identity_scope_for)
+            .unwrap_or(IdentityScope::Local);
+
+        match crate::neovim::probe_identity(
+            snapshot.client.as_ref(),
+            scope,
+            crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(identity) => {
+                let probed_at = now_millis();
+                self.update_identity_if(connection_id, snapshot.generation, identity);
+                self.mark_active(connection_id, snapshot.generation);
+                self.mark_probed_if(connection_id, snapshot.generation, probed_at);
+                Ok(serde_json::json!({
+                    "connection_id": connection_id,
+                    "status": "already_active",
+                    "generation": snapshot.generation,
+                }))
+            }
+            Err(NeovimError::Timeout(_)) => Err(McpError::internal_error(
+                "The connection timed out; it may still recover, so no replacement was attempted",
+                Some(serde_json::json!({
+                    "connection_id": connection_id,
+                    "error_type": "unresponsive",
+                    "suggested_action": "retry",
+                })),
+            )),
+            Err(_) => {
+                let recovered = self.recover_connection(connection_id, &snapshot).await?;
+                Ok(serde_json::json!({
+                    "connection_id": connection_id,
+                    "status": "reconnected",
+                    "target": recovered.target,
+                    "generation": recovered.generation,
+                    "identity": recovered.identity,
+                }))
+            }
+        }
+    }
+
+    /// Auto mode only: low-frequency liveness refresh with bounded recovery.
+    ///
+    /// Called on tool/resource access. Rounds do not overlap (a held gate makes
+    /// later callers skip), and only an identity match can restore a binding.
+    pub async fn refresh_auto_connections(&self) {
+        if !self.is_auto_mode() {
+            return;
+        }
+        let Ok(_guard) = self.auto_recovery.gate.try_lock() else {
+            return;
+        };
+        let now = now_millis();
+        let last = self.auto_recovery.last_round_ms.load(Ordering::SeqCst);
+        if now.saturating_sub(last) < AUTO_REFRESH_INTERVAL_MS {
+            return;
+        }
+        self.auto_recovery
+            .last_round_ms
+            .store(now, Ordering::SeqCst);
+
+        for snap in self.connection_snapshots() {
+            let scope = snap
+                .target
+                .as_deref()
+                .map(identity_scope_for)
+                .unwrap_or(IdentityScope::Local);
+            match crate::neovim::probe_identity(
+                snap.client.as_ref(),
+                scope,
+                crate::server::debug::DEFAULT_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(identity) => {
+                    let probed_at = now_millis();
+                    self.update_identity_if(&snap.connection_id, snap.generation, identity);
+                    self.mark_active(&snap.connection_id, snap.generation);
+                    self.mark_probed_if(&snap.connection_id, snap.generation, probed_at);
+                    self.auto_recovery.attempts.remove(&snap.connection_id);
+                }
+                Err(NeovimError::Timeout(_)) => {
+                    let probed_at = now_millis();
+                    self.mark_unresponsive(&snap.connection_id, snap.generation);
+                    self.mark_probed_if(&snap.connection_id, snap.generation, probed_at);
+                }
+                Err(e) => {
+                    debug!(
+                        context_id = snap.connection_id,
+                        "Auto mode confirmed a dead binding: {e}"
+                    );
+                    if snap.identity.is_none() {
+                        // No verified identity means no safe recovery evidence.
+                        if self
+                            .remove_connection_if(&snap.connection_id, snap.generation)
+                            .is_some()
+                        {
+                            self.detach_traces(&snap.connection_id);
+                        }
+                        self.auto_recovery.attempts.remove(&snap.connection_id);
+                        continue;
+                    }
+                    if !self.recovery_ready(&snap.connection_id, now) {
+                        continue;
+                    }
+                    match self.recover_connection(&snap.connection_id, &snap).await {
+                        Ok(_) => {
+                            self.auto_recovery.attempts.remove(&snap.connection_id);
+                        }
+                        Err(err) => {
+                            debug!(
+                                context_id = snap.connection_id,
+                                "Auto recovery attempt failed: {err}"
+                            );
+                            if self.record_failed_attempt(&snap.connection_id, now) {
+                                // Budget spent: stop recovery and drop the dead
+                                // binding instead of leaving a ghost record.
+                                if self
+                                    .remove_connection_if(&snap.connection_id, snap.generation)
+                                    .is_some()
+                                {
+                                    self.detach_traces(&snap.connection_id);
+                                }
+                                self.auto_recovery.attempts.remove(&snap.connection_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1976,5 +2323,165 @@ mod tests {
             TraceState::Active
         );
         assert!(server.detach_traces("shared").is_empty());
+    }
+
+    fn test_identity(pid: u64, cwd: &str) -> InstanceIdentity {
+        InstanceIdentity {
+            scope: IdentityScope::Local,
+            pid: Some(pid),
+            cwd: Some(cwd.to_string()),
+            servername: None,
+            version: Some("0.10.0".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manual_mode_does_not_auto_refresh_or_recover() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/x.sock", ProbeOutcome::Dead)),
+            Some(test_identity(4242, "/p")),
+        );
+
+        server.refresh_auto_connections().await;
+
+        let snap = server
+            .connection_snapshot("conn")
+            .expect("manual mode keeps its binding");
+        assert_eq!(snap.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn test_auto_refresh_prunes_dead_binding_without_identity() {
+        let server = NeovimMcpServer::with_connect_mode(Some("auto".to_string()));
+        server.install_client(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/x.sock", ProbeOutcome::Dead)),
+        );
+
+        server.refresh_auto_connections().await;
+
+        assert!(
+            server.connection_snapshot("conn").is_none(),
+            "without identity evidence the dead binding must be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_refresh_keeps_unresponsive_binding_and_recovers() {
+        let server = NeovimMcpServer::with_connect_mode(Some("auto".to_string()));
+        let outcome = Arc::new(std::sync::Mutex::new(ProbeOutcome::Timeout));
+        let client = LivenessClient {
+            target: "/tmp/busy.sock".to_string(),
+            outcome: Arc::clone(&outcome),
+        };
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(client),
+            Some(test_identity(4242, "/x")),
+        );
+
+        server.refresh_auto_connections().await;
+        let snap = server.connection_snapshot("conn").expect("kept while busy");
+        assert_eq!(snap.state, ConnectionState::Unresponsive);
+        assert_eq!(snap.generation, 1);
+
+        // Fast-forward the round gate, then let the instance answer again.
+        *outcome.lock().unwrap() = ProbeOutcome::Respond;
+        server
+            .auto_recovery
+            .last_round_ms
+            .store(0, Ordering::SeqCst);
+        server.refresh_auto_connections().await;
+
+        let snap = server
+            .connection_snapshot("conn")
+            .expect("same ID survives");
+        assert_eq!(snap.state, ConnectionState::Active);
+        assert_eq!(
+            snap.generation, 1,
+            "a timeout must never replace the binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_reports_already_active_for_a_live_binding() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/x.sock", ProbeOutcome::Respond)),
+            Some(test_identity(4242, "/x")),
+        );
+
+        let report = server.reconnect_connection("conn").await.expect("active");
+
+        assert_eq!(report["status"], "already_active");
+        assert_eq!(report["generation"], 1);
+        assert_eq!(server.connection_generation("conn"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_keeps_the_binding_when_the_probe_times_out() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/x.sock", ProbeOutcome::Timeout)),
+            Some(test_identity(4242, "/x")),
+        );
+
+        let err = server
+            .reconnect_connection("conn")
+            .await
+            .expect_err("a timeout is not a replacement");
+        assert_eq!(err.data.as_ref().unwrap()["error_type"], "unresponsive");
+        let snap = server.connection_snapshot("conn").expect("binding kept");
+        assert_eq!(snap.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_refuses_a_binding_without_identity() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/x.sock", ProbeOutcome::Dead)),
+        );
+
+        let err = server
+            .reconnect_connection("conn")
+            .await
+            .expect_err("no identity means no safe recovery");
+        assert_eq!(err.data.as_ref().unwrap()["error_type"], "unknown_identity");
+        assert!(server.connection_snapshot("conn").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_recovery_never_revives_a_replaced_binding() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client_with_identity(
+            "conn",
+            Arc::new(LivenessClient::new("/tmp/old.sock", ProbeOutcome::Dead)),
+            Some(test_identity(4242, "/x")),
+        );
+        let stale = server.connection_snapshot("conn").expect("snapshot");
+
+        // A new binding replaced the old generation before recovery ran.
+        server.install_client(
+            "conn",
+            Arc::new(StubClient {
+                target: "/tmp/new.sock".to_string(),
+            }),
+        );
+
+        let err = match server.recover_connection("conn", &stale).await {
+            Ok(_) => panic!("a replaced binding must be left untouched"),
+            Err(err) => err,
+        };
+        assert_eq!(err.data.as_ref().unwrap()["error_type"], "binding_changed");
+        let snap = server
+            .connection_snapshot("conn")
+            .expect("new binding kept");
+        assert_eq!(snap.generation, 2);
+        assert_eq!(snap.target.as_deref(), Some("/tmp/new.sock"));
     }
 }

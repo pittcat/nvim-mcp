@@ -21,7 +21,8 @@ use tracing::{error, info, warn};
 use nvim_mcp::{
     NeovimMcpServer, SelectionCriteria, SelectionResolution, TargetKind,
     auto_connect_current_project_targets, auto_connect_single_target, buffer_summary,
-    classify_target, http_transport, list_instances, logging::init_logging, resolve_instances,
+    classify_target, http_transport, list_instances, logging::init_logging, monitor::MonitorEvent,
+    monitor::MonitorOptions, monitor::WatchRunner, resolve_instances,
 };
 use skills::{INSTALL_AFTER_HELP, SETUP_GUIDE, SKILLS_LONG_HELP, TOP_LEVEL_LONG_HELP};
 
@@ -154,6 +155,8 @@ enum InstancesCommand {
     Inspect(InstancesInspectArgs),
     /// Report reachability of verified instances
     Status(InstancesStatusArgs),
+    /// Watch instances and print changes until interrupted
+    Watch(InstancesWatchArgs),
 }
 
 #[derive(Args)]
@@ -196,6 +199,19 @@ struct InstancesStatusArgs {
     /// Emit machine-readable JSON on stdout
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct InstancesWatchArgs {
+    /// Include instances from every project
+    #[arg(long)]
+    all: bool,
+    /// Emit one JSON event per line on stdout
+    #[arg(long)]
+    json: bool,
+    /// Milliseconds between observation rounds
+    #[arg(long, value_name = "MS", default_value_t = 1000)]
+    interval_ms: u64,
 }
 
 #[derive(Subcommand)]
@@ -454,6 +470,123 @@ async fn run_instances(command: InstancesCommand) -> Result<(), Box<dyn std::err
                 eprintln!("warning: {warning}");
             }
             Ok(())
+        }
+        InstancesCommand::Watch(args) => run_instances_watch(args).await,
+    }
+}
+
+async fn run_instances_watch(args: InstancesWatchArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let options = MonitorOptions {
+        all_projects: args.all,
+        project_root: if args.all {
+            None
+        } else {
+            Some(nvim_mcp::current_project_root())
+        },
+        ..Default::default()
+    };
+    let mut runner = WatchRunner::new(options);
+    let interval = std::time::Duration::from_millis(args.interval_ms.max(1));
+
+    loop {
+        for event in runner.next_events().await {
+            if args.json {
+                println!("{}", serde_json::to_string(&event)?);
+            } else {
+                render_monitor_event(&event);
+            }
+        }
+        std::io::stdout().flush()?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+    Ok(())
+}
+
+fn render_monitor_event(event: &MonitorEvent) {
+    match event {
+        MonitorEvent::Snapshot {
+            instances,
+            warnings,
+            complete,
+        } => {
+            println!(
+                "snapshot ({} instance{}{}):",
+                instances.len(),
+                if instances.len() == 1 { "" } else { "s" },
+                if *complete { "" } else { ", incomplete" }
+            );
+            for instance in instances {
+                println!(
+                    "  pid={} target={} project={} status={}",
+                    instance
+                        .pid
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    instance.target,
+                    instance.project_root.as_deref().unwrap_or("-"),
+                    match instance.status {
+                        nvim_mcp::monitor::SnapshotStatus::Alive => "alive",
+                        nvim_mcp::monitor::SnapshotStatus::Unresponsive => "unresponsive",
+                    }
+                );
+            }
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        MonitorEvent::Appeared { instance } => {
+            println!(
+                "appeared pid={} target={} project={}",
+                instance
+                    .pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                instance.target,
+                instance.project_root.as_deref().unwrap_or("-")
+            );
+        }
+        MonitorEvent::Departed {
+            id,
+            pid,
+            target,
+            reason,
+            ..
+        } => {
+            println!(
+                "departed id={id} pid={} target={target} reason={}",
+                pid.map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                match reason {
+                    nvim_mcp::monitor::DepartReason::Gone => "gone",
+                    nvim_mcp::monitor::DepartReason::Replaced => "replaced",
+                }
+            );
+        }
+        MonitorEvent::ContextChanged {
+            key,
+            pid,
+            before,
+            after,
+        } => {
+            println!(
+                "context_changed key={key} pid={} target={} -> {}",
+                pid.map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                before.target,
+                after.target
+            );
+        }
+        MonitorEvent::Recovered { key, pid, target } => {
+            println!(
+                "recovered key={key} pid={} target={target}",
+                pid.map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
         }
     }
 }

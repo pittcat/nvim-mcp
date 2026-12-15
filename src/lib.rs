@@ -6,6 +6,13 @@ mod server;
 #[cfg(test)]
 pub mod test_utils;
 
+pub mod monitor {
+    pub use crate::neovim::monitor::{
+        DEFAULT_WATCH_INTERVAL, DepartReason, InstanceSnapshot, MonitorEvent, MonitorOptions,
+        SnapshotStatus, WatchRunner,
+    };
+}
+pub use neovim::discovery::current_project_root;
 pub use neovim::selection::{
     BufferSummary, InstanceList, InstanceSummary, SelectionCriteria, SelectionResolution,
     buffer_summary, list_instances, resolve_instances,

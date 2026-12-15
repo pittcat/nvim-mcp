@@ -2486,4 +2486,106 @@ mod discovery_queries {
         service.cancel().await?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn reconnect_reports_already_active_and_keeps_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let nvim = sandbox.start_nvim("native.sock", None, None).await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let connected = call_json(
+            &service,
+            "connect",
+            json!({"target": nvim.socket(), "expected": {"pid": nvim.pid()}}),
+        )
+        .await
+        .expect("connect");
+        let connection_id = connected["connection_id"].as_str().unwrap().to_string();
+        let generation = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status")["connections"][0]["generation"]
+            .as_u64()
+            .expect("generation");
+
+        let report = call_json(
+            &service,
+            "reconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("reconnect a live binding");
+        assert_eq!(report["status"], "already_active", "{report}");
+        assert_eq!(report["generation"], generation, "{report}");
+        assert_eq!(
+            server_generation(&service, &connection_id).await,
+            generation,
+            "a live instance must not be replaced"
+        );
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_disconnect_does_not_rebind() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sandbox = Sandbox::new();
+        let nvim = sandbox.start_nvim("native.sock", None, None).await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let connected = call_json(&service, "connect", json!({"target": nvim.socket()}))
+            .await
+            .expect("connect");
+        let connection_id = connected["connection_id"].as_str().unwrap().to_string();
+
+        call_json(
+            &service,
+            "disconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("disconnect");
+
+        let error = call_json(
+            &service,
+            "reconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect_err("a disconnected binding must not come back");
+        assert!(error.contains("No Neovim connection found"), "{error}");
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status["count"], 0, "{status}");
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_unknown_connection_is_rejected() {
+        let sandbox = Sandbox::new();
+        let service = sandbox.service(&sandbox.project).await;
+
+        let error = call_json(&service, "reconnect", json!({"connection_id": "missing"}))
+            .await
+            .expect_err("an unknown ID must be rejected");
+        assert!(error.contains("No Neovim connection found"), "{error}");
+
+        let _ = service.cancel().await;
+    }
+
+    async fn server_generation(service: &Mcp, connection_id: &str) -> u64 {
+        call_json(service, "connection_status", json!({}))
+            .await
+            .expect("connection_status")["connections"]
+            .as_array()
+            .expect("connections array")
+            .iter()
+            .find(|entry| entry["connection_id"] == connection_id)
+            .and_then(|entry| entry["generation"].as_u64())
+            .unwrap_or(0)
+    }
 }

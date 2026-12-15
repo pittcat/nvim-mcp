@@ -366,7 +366,7 @@ pub fn candidate_targets(options: &DiscoveryOptions) -> (Vec<Candidate>, Vec<Str
     (candidates, warnings)
 }
 
-fn scope_for(target: &str) -> IdentityScope {
+pub(crate) fn scope_for(target: &str) -> IdentityScope {
     if target.parse::<std::net::SocketAddr>().is_ok() {
         IdentityScope::Remote
     } else {
@@ -391,7 +391,7 @@ pub(crate) async fn connect_candidate(
 
 /// Whether the process advertises `NVIM_MCP_DISABLE` in its environment.
 #[cfg(target_os = "linux")]
-fn sandbox_process(pid: u64) -> bool {
+pub(crate) fn sandbox_process(pid: u64) -> bool {
     let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
         return false;
     };
@@ -404,7 +404,7 @@ fn sandbox_process(pid: u64) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sandbox_process(_pid: u64) -> bool {
+pub(crate) fn sandbox_process(_pid: u64) -> bool {
     false
 }
 

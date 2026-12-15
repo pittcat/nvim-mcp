@@ -22,6 +22,13 @@ from Neovim Lua are described under [Dynamic tools](#dynamic-tools).
 - **`disconnect`**: Disconnect from specific Neovim instance
   - Parameters: `connection_id` (string) - Connection identifier to disconnect
 
+- **`reconnect`**: Re-establish a dropped binding by verified identity
+  - Parameters: `connection_id` (string) - Binding to recover
+  - A live channel returns `already_active`; a timed-out one returns
+    `unresponsive` without replacing the binding
+  - A dead binding is restored only when a discovered instance matches the
+    original identity, under the same `connection_id` with a new `generation`
+
 ## Instance Discovery
 
 These tools discover verified instances without registering a connection. They
@@ -53,6 +60,11 @@ are available even when nothing is connected yet.
 
 The `nvim-instances://` resource returns the same process set as
 `list_instances` for the current project.
+
+In `auto` connect mode the session refreshes liveness at a low frequency on
+tool and resource access, and applies bounded backoff recovery to a dead
+binding only when the original identity is found again. Manual mode never
+recovers on its own: call `reconnect`, or `disconnect` and connect again.
 
 ## Connection Error Handling
 

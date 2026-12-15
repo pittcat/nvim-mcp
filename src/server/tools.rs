@@ -79,6 +79,13 @@ pub struct ConnectionRequest {
     pub connection_id: String,
 }
 
+/// Parameters for re-establishing a dropped binding
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ReconnectRequest {
+    /// Connection ID whose binding should be re-established
+    pub connection_id: String,
+}
+
 /// Optional filters for listing discovered instances
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct ListInstancesRequest {
@@ -206,6 +213,7 @@ impl NeovimMcpServer {
             inspect_instance,
             resolve_instance,
             connection_status,
+            reconnect,
         }
     }
 
@@ -508,6 +516,7 @@ impl NeovimMcpServer {
 
         // Remove the connection only if it is still the record we inspected.
         if let Some(record) = self.remove_connection_if(&connection_id, generation) {
+            self.clear_recovery_state(&connection_id);
             if let Err(e) = record.client.disconnect().await {
                 return Err(McpError::internal_error(
                     format!("Failed to disconnect: {e}"),
@@ -530,6 +539,18 @@ impl NeovimMcpServer {
                 None,
             ))
         }
+    }
+
+    #[tool(
+        description = "Re-establish a dropped binding to the original instance by verified identity"
+    )]
+    #[instrument(skip_all)]
+    pub async fn reconnect(
+        &self,
+        Parameters(ReconnectRequest { connection_id }): Parameters<ReconnectRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let report = self.reconnect_connection(&connection_id).await?;
+        Ok(CallToolResult::success(vec![Content::json(report)?]))
     }
 
     #[tool(description = "List all open buffers")]
