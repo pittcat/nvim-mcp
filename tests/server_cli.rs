@@ -161,11 +161,7 @@ async fn stdio_writes_absolute_log_file_and_flushes_on_normal_exit() {
     .await;
     assert!(status.success(), "status: {status:?}, stderr: {stderr}");
     assert_protocol_exchange(&stdout);
-    assert!(
-        log.is_file(),
-        "missing absolute log file {}",
-        log.display()
-    );
+    assert!(log.is_file(), "missing absolute log file {}", log.display());
     let text = std::fs::read_to_string(&log).expect("absolute log file");
     assert!(text.contains("Starting nvim-mcp v"), "{text}");
     assert!(
@@ -181,12 +177,7 @@ fn stdio_invalid_log_parent_fails_with_clear_stderr_and_nonzero_exit() {
     std::fs::write(&blocker, "file").unwrap();
     let log = blocker.join("child.log");
     let output = Command::new(binary())
-        .args([
-            "--connect",
-            "manual",
-            "--log-file",
-            log.to_str().unwrap(),
-        ])
+        .args(["--connect", "manual", "--log-file", log.to_str().unwrap()])
         .current_dir(temp.path())
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
@@ -384,7 +375,11 @@ async fn http_cli_session_protocol_and_file_logging() {
     let body = response.text().await.unwrap();
     let result = response_json(&body);
     assert!(result["result"]["content"].is_array(), "{result}");
-    assert_ne!(result["result"]["isError"], serde_json::json!(true), "{result}");
+    assert_ne!(
+        result["result"]["isError"],
+        serde_json::json!(true),
+        "{result}"
+    );
 
     // Close the session explicitly.
     let response = client

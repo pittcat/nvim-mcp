@@ -761,7 +761,10 @@ async fn test_debug_sandbox_confirmation_is_bound_to_plan_digest() -> TestResult
         processes_with("nvim-mcp-dbg-")?.is_empty(),
         "refusals must not start a child"
     );
-    assert!(private_dirs()? <= dirs_before, "refusals must not create dirs");
+    assert!(
+        private_dirs()? <= dirs_before,
+        "refusals must not create dirs"
+    );
 
     // An invalid plan is a parameter error even when both fields are present.
     let invalid = call(
@@ -861,7 +864,10 @@ async fn test_debug_sandbox_confirmation_is_bound_to_plan_digest() -> TestResult
     .unwrap_err();
     let direct_data = direct.data.as_ref().unwrap();
     assert_eq!(direct_data["error_type"], json!("confirmation_required"));
-    assert_eq!(direct_data["suggested_action"], json!("recreate_experiment"));
+    assert_eq!(
+        direct_data["suggested_action"],
+        json!("recreate_experiment")
+    );
 
     destroy(&service, &id).await?;
     service.cancel().await?;
@@ -1193,7 +1199,10 @@ async fn test_debug_profile_attributes_startup_scripts_for_copy_and_link() -> Te
                 .is_some_and(|name| name.contains("/plugin-10/plugin/startup.lua"))
         })
         .collect();
-    assert!(!one_entries.is_empty(), "plugin-1 script missing: {entries:?}");
+    assert!(
+        !one_entries.is_empty(),
+        "plugin-1 script missing: {entries:?}"
+    );
     assert!(
         !ten_entries.is_empty(),
         "plugin-10 script missing: {entries:?}"
@@ -1354,7 +1363,10 @@ async fn test_debug_profile_rejects_invalid_samples_without_starting() -> TestRe
     assert_eq!(upper["data"]["instances"], json!(10));
 
     destroy(&service, &id).await?;
-    assert!(private_dirs()? <= dirs_before, "profile leaked private directories");
+    assert!(
+        private_dirs()? <= dirs_before,
+        "profile leaked private directories"
+    );
     service.cancel().await?;
     Ok(())
 }
@@ -1392,8 +1404,14 @@ async fn test_debug_bisect_rejects_invalid_budget_without_starting() -> TestResu
         )
         .await
         .unwrap_err();
-        assert!(error.contains("budget must be between 4 and 512"), "{error}");
-        assert!(private_dirs()? <= dirs_after, "invalid budget created a dir");
+        assert!(
+            error.contains("budget must be between 4 and 512"),
+            "{error}"
+        );
+        assert!(
+            private_dirs()? <= dirs_after,
+            "invalid budget created a dir"
+        );
         let mut pids_now = processes_with("nvim-mcp-dbg-")?;
         let mut pids_baseline = pids_after.clone();
         pids_now.sort();
@@ -1429,7 +1447,10 @@ async fn test_debug_bisect_rejects_invalid_budget_without_starting() -> TestResu
     }
 
     destroy(&service, &experiment).await?;
-    assert!(private_dirs()? <= dirs_before, "bisect test leaked private directories");
+    assert!(
+        private_dirs()? <= dirs_before,
+        "bisect test leaked private directories"
+    );
     let mut pids_now = processes_with("nvim-mcp-dbg-")?;
     let mut pids_baseline = pids_before;
     pids_now.sort();
@@ -1515,7 +1536,10 @@ async fn test_debug_bisect_cancel_reaps_trial_processes() -> TestResult {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(private_dirs()? <= dirs_before, "cancelled bisect leaked dirs");
+    assert!(
+        private_dirs()? <= dirs_before,
+        "cancelled bisect leaked dirs"
+    );
     service.cancel().await?;
     Ok(())
 }
@@ -2539,10 +2563,7 @@ async fn test_sandbox_startup_errors_are_visible_and_still_clean_up() -> TestRes
     let service = mcp_service().await;
 
     let bad = token_dir("bad-init");
-    std::fs::write(
-        bad.path().join("init.lua"),
-        r#"error("startup boom")"#,
-    )?;
+    std::fs::write(bad.path().join("init.lua"), r#"error("startup boom")"#)?;
     let created = create(
         &service,
         json!({ "mode": "user_config", "config_path": bad.path(), "confirm_trusted": true }),
@@ -2558,7 +2579,10 @@ async fn test_sandbox_startup_errors_are_visible_and_still_clean_up() -> TestRes
         .unwrap()
         .to_string();
     let bad_pid = created["data"]["pid"].as_u64().unwrap() as u32;
-    let bad_root = created["data"]["private_root"].as_str().unwrap().to_string();
+    let bad_root = created["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let messages = run(
         &service,
@@ -2583,10 +2607,7 @@ async fn test_sandbox_startup_errors_are_visible_and_still_clean_up() -> TestRes
 
     let cleaned = destroy(&service, &bad_id).await?;
     assert_eq!(cleaned["data"]["cleanup"]["process_reaped"], json!(true));
-    assert_eq!(
-        cleaned["data"]["cleanup"]["directory_removed"],
-        json!(true)
-    );
+    assert_eq!(cleaned["data"]["cleanup"]["directory_removed"], json!(true));
     assert!(!process_exists(bad_pid)?);
     assert!(!std::path::Path::new(&bad_root).exists());
 
@@ -2623,10 +2644,7 @@ async fn test_sandbox_startup_errors_are_visible_and_still_clean_up() -> TestRes
     );
     let cleaned = destroy(&service, &good_id).await?;
     assert_eq!(cleaned["data"]["cleanup"]["process_reaped"], json!(true));
-    assert_eq!(
-        cleaned["data"]["cleanup"]["directory_removed"],
-        json!(true)
-    );
+    assert_eq!(cleaned["data"]["cleanup"]["directory_removed"], json!(true));
 
     service.cancel().await?;
     Ok(())
@@ -3218,9 +3236,10 @@ require("guard_plugin").setup({ value = "initial" })
     let data = &reloaded["data"];
     assert_eq!(data["setup_applied"], json!(false), "{reloaded}");
     assert!(
-        array(&data["scripts_executed"])
-            .iter()
-            .any(|name| name.as_str().unwrap_or_default().ends_with("plugin/guard.lua")),
+        array(&data["scripts_executed"]).iter().any(|name| name
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("plugin/guard.lua")),
         "{reloaded}"
     );
     assert!(
@@ -3233,9 +3252,10 @@ require("guard_plugin").setup({ value = "initial" })
         "{reloaded}"
     );
     assert!(
-        array(&reloaded["warnings"])
-            .iter()
-            .any(|warning| warning.as_str().unwrap_or_default().contains("Do not bulk-delete")),
+        array(&reloaded["warnings"]).iter().any(|warning| warning
+            .as_str()
+            .unwrap_or_default()
+            .contains("Do not bulk-delete")),
         "{reloaded}"
     );
     let after_script_reload = query_state(id.clone()).await?;

@@ -1300,21 +1300,22 @@ impl NeovimMcpServer {
                 }
 
                 let id = self.debug_session.next_id("exp");
-                let sandbox = Sandbox::create_resolved(&id, &spec, &resolved, &LaunchOptions::default())
-                    .await
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("{e}"),
-                            Some(json!({
-                                "error_type": "sandbox_start_failed",
-                                "stage": e.stage,
-                                "log_tail": e.log_tail,
-                                "pid": e.pid,
-                                "residual_pid": e.residual_pid,
-                                "cleanup": e.cleanup,
-                            })),
-                        )
-                    })?;
+                let sandbox =
+                    Sandbox::create_resolved(&id, &spec, &resolved, &LaunchOptions::default())
+                        .await
+                        .map_err(|e| {
+                            McpError::internal_error(
+                                format!("{e}"),
+                                Some(json!({
+                                    "error_type": "sandbox_start_failed",
+                                    "stage": e.stage,
+                                    "log_tail": e.log_tail,
+                                    "pid": e.pid,
+                                    "residual_pid": e.residual_pid,
+                                    "cleanup": e.cleanup,
+                                })),
+                            )
+                        })?;
                 let target = sandbox.target_value();
                 let pid = sandbox.pid;
                 let private_root = sandbox.root_path().map(|root| root.display().to_string());
@@ -1945,13 +1946,9 @@ impl NeovimMcpServer {
                     budget,
                     self.debug_session.now_ms(),
                 );
-                let runner = SandboxTrialRunner::new(
-                    spec,
-                    resolved,
-                    steps,
-                    step_timeout(timeout_ms),
-                )
-                .with_cancel(job.subscribe_cancel());
+                let runner =
+                    SandboxTrialRunner::new(spec, resolved, steps, step_timeout(timeout_ms))
+                        .with_cancel(job.subscribe_cancel());
                 if matches!(
                     original_mode,
                     Some(SandboxMode::UserConfig) | Some(SandboxMode::Custom)

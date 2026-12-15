@@ -2047,9 +2047,10 @@ async fn test_debug_trace_stop_handles_expiry_retention_and_clear() -> TestResul
     assert_eq!(repeated["data"]["stopped"], json!(false));
     assert_eq!(repeated["data"]["trace"]["state"], json!("stopped"));
     assert!(
-        array(&repeated["warnings"])
-            .iter()
-            .any(|warning| warning.as_str().unwrap_or_default().contains("already stopped")),
+        array(&repeated["warnings"]).iter().any(|warning| warning
+            .as_str()
+            .unwrap_or_default()
+            .contains("already stopped")),
         "{repeated}"
     );
 
@@ -2076,7 +2077,10 @@ async fn test_debug_trace_stop_handles_expiry_retention_and_clear() -> TestResul
     assert!(
         array(&stop_expired["warnings"])
             .iter()
-            .any(|warning| warning.as_str().unwrap_or_default().contains("already expired")),
+            .any(|warning| warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("already expired")),
         "{stop_expired}"
     );
 
@@ -2112,12 +2116,10 @@ async fn test_debug_trace_stop_handles_expiry_retention_and_clear() -> TestResul
         "target record loss must not be recorded as stopped: {lost}"
     );
     assert!(
-        array(&lost["warnings"])
-            .iter()
-            .any(|warning| {
-                let text = warning.as_str().unwrap_or_default();
-                text.contains("was not stopped") && text.contains("no longer available")
-            }),
+        array(&lost["warnings"]).iter().any(|warning| {
+            let text = warning.as_str().unwrap_or_default();
+            text.contains("was not stopped") && text.contains("no longer available")
+        }),
         "loss reason missing: {lost}"
     );
 

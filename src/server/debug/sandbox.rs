@@ -638,7 +638,9 @@ fn inspect_plugin_inventory(resolved: &ResolvedInput) -> PluginInventory {
         }
     }
     for linked in &resolved.linked_data_dirs {
-        inventory.source_dirs.push(linked.path.display().to_string());
+        inventory
+            .source_dirs
+            .push(linked.path.display().to_string());
         for dir in &linked.plugin_dirs {
             let name = file_name_string(dir);
             record_plugin_dir(dir, [name], &mut installed_dirs, &mut name_to_dirs);
@@ -662,48 +664,43 @@ fn inspect_plugin_inventory(resolved: &ResolvedInput) -> PluginInventory {
     }
     inventory.detected = installed_dirs.len();
 
-        let mut declared = std::collections::BTreeSet::new();
-        for lock in &resolved.lock_sources {
-            match std::fs::read_to_string(lock) {
-                Err(error) => inventory.warnings.push(format!(
-                    "cannot read lock file {}: {error}",
-                    lock.display()
-                )),
-                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(serde_json::Value::Object(map)) => {
-                        for name in map.keys() {
-                            if !name.contains('/') {
-                                declared.insert(name.clone());
-                            }
+    let mut declared = std::collections::BTreeSet::new();
+    for lock in &resolved.lock_sources {
+        match std::fs::read_to_string(lock) {
+            Err(error) => inventory
+                .warnings
+                .push(format!("cannot read lock file {}: {error}", lock.display())),
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(serde_json::Value::Object(map)) => {
+                    for name in map.keys() {
+                        if !name.contains('/') {
+                            declared.insert(name.clone());
                         }
                     }
-                    Ok(_) => inventory.warnings.push(format!(
-                        "invalid lock file {}: expected a JSON object",
-                        lock.display()
-                    )),
-                    Err(error) => inventory.warnings.push(format!(
-                        "invalid lock file {}: {error}",
-                        lock.display()
-                    )),
-                },
-            }
+                }
+                Ok(_) => inventory.warnings.push(format!(
+                    "invalid lock file {}: expected a JSON object",
+                    lock.display()
+                )),
+                Err(error) => inventory
+                    .warnings
+                    .push(format!("invalid lock file {}: {error}", lock.display())),
+            },
         }
-        inventory.missing = declared
-            .into_iter()
-            .filter(|name| !name_to_dirs.contains_key(name))
-            .collect();
-        for (name, dirs) in &name_to_dirs {
-            if dirs.len() > 1 {
-                inventory.conflicts.push(PluginConflict {
-                    name: name.clone(),
-                    dirs: dirs
-                        .iter()
-                        .map(|dir| dir.display().to_string())
-                        .collect(),
-                });
-            }
+    }
+    inventory.missing = declared
+        .into_iter()
+        .filter(|name| !name_to_dirs.contains_key(name))
+        .collect();
+    for (name, dirs) in &name_to_dirs {
+        if dirs.len() > 1 {
+            inventory.conflicts.push(PluginConflict {
+                name: name.clone(),
+                dirs: dirs.iter().map(|dir| dir.display().to_string()).collect(),
+            });
         }
-        inventory
+    }
+    inventory
 }
 
 /// Resolve every input path and validate the plan without starting anything.
@@ -2402,24 +2399,28 @@ mod tests {
     #[test]
     fn test_plan_rejects_invalid_before_digest() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(plan(&SandboxSpec {
-            mode: Some(SandboxMode::UserConfig),
-            config_path: Some(dir.path().join("missing.lua")),
-            ..Default::default()
-        })
-        .is_err());
-        assert!(plan(&SandboxSpec {
-            mode: Some(SandboxMode::Bisect),
-            plugins: vec![PluginSpec {
-                name: "ghost".to_string(),
-                dir: dir.path().join("missing-plugin"),
-                module: None,
-                dependencies: Vec::new(),
-                source: PluginSource::Copy,
-            }],
-            ..Default::default()
-        })
-        .is_err());
+        assert!(
+            plan(&SandboxSpec {
+                mode: Some(SandboxMode::UserConfig),
+                config_path: Some(dir.path().join("missing.lua")),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            plan(&SandboxSpec {
+                mode: Some(SandboxMode::Bisect),
+                plugins: vec![PluginSpec {
+                    name: "ghost".to_string(),
+                    dir: dir.path().join("missing-plugin"),
+                    module: None,
+                    dependencies: Vec::new(),
+                    source: PluginSource::Copy,
+                }],
+                ..Default::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -2616,8 +2617,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&broken_lock, std::fs::Permissions::from_mode(0o000))
-                .unwrap();
+            std::fs::set_permissions(&broken_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
             if std::fs::read_to_string(&broken_lock).is_err() {
                 let planned = plan(&SandboxSpec {
                     mode: Some(SandboxMode::UserConfig),

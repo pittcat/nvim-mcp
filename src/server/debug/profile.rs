@@ -56,6 +56,7 @@ pub struct StartupEntry {
 ///   time),
 /// - `clock self+sourced self: name` (three numeric columns; the third
 ///   column is self time and the second includes sourced scripts).
+///
 /// Lines whose time columns are missing or not numeric are skipped so unknown
 /// durations are not added to any self-time total.
 pub fn parse_startuptime(text: &str) -> Option<Vec<StartupEntry>> {
@@ -197,9 +198,9 @@ fn plugin_for_path(raw: &str, plugin_roots: &[(String, PathBuf)]) -> String {
         let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
         let matched = path_under_root(&path, root)
             || path_under_root(&path, &root_canonical)
-            || canonical
-                .as_deref()
-                .is_some_and(|path| path_under_root(path, root) || path_under_root(path, &root_canonical));
+            || canonical.as_deref().is_some_and(|path| {
+                path_under_root(path, root) || path_under_root(path, &root_canonical)
+            });
         if !matched {
             continue;
         }
@@ -473,18 +474,19 @@ pub async fn run_profile_resolved(
             seed_xdg: seed.as_ref().map(|dir| dir.path().join("xdg")),
             profile_measures: options.measures.clone(),
         };
-        let mut sandbox = Sandbox::create_resolved(&format!("profile-{index}"), spec, resolved, &launch)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("profile instance {index} did not start: {e}"),
-                    Some(json!({
-                        "error_type": "sandbox_start_failed",
-                        "stage": e.stage,
-                        "cleanup": e.cleanup,
-                    })),
-                )
-            })?;
+        let mut sandbox =
+            Sandbox::create_resolved(&format!("profile-{index}"), spec, resolved, &launch)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(
+                        format!("profile instance {index} did not start: {e}"),
+                        Some(json!({
+                            "error_type": "sandbox_start_failed",
+                            "stage": e.stage,
+                            "cleanup": e.cleanup,
+                        })),
+                    )
+                })?;
 
         let mut run = json!({
             "index": index,
@@ -635,8 +637,8 @@ mod tests {
 
     #[test]
     fn test_parse_real_startuptime_sample_uses_third_column_for_sourced_scripts() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/testdata/debug/startuptime-sample.txt");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/debug/startuptime-sample.txt");
         let sample = std::fs::read_to_string(&path).expect("sample fixture");
         let entries = parse_startuptime(&sample).expect("sample parses");
         assert_eq!(entries.len(), 7, "{entries:?}");
@@ -721,8 +723,8 @@ mod tests {
 
     #[test]
     fn test_startup_report_totals_match_entries_and_keep_unknown() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/testdata/debug/startuptime-sample.txt");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/debug/startuptime-sample.txt");
         let roots = vec![
             (
                 "plugin-1".to_string(),

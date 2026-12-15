@@ -437,8 +437,8 @@ async fn test_invalid_connection_id_handling() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 #[traced_test]
-async fn test_debug_sandbox_confirmation_protocol_over_mcp() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_debug_sandbox_confirmation_protocol_over_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
     let service = create_mcp_service!();
     let config = get_testdata_path("debug/config")
         .to_string_lossy()
@@ -487,9 +487,8 @@ async fn test_debug_sandbox_confirmation_protocol_over_mcp() -> Result<(), Box<d
             rmcp::ServiceError::McpError(data) => {
                 let structured = data.data.expect("structured error data");
                 assert_eq!(structured["error_type"], "confirmation_required", "{label}");
-                assert_eq!(
+                assert!(
                     structured["plan"]["trust_digest"].as_str().is_some(),
-                    true,
                     "{label} returns the new plan"
                 );
             }
@@ -555,8 +554,12 @@ async fn open_buffer_and_id(
         &format!("vim.cmd.edit(vim.fn.fnameescape({quoted}))"),
     )
     .await?;
-    let current = exec_lua_json(service, connection_id, "return vim.api.nvim_get_current_buf()")
-        .await?;
+    let current = exec_lua_json(
+        service,
+        connection_id,
+        "return vim.api.nvim_get_current_buf()",
+    )
+    .await?;
     Ok(current["result"].as_u64().expect("buffer id"))
 }
 
@@ -575,10 +578,7 @@ async fn call_read_tool(
     args.insert("document".to_string(), document);
     args.insert("start".to_string(), Value::from(start));
     args.insert("end".to_string(), Value::from(end));
-    match service
-        .call_tool(call_tool_req("read", Some(args)))
-        .await
-    {
+    match service.call_tool(call_tool_req("read", Some(args))).await {
         Ok(result) => Ok(result
             .content
             .first()
@@ -601,10 +601,7 @@ async fn test_read_tool_line_ranges_match_across_document_ids()
         .tempdir_in(&cwd)?;
     let path = base.path().join("range.txt");
     std::fs::write(&path, "A\nB\nC\n")?;
-    let relative = path
-        .strip_prefix(&cwd)?
-        .to_string_lossy()
-        .into_owned();
+    let relative = path.strip_prefix(&cwd)?.to_string_lossy().into_owned();
     let buffer = open_buffer_and_id(&service, &connection_id, &path).await?;
 
     let documents = [
@@ -623,23 +620,14 @@ async fn test_read_tool_line_ranges_match_across_document_ids()
         ] {
             let content = call_read_tool(&service, &connection_id, document.clone(), start, end)
                 .await
-                .unwrap_or_else(|error| {
-                    panic!("{document} [{start}, {end}) failed: {error:?}")
-                });
+                .unwrap_or_else(|error| panic!("{document} [{start}, {end}) failed: {error:?}"));
             assert_eq!(
                 content, expected,
                 "{document} [{start}, {end}) returned wrong content"
             );
         }
     }
-    let by_zero = call_read_tool(
-        &service,
-        &connection_id,
-        json!({ "buffer_id": 0 }),
-        1,
-        2,
-    )
-    .await?;
+    let by_zero = call_read_tool(&service, &connection_id, json!({ "buffer_id": 0 }), 1, 2).await?;
     assert_eq!(by_zero, "B");
 
     for (start, end, range_text, reason) in [
@@ -711,17 +699,15 @@ async fn test_read_tool_line_ranges_match_across_document_ids()
     // Multi-byte lines split by logical line.
     let chinese = base.path().join("chinese.txt");
     std::fs::write(&chinese, "中文\n第二行\n")?;
-    let chinese_relative = chinese
-        .strip_prefix(&cwd)?
-        .to_string_lossy()
-        .into_owned();
+    let chinese_relative = chinese.strip_prefix(&cwd)?.to_string_lossy().into_owned();
     let chinese_buffer = open_buffer_and_id(&service, &connection_id, &chinese).await?;
     for document in [
         json!({ "buffer_id": chinese_buffer }),
         json!({ "project_relative_path": chinese_relative }),
         json!({ "absolute_path": chinese.to_string_lossy() }),
     ] {
-        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")] {
+        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")]
+        {
             let content = call_read_tool(&service, &connection_id, document.clone(), start, end)
                 .await
                 .unwrap();
@@ -2482,8 +2468,14 @@ async fn test_http_stale_connection_hint_is_visible_across_requests()
     assert_eq!(response.status(), 200);
     let text = response.text().await?;
     let value = http_response_json(&text).expect("stale JSON-RPC error");
-    assert_eq!(value["error"]["data"]["error_type"], "stale_connection", "{value}");
-    assert_eq!(value["error"]["data"]["suggested_action"], "reconnect", "{value}");
+    assert_eq!(
+        value["error"]["data"]["error_type"], "stale_connection",
+        "{value}"
+    );
+    assert_eq!(
+        value["error"]["data"]["suggested_action"], "reconnect",
+        "{value}"
+    );
     assert_eq!(value["error"]["data"]["auto_retry"], false, "{value}");
     assert!(
         value["error"]["data"]["target"]
@@ -2494,22 +2486,38 @@ async fn test_http_stale_connection_hint_is_visible_across_requests()
 
     // The connections resource shares the same pruned view.
     let connections = http_read_connections(&client, &mcp_url, &session_a, 12).await?;
-    assert_eq!(connections.as_array().map(Vec::len), Some(0), "{connections}");
+    assert_eq!(
+        connections.as_array().map(Vec::len),
+        Some(0),
+        "{connections}"
+    );
 
     // Repeating the call still reports stale, not unknown.
     let response = http_session_rpc(&client, &mcp_url, Some(&session_a), stale_request(13)).await?;
     let text = response.text().await?;
     let value = http_response_json(&text).expect("repeat stale JSON-RPC error");
-    assert_eq!(value["error"]["data"]["error_type"], "stale_connection", "{value}");
-    assert_eq!(value["error"]["data"]["suggested_action"], "reconnect", "{value}");
+    assert_eq!(
+        value["error"]["data"]["error_type"], "stale_connection",
+        "{value}"
+    );
+    assert_eq!(
+        value["error"]["data"]["suggested_action"], "reconnect",
+        "{value}"
+    );
 
     // A different session has its own registry and must not inherit the hint.
     let session_b = http_initialize_session(&client, &mcp_url).await?;
     let response = http_session_rpc(&client, &mcp_url, Some(&session_b), stale_request(14)).await?;
     let text = response.text().await?;
     let value = http_response_json(&text).expect("session B JSON-RPC error");
-    assert_eq!(value["error"]["data"]["error_type"], "unknown_connection", "{value}");
-    assert!(value["error"]["data"].get("suggested_action").is_none(), "{value}");
+    assert_eq!(
+        value["error"]["data"]["error_type"], "unknown_connection",
+        "{value}"
+    );
+    assert!(
+        value["error"]["data"].get("suggested_action").is_none(),
+        "{value}"
+    );
 
     Ok(())
 }
@@ -3079,7 +3087,9 @@ mod discovery_queries {
     async fn stale_connection_repeat_reconnect_race_and_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         let sandbox = Sandbox::new();
-        let nvim = sandbox.start_nvim("native.sock", Some(&sandbox.project), None).await;
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), None)
+            .await;
         let service = sandbox.service(&sandbox.project).await;
         let target = nvim.socket();
         let connected = call_json(
@@ -3089,20 +3099,13 @@ mod discovery_queries {
         )
         .await
         .expect("connect");
-        let connection_id = connected["connection_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let connection_id = connected["connection_id"].as_str().unwrap().to_string();
 
         // First dial failure must not look like a stale connection.
         let missing_target = format!("/tmp/nvim-mcp-missing-{}.sock", generate_random_id());
-        let dial_error = call_error(
-            &service,
-            "connect",
-            json!({"target": missing_target}),
-        )
-        .await
-        .expect("missing target errors");
+        let dial_error = call_error(&service, "connect", json!({"target": missing_target}))
+            .await
+            .expect("missing target errors");
         assert_ne!(
             dial_error.data.as_ref().unwrap()["error_type"],
             json!("stale_connection"),
@@ -3155,7 +3158,14 @@ mod discovery_queries {
             unknown.data.as_ref().unwrap()["error_type"],
             "unknown_connection"
         );
-        assert!(unknown.data.as_ref().unwrap().get("suggested_action").is_none());
+        assert!(
+            unknown
+                .data
+                .as_ref()
+                .unwrap()
+                .get("suggested_action")
+                .is_none()
+        );
 
         // Reconnect on the stale ID looks for the original identity and does
         // not bind a different process or lose the stale hint.
@@ -3186,7 +3196,9 @@ mod discovery_queries {
         // A new process at the same path gets the same ID with a generation
         // above the stale one, and clears the stale hint.
         let _ = std::fs::remove_file(&target);
-        let replacement = sandbox.start_nvim("native.sock", Some(&sandbox.project), None).await;
+        let replacement = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), None)
+            .await;
         let replacement_pid = replacement.pid();
         assert_ne!(replacement_pid, nvim_pid);
         let reconnected = call_json(
@@ -3209,7 +3221,11 @@ mod discovery_queries {
         drop(replacement);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let connections = read_connections_json(&service).await?;
-        assert_eq!(connections.as_array().map(Vec::len), Some(0), "{connections}");
+        assert_eq!(
+            connections.as_array().map(Vec::len),
+            Some(0),
+            "{connections}"
+        );
         let after_resource = call_error(
             &service,
             "exec_lua",

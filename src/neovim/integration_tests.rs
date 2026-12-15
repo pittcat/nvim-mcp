@@ -343,6 +343,7 @@ async fn test_bounded_lua_timeout_does_not_leak_into_next_call() {
 
 /// Spawn a headless Neovim at `socket` with extra environment variables.
 #[cfg(unix)]
+#[allow(dead_code)]
 async fn spawn_nvim_with_env(socket: &std::path::Path, envs: &[(&str, &str)]) -> NeovimIpcGuard {
     use std::time::{Duration, Instant};
 
@@ -872,7 +873,8 @@ async fn test_read_document_empty_chinese_and_unsaved_buffers() {
         DocumentIdentifier::AbsolutePath(chinese.clone()),
     ];
     for identifier in &chinese_ids {
-        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")] {
+        for (start, end, expected) in [(0, 1, "中文"), (1, 2, "第二行"), (0, -1, "中文\n第二行")]
+        {
             let content = client
                 .read_document_checked(identifier.clone(), start, end, None)
                 .await

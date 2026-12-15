@@ -363,7 +363,11 @@ fn installed_lua_skills_run_their_preflight_standalone() {
         let skill_dir = target.join(skill);
         assert!(skill_dir.join("SKILL.md").is_file());
         let script = skill_dir.join("lint_rules.py");
-        assert!(script.is_file(), "missing installed script {}", script.display());
+        assert!(
+            script.is_file(),
+            "missing installed script {}",
+            script.display()
+        );
         // Only the selected skill is installed; the script must not import
         // anything from another skill or from the source tree.
         let others: Vec<_> = fs::read_dir(&target)

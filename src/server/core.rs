@@ -310,7 +310,12 @@ impl NeovimMcpServer {
     /// Remember a removed dead connection ID with a short TTL and bounded
     /// capacity. The generation is kept so a new binding for the same ID
     /// starts above it and old callbacks cannot match the new record.
-    fn record_stale_connection_at(&self, connection_id: &str, record: &ConnectionRecord, now_ms: u64) {
+    fn record_stale_connection_at(
+        &self,
+        connection_id: &str,
+        record: &ConnectionRecord,
+        now_ms: u64,
+    ) {
         self.prune_stale_connections_at(now_ms);
         if !self.stale_connections.contains_key(connection_id)
             && self.stale_connections.len() >= MAX_STALE_CONNECTIONS
@@ -322,10 +327,7 @@ impl NeovimMcpServer {
         {
             self.stale_connections.remove(&oldest);
         }
-        let target = record
-            .target
-            .clone()
-            .or_else(|| record.client.target());
+        let target = record.target.clone().or_else(|| record.client.target());
         self.stale_connections.insert(
             connection_id.to_string(),
             StaleConnection {
@@ -341,7 +343,11 @@ impl NeovimMcpServer {
         self.record_stale_connection_at(connection_id, record, now_millis());
     }
 
-    fn stale_connection_snapshot(&self, connection_id: &str, now_ms: u64) -> Option<StaleConnection> {
+    fn stale_connection_snapshot(
+        &self,
+        connection_id: &str,
+        now_ms: u64,
+    ) -> Option<StaleConnection> {
         self.prune_stale_connections_at(now_ms);
         self.stale_connections
             .get(connection_id)
@@ -581,8 +587,8 @@ impl NeovimMcpServer {
                         context_id = snap.connection_id,
                         "Connection confirmed dead during liveness refresh: {e}"
                     );
-                    if let Some(removed) = self
-                        .remove_connection_if(&snap.connection_id, snap.generation)
+                    if let Some(removed) =
+                        self.remove_connection_if(&snap.connection_id, snap.generation)
                     {
                         self.record_stale_connection(&snap.connection_id, &removed);
                         self.detach_traces(&snap.connection_id);
@@ -719,10 +725,7 @@ impl NeovimMcpServer {
                 self.detach_traces(connection_id);
                 return Err(self.stale_connection_error(
                     connection_id,
-                    removed
-                        .target
-                        .clone()
-                        .or_else(|| removed.client.target()),
+                    removed.target.clone().or_else(|| removed.client.target()),
                     removed.generation,
                     removed.identity.clone(),
                     now,
@@ -1223,8 +1226,7 @@ impl NeovimMcpServer {
         connection_id: &str,
     ) -> Result<serde_json::Value, McpError> {
         let Some(snapshot) = self.connection_snapshot(connection_id) else {
-            let Some(stale) = self.stale_connection_snapshot(connection_id, now_millis())
-            else {
+            let Some(stale) = self.stale_connection_snapshot(connection_id, now_millis()) else {
                 return Err(self.unknown_connection_error(connection_id));
             };
             let recovered = self.recover_stale_connection(connection_id, &stale).await?;
@@ -1333,8 +1335,8 @@ impl NeovimMcpServer {
                     );
                     if snap.identity.is_none() {
                         // No verified identity means no safe recovery evidence.
-                        if let Some(removed) = self
-                            .remove_connection_if(&snap.connection_id, snap.generation)
+                        if let Some(removed) =
+                            self.remove_connection_if(&snap.connection_id, snap.generation)
                         {
                             self.record_stale_connection(&snap.connection_id, &removed);
                             self.detach_traces(&snap.connection_id);
@@ -1357,8 +1359,8 @@ impl NeovimMcpServer {
                             if self.record_failed_attempt(&snap.connection_id, now) {
                                 // Budget spent: stop recovery and drop the dead
                                 // binding instead of leaving a ghost record.
-                                if let Some(removed) = self
-                                    .remove_connection_if(&snap.connection_id, snap.generation)
+                                if let Some(removed) =
+                                    self.remove_connection_if(&snap.connection_id, snap.generation)
                                 {
                                     self.record_stale_connection(&snap.connection_id, &removed);
                                     self.detach_traces(&snap.connection_id);
@@ -2317,12 +2319,18 @@ mod tests {
         let other_root = format!("{escaped_project_root}.other");
         let live_socket = temp
             .path()
-            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .join(format!(
+                "nvim-mcp.{escaped_project_root}.{}.sock",
+                next_test_pid()
+            ))
             .to_string_lossy()
             .into_owned();
         let stale_socket = temp
             .path()
-            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .join(format!(
+                "nvim-mcp.{escaped_project_root}.{}.sock",
+                next_test_pid()
+            ))
             .to_string_lossy()
             .into_owned();
         let other_project_socket = temp
@@ -2332,12 +2340,18 @@ mod tests {
             .into_owned();
         let regular_file = temp
             .path()
-            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .join(format!(
+                "nvim-mcp.{escaped_project_root}.{}.sock",
+                next_test_pid()
+            ))
             .to_string_lossy()
             .into_owned();
         let symlink_socket = temp
             .path()
-            .join(format!("nvim-mcp.{escaped_project_root}.{}.sock", next_test_pid()))
+            .join(format!(
+                "nvim-mcp.{escaped_project_root}.{}.sock",
+                next_test_pid()
+            ))
             .to_string_lossy()
             .into_owned();
 
@@ -2481,7 +2495,10 @@ mod tests {
         let stale_str = stale_socket.to_string_lossy().into_owned();
         let symlink_str = symlink_socket.to_string_lossy().into_owned();
         assert!(found.contains(&live_str), "live plugin socket is listed");
-        assert!(found.contains(&other_str), "global listing includes other projects");
+        assert!(
+            found.contains(&other_str),
+            "global listing includes other projects"
+        );
         // Native runtime enumeration depends on confirming the owner uid,
         // which is unavailable in some unprivileged test environments.
         let _ = native_str;
@@ -3052,7 +3069,10 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("stale after liveness cleanup must fail"),
         };
-        let data = error.data.as_ref().expect("stale data from liveness cleanup");
+        let data = error
+            .data
+            .as_ref()
+            .expect("stale data from liveness cleanup");
         assert_eq!(data["error_type"], "stale_connection");
         assert_eq!(data["suggested_action"], "reconnect");
         assert_eq!(data["target"], "/tmp/dead.sock");
@@ -3062,11 +3082,7 @@ mod tests {
     fn test_stale_records_expire_and_are_bounded() {
         let server = NeovimMcpServer::new();
         let base = 1_000_000u64;
-        server.record_stale_connection_at(
-            "old",
-            &stale_record_fixture("/tmp/old.sock", 1),
-            base,
-        );
+        server.record_stale_connection_at("old", &stale_record_fixture("/tmp/old.sock", 1), base);
         assert!(
             server
                 .stale_connection_snapshot("old", base + STALE_CONNECTION_TTL_MS - 1)
@@ -3113,7 +3129,11 @@ mod tests {
             Some(test_identity(1, "/old")),
         );
         assert!(server.get_connection("conn").is_err());
-        assert!(server.stale_connection_snapshot("conn", now_millis()).is_some());
+        assert!(
+            server
+                .stale_connection_snapshot("conn", now_millis())
+                .is_some()
+        );
 
         // A fresh binding for the same ID starts above the stale generation
         // and clears the stale hint.
@@ -3125,14 +3145,20 @@ mod tests {
             Some(test_identity(2, "/new")),
         );
         assert_eq!(generation, 2);
-        assert!(server.stale_connection_snapshot("conn", now_millis()).is_none());
+        assert!(
+            server
+                .stale_connection_snapshot("conn", now_millis())
+                .is_none()
+        );
 
         // Old-generation callbacks must not mutate the new record.
         server.update_identity_if("conn", 1, test_identity(99, "/stale"));
         server.mark_unresponsive("conn", 1);
         server.mark_probed_if("conn", 1, 123);
         assert!(server.remove_connection_if("conn", 1).is_none());
-        let snapshot = server.connection_snapshot("conn").expect("new binding kept");
+        let snapshot = server
+            .connection_snapshot("conn")
+            .expect("new binding kept");
         assert_eq!(snapshot.generation, 2);
         assert_eq!(snapshot.state, ConnectionState::Active);
         assert_eq!(snapshot.target.as_deref(), Some("/tmp/new.sock"));
@@ -3143,11 +3169,7 @@ mod tests {
     async fn test_recover_stale_refuses_a_newer_generation() {
         let server = NeovimMcpServer::new();
         let now = now_millis();
-        server.record_stale_connection_at(
-            "conn",
-            &stale_record_fixture("/tmp/old.sock", 1),
-            now,
-        );
+        server.record_stale_connection_at("conn", &stale_record_fixture("/tmp/old.sock", 1), now);
         let stale = server
             .stale_connection_snapshot("conn", now)
             .expect("stale record");
@@ -3169,7 +3191,9 @@ mod tests {
             error.data.as_ref().unwrap()["error_type"],
             "binding_changed"
         );
-        let snapshot = server.connection_snapshot("conn").expect("new binding kept");
+        let snapshot = server
+            .connection_snapshot("conn")
+            .expect("new binding kept");
         assert_eq!(snapshot.generation, 2);
         assert_eq!(snapshot.target.as_deref(), Some("/tmp/new.sock"));
     }
@@ -3184,6 +3208,9 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("no identity means no safe stale recovery"),
         };
-        assert_eq!(error.data.as_ref().unwrap()["error_type"], "unknown_identity");
+        assert_eq!(
+            error.data.as_ref().unwrap()["error_type"],
+            "unknown_identity"
+        );
     }
 }
