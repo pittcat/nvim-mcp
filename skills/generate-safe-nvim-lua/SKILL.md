@@ -343,8 +343,25 @@ executes Lua or touches the Neovim instance.
   code = fill_template(template, line=0, text='say "hi"', hl_group="Comment")
   ```
 
-- Preflight is a static check, not execution authorization. A passing lint
-  does not authorize sending the code to `exec_lua`; the caller must still
+- Preflight uses a lightweight Lua token scan: comments, short strings and
+  long-bracket strings are parsed, so dangerous words inside them do not
+  count as code, while whitespace around member access (`vim . cmd (...)`)
+  and no-parentheses string calls (`vim.cmd "edit"`, `os.execute [[ls]]`)
+  are still detected. Commands, system calls, text modification and
+  simulated keypresses are rejected; empty input and unclosed strings,
+  comments or delimiters fail with blocked reasons.
+- `vim.fn.stdpath` accepts a single static string in the allowlist. Dynamic
+  expressions, missing arguments or extra arguments are blocked with a
+  manual-review reason and must not be treated as automatically approved.
+- Only the known template placeholders are treated as placeholders. Ordinary
+  Lua tables such as `{name}` are valid Lua and do not fail generic lint.
+  `fill_template` validates unknown and missing parameters and substitutes in
+  a single pass so input text cannot inject another placeholder.
+- A `-1` warning is emitted for a unary negative one literal, not for
+  subtraction (`x - 1`) or text inside strings.
+- Preflight is a static check and cannot prove dynamic code safe, not
+  execution authorization. A passing lint does not authorize sending the code
+  to `exec_lua` and cannot replace user confirmation; the caller must still
   obtain user authorization and respect `preflight.requires_confirmation`.
 
 # Decision rules

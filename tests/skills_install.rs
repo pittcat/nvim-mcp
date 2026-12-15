@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
@@ -341,4 +342,76 @@ fn has_temporary_files(root: &Path) -> bool {
         }
     }
     false
+}
+
+#[test]
+fn installed_lua_skills_run_their_preflight_standalone() {
+    for skill in ["generate-safe-nvim-lua", "rewrite-unsafe-nvim-lua"] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("skills");
+        let installed = run(
+            &[
+                "skills",
+                "install",
+                skill,
+                "--dir",
+                target.to_str().unwrap(),
+            ],
+            temp.path(),
+        );
+        assert_ok(&installed);
+        let skill_dir = target.join(skill);
+        assert!(skill_dir.join("SKILL.md").is_file());
+        let script = skill_dir.join("lint_rules.py");
+        assert!(script.is_file(), "missing installed script {}", script.display());
+        // Only the selected skill is installed; the script must not import
+        // anything from another skill or from the source tree.
+        let others: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != skill)
+            .collect();
+        assert!(others.is_empty(), "installed extra entries: {others:?}");
+
+        let run_script = |input: &str| -> Output {
+            let mut child = Command::new("python3")
+                .arg(&script)
+                .current_dir(temp.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start python3");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let safe = run_script("return vim.api.nvim_buf_get_name(0)");
+        assert!(
+            safe.status.success(),
+            "{skill}: {}",
+            String::from_utf8_lossy(&safe.stdout)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&safe.stdout).expect("safe JSON output");
+        assert_eq!(payload["ok"], true, "{skill}: {payload}");
+
+        let blocked = run_script("vim . cmd \"edit other-file.txt\"");
+        assert!(!blocked.status.success(), "{skill} accepted a blocked call");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&blocked.stdout).expect("blocked JSON output");
+        assert_eq!(payload["ok"], false, "{skill}: {payload}");
+        assert!(
+            payload["blocked_patterns"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()),
+            "{skill}: {payload}"
+        );
+    }
 }

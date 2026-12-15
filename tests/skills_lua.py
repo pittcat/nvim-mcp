@@ -96,9 +96,16 @@ def required_files() -> None:
 
 
 def render_template(lint: Any, template: str) -> str:
-    return lint.fill_template(
-        template, key="config", line=0, text="example", hl_group="Comment"
-    )
+    params: dict[str, Any] = {}
+    if "{key}" in template:
+        params["key"] = "config"
+    if "{line}" in template:
+        params["line"] = 0
+    if "{text_literal}" in template:
+        params["text"] = "example"
+    if "{hl_group_literal}" in template:
+        params["hl_group"] = "Comment"
+    return lint.fill_template(template, **params)
 
 
 def templates_are_approved() -> dict[str, str]:
@@ -165,6 +172,48 @@ def template_placeholders_are_encoded() -> None:
         f"missing placeholder reason: {unfilled}",
     )
 
+    # Replacements are single-pass: text containing another placeholder must
+    # stay literal inside the string literal.
+    injected = lint.fill_template(
+        template, line=0, text="{hl_group_literal}", hl_group="Comment"
+    )
+    require(
+        '"{hl_group_literal}"' in injected,
+        f"replacement text was rescanned: {injected}",
+    )
+    require(
+        injected.count('"Comment"') == 1,
+        f"highlight group was inserted more than once: {injected}",
+    )
+    require(lint.lint_generated_lua(injected)["ok"], f"injected template fails lint: {injected}")
+
+    # Unknown placeholders and missing/unused parameters are fill-time errors.
+    for bad_template in ("return {unknown_param}", "return {other}"):
+        try:
+            lint.fill_template(bad_template)
+        except ValueError as error:
+            require("unknown template placeholder" in str(error), str(error))
+        else:
+            raise AssertionError(f"accepted unknown placeholder: {bad_template}")
+    try:
+        lint.fill_template(templates["get_stdpath"])
+    except ValueError as error:
+        require("missing" in str(error).lower() or "invalid stdpath key" in str(error), str(error))
+    else:
+        raise AssertionError("accepted a template with a missing parameter")
+    try:
+        lint.fill_template("return vim.version()", key="config")
+    except ValueError as error:
+        require("unknown template parameter" in str(error), str(error))
+    else:
+        raise AssertionError("accepted an unused template parameter")
+
+    # Generic lint treats ordinary Lua tables like {name} as legal Lua, not
+    # as template placeholders.
+    for legal_table in ("return {name}", "local name = 1; return {name}", "return {name = 1}"):
+        result = lint.lint_generated_lua(legal_table)
+        require(result["ok"], f"legal table was treated as placeholder: {legal_table}: {result}")
+
 
 def lint_cli_reads_stdin() -> None:
     for module in (
@@ -196,8 +245,42 @@ def lint_cli_reads_stdin() -> None:
             capture_output=True,
             text=True,
         )
-        require(missing.returncode != 0, f"{module} accepted a missing file")
+        require(missing.returncode == 2, f"{module} missing file exit code: {missing.returncode}")
         require(json.loads(missing.stdout)["ok"] is False, f"{module} missing output: {missing.stdout}")
+
+        empty = subprocess.run(
+            [sys.executable, str(module)],
+            input="",
+            capture_output=True,
+            text=True,
+        )
+        require(empty.returncode == 1, f"{module} accepted empty input: {empty.stdout}")
+        empty_payload = json.loads(empty.stdout)
+        require(empty_payload["ok"] is False, f"{module} empty output: {empty_payload}")
+        require(empty_payload["blocked_patterns"], f"{module} empty input gave no reason")
+
+        no_paren = subprocess.run(
+            [sys.executable, str(module)],
+            input='vim . cmd "edit other-file.txt"',
+            capture_output=True,
+            text=True,
+        )
+        require(no_paren.returncode == 1, f"{module} accepted no-paren whitespace call")
+        require(
+            json.loads(no_paren.stdout)["blocked_patterns"],
+            f"{module} no-paren output: {no_paren.stdout}",
+        )
+
+        false_positive = subprocess.run(
+            [sys.executable, str(module)],
+            input='return "vim.cmd(\'edit\')"',
+            capture_output=True,
+            text=True,
+        )
+        require(false_positive.returncode == 0, f"{module} blocked string text: {false_positive.stdout}")
+        if module.name == REWRITE_DIR.name or module == REWRITE_DIR / "lint_rules.py":
+            payload = json.loads(blocked.stdout)
+            require("issues" in payload, f"{module} CLI lacks issues field: {payload}")
 
 
 def forbidden_patterns_blocked() -> None:
@@ -217,6 +300,183 @@ def forbidden_patterns_blocked() -> None:
         result = lint.lint_generated_lua(code)
         require(not result["ok"], f"{label} must be blocked: {result}")
         require(result["blocked_patterns"], f"{label} produced no reason")
+
+
+def lexical_rules_cover_report_cases() -> None:
+    modules = [
+        load_module(GENERATE_DIR / "lint_rules.py", "generate_lint_lex"),
+        load_module(REWRITE_DIR / "lint_rules.py", "rewrite_lint_lex"),
+    ]
+    forbidden_cases = {
+        "whitespace member access": [
+            'vim . cmd ("edit x")',
+            'vim . api . nvim_command ("q")',
+            'os . execute ("ls")',
+            'vim\n. cmd\n("x")',
+        ],
+        "no-paren string call": [
+            'vim.cmd "edit x"',
+            'require "unknown.module"',
+            'os.execute [[rm -rf /tmp/x]]',
+            'loadstring [[return 1]]',
+        ],
+        "commands": [
+            'vim.cmd("edit x")',
+            'vim.api.nvim_command("write")',
+        ],
+        "system calls": [
+            'os.execute("ls")',
+            'io.popen("ls")',
+            'vim.fn.system("ls")',
+            'vim.fn.systemlist("ls")',
+            'vim.fn.jobstart("ls")',
+            'vim.fn.termopen("ls")',
+            'vim.system({"ls"})',
+        ],
+        "text modification": [
+            'vim.api.nvim_buf_set_virtual_text(0, 0, 0, {})',
+            'vim.api.nvim_buf_set_lines(0, 0, 1, false, {"x"})',
+            'vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, {"x"})',
+        ],
+        "simulated keypresses": [
+            'vim.api.nvim_input("i")',
+            'vim.api.nvim_feedkeys("i", "n", false)',
+            'vim.fn.feedkeys("i")',
+        ],
+        "original forbidden items": [
+            'loadstring("return 1")()',
+            'dofile("/tmp/x.lua")',
+            'package.loadlib("/tmp/x.so", "luaopen_x")',
+            'require("unknown")',
+        ],
+    }
+    safe_cases = [
+        'return vim.api.nvim_buf_get_name(0)',
+        'return "vim.cmd(\'edit\')"',
+        'return [[os.execute("rm")]]',
+        'return "require(\\"x\\")"',
+        '-- vim.cmd("edit")\nreturn 1',
+        '--[=[ require("x") ]=]\nreturn 1',
+        'return 1',
+        'return "a\\\\"',
+    ]
+    stdpath_ok = [
+        'return vim.fn.stdpath("config")',
+        "return vim.fn.stdpath('data')",
+        'return vim.fn.stdpath [[cache]]',
+        'return vim . fn . stdpath ( "state" )',
+        "return vim.fn.stdpath 'log'",
+    ]
+    stdpath_invalid = [
+        'return vim.fn.stdpath("runtime")',
+        "return vim.fn.stdpath 'runtime'",
+        'return vim.fn.stdpath [[runtime]]',
+    ]
+    stdpath_manual = [
+        'return vim.fn.stdpath(key)',
+        'return vim.fn.stdpath("config" .. "/x")',
+        'return vim.fn.stdpath()',
+        'return vim.fn.stdpath("config", true)',
+        'return vim.fn.stdpath(vim.env.X)',
+    ]
+    stdpath_safe = [
+        'return "vim.fn.stdpath(\'runtime\')"',
+        '-- vim.fn.stdpath("runtime")\nreturn 1',
+        'return [[vim.fn.stdpath("runtime")]]',
+    ]
+    unclosed_cases = [
+        ("return 'abc", "unclosed string literal"),
+        ('return "abc', "unclosed string literal"),
+        ("return [[abc", "unclosed long string"),
+        ("--[[ abc", "unclosed long comment"),
+        ("return (1", "unclosed '('"),
+        ("return 1)", "unmatched ')'"),
+    ]
+
+    for module in modules:
+        for label, cases in forbidden_cases.items():
+            for code in cases:
+                result = module.lint_generated_lua(code)
+                require(not result["ok"], f"{label} accepted: {code!r}: {result}")
+                require(
+                    any("forbidden pattern" in item for item in result["blocked_patterns"]),
+                    f"{label} lacked a forbidden reason for {code!r}: {result}",
+                )
+        for code in safe_cases:
+            result = module.lint_generated_lua(code)
+            require(result["ok"], f"safe code was blocked: {code!r}: {result}")
+            require(result["blocked_patterns"] == [], f"safe code got blocked reasons: {code!r}: {result}")
+        for code in stdpath_ok:
+            result = module.lint_generated_lua(code)
+            require(result["ok"], f"allowed stdpath blocked: {code!r}: {result}")
+        for code in stdpath_invalid:
+            result = module.lint_generated_lua(code)
+            require(not result["ok"], f"invalid stdpath accepted: {code!r}")
+            require(
+                any("invalid stdpath key: runtime" in item for item in result["blocked_patterns"]),
+                f"missing invalid stdpath reason: {code!r}: {result}",
+            )
+        for code in stdpath_manual:
+            result = module.lint_generated_lua(code)
+            require(not result["ok"], f"dynamic stdpath accepted: {code!r}")
+            require(
+                any("manual review" in item for item in result["blocked_patterns"]),
+                f"dynamic stdpath lacked review reason: {code!r}: {result}",
+            )
+        for code in stdpath_safe:
+            result = module.lint_generated_lua(code)
+            require(result["ok"], f"stdpath text outside code was blocked: {code!r}: {result}")
+        for code, fragment in unclosed_cases:
+            result = module.lint_generated_lua(code)
+            require(not result["ok"], f"unclosed structure accepted: {code!r}")
+            require(
+                any(fragment in item for item in result["blocked_patterns"]),
+                f"unclosed structure reason missing {fragment!r}: {code!r}: {result}",
+            )
+        for empty in ("", "   \n\t", "-- only a comment\n"):
+            result = module.lint_generated_lua(empty)
+            require(not result["ok"], f"empty input accepted: {empty!r}")
+            require(
+                any("empty code" in item for item in result["blocked_patterns"]),
+                f"empty input reason missing: {empty!r}: {result}",
+            )
+
+        # Unary negative one warns; subtraction and string text do not.
+        negative = module.lint_generated_lua("return -1")
+        require(
+            any("-1" in item for item in negative["warnings"]),
+            f"negative literal warning missing: {negative}",
+        )
+        for code in (
+            "local x = 2; return x - 1",
+            "local x = 2\nreturn x-1",
+            "return 1 - 1",
+            'return "-1"',
+        ):
+            result = module.lint_generated_lua(code)
+            require(
+                not any("-1" in item for item in result["warnings"]),
+                f"subtraction/string triggered -1 warning: {code!r}: {result}",
+            )
+        for code in ("return f(-1)", "return -1 + 2"):
+            result = module.lint_generated_lua(code)
+            require(
+                any("-1" in item for item in result["warnings"]),
+                f"unary -1 warning missing: {code!r}: {result}",
+            )
+
+    rewrite = modules[1]
+    require(
+        rewrite.detect_unsafe_patterns('return "vim.cmd(1)"') == [],
+        "rewrite issues treated a string as code",
+    )
+    require(
+        any(
+            "forbidden pattern: vim.cmd" in issue
+            for issue in rewrite.detect_unsafe_patterns('vim . cmd "x"')
+        ),
+        "rewrite issues missed whitespace/no-paren command",
+    )
 
 
 def stdpath_allowlist_enforced() -> None:
@@ -517,6 +777,7 @@ def main() -> int:
         template_placeholders_are_encoded,
         lint_cli_reads_stdin,
         forbidden_patterns_blocked,
+        lexical_rules_cover_report_cases,
         stdpath_allowlist_enforced,
         rewrite_detects_unsafe,
         contract_examples,

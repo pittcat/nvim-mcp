@@ -990,6 +990,8 @@ mod tests {
             "nvim_get_current_buf",
             "nvim_get_current_win",
             "vim.cmd",
+            "vim.fn.stdpath",
+            "os.execute",
             "stdpath",
             "pytest",
             "return",

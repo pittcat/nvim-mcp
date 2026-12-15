@@ -367,6 +367,17 @@ executes Lua or touches the Neovim instance.
 - When the caller cannot run the check but asks for the rewrite anyway,
   return the structural result with `requires_confirmation: true` and say
   which check did not run.
+- The preflight uses a lightweight Lua token scan: comments and short/long
+  strings do not trigger call rules, while whitespace member access and
+  no-parentheses string calls are detected. Commands, system calls, text
+  modification and simulated keypresses are blocked; empty input and
+  unclosed lexical structures fail. `vim.fn.stdpath` must be a single static
+  string in the allowlist; dynamic expressions are blocked for manual
+  review. The `-1` warning only applies to a unary negative literal, not
+  subtraction. The CLI prints `ok`, `blocked_patterns`, `warnings` and
+  `issues` (source/rewrite issues match `blocked_patterns`).
+- Preflight is static and cannot prove dynamic code safe; it does not replace
+  user confirmation or authorize execution.
 
 # Examples
 
@@ -493,7 +504,7 @@ Output:
   "preflight": {
     "lint_passed": false,
     "blocked_patterns": [
-      "vim.cmd"
+      "forbidden pattern: vim.cmd"
     ],
     "warnings": [],
     "requires_confirmation": false
