@@ -12,6 +12,29 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Adversarial-test fixes (sandbox, reads, diagnostics)**:
+  - Sandbox `create` now requires `confirm_trusted: true` together with the
+    plan's `trust_digest` whenever confirmation is required (caller
+    configuration modes, and clean/minimal runs with `seed_data_from` or
+    `data_dirs`). A missing or mismatched digest returns
+    `confirmation_required` with a fresh plan; bisect start requires the same
+    two fields and an invalid plan is a parameter error. Re-plan when inputs
+    or resolved paths change.
+  - `read` uses one 0-based half-open line range for buffer IDs, relative
+    paths and absolute paths; `end: -1` resolves to the line count. Negative
+    `start`, `end < -1`, reversed or out-of-range ranges now return a
+    parameter error (code -32602) naming the range and line count instead of
+    silently clamping. Callers that relied on lenient truncation should
+    clamp with `list_buffers` line counts or handle the error (for example,
+    read a 3-line file with `start: 0, end: -1` instead of `end: 999`).
+  - Discovery no longer deletes candidate socket paths; stale connection IDs
+    remain recoverable with `stale_connection`/`reconnect` hints for a short
+    bounded window; plugin inventory compares lock declarations with the
+    directories actually mounted; Lua preflight and reload/trace/snapshot
+    diagnostics report script execution vs setup, expired targets and
+    idempotent deletes accurately; profile attribution uses path-component
+    matching and rejects out-of-range samples/budget values; stdio logging
+    writes only to the requested file and diagnostics stay on stderr.
 - **Diagnostics review fixes**: trusted confirmation is bound to the plan
   digest, sandbox copy destinations are validated inside the private
   directory and runtime paths are passed without Ex interpolation, tracing
