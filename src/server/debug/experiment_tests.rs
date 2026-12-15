@@ -1132,6 +1132,394 @@ async fn test_debug_profile_cancellation_reaps_processes() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_debug_profile_attributes_startup_scripts_for_copy_and_link() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    let link_root = token_dir("profile-link-startup");
+    let plugin_one = link_root.path().join("plugin-1");
+    let plugin_ten = link_root.path().join("plugin-10");
+    for (dir, marker) in [(&plugin_one, "one"), (&plugin_ten, "ten")] {
+        std::fs::create_dir_all(dir.join("plugin"))?;
+        std::fs::write(
+            dir.join("plugin").join("startup.lua"),
+            format!("vim.g.profile_{marker} = true"),
+        )?;
+    }
+
+    // Link mode: real sibling paths plugin-1 / plugin-10 must not cross-match.
+    let linked = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [plugin_one, plugin_ten],
+            "plugin_source": "link",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let linked_id = linked["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = call(
+        &service,
+        "debug_profile",
+        json!({
+            "experiment_id": linked_id,
+            "measures": ["startup"],
+            "samples": 1
+        }),
+    )
+    .await?;
+    let startup = &report["data"]["runs"][0]["startup"];
+    assert_eq!(startup["parsed"], json!(true), "{startup}");
+    let entries = array(&startup["entries"]);
+    let one_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("/plugin-1/plugin/startup.lua"))
+        })
+        .collect();
+    let ten_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("/plugin-10/plugin/startup.lua"))
+        })
+        .collect();
+    assert!(!one_entries.is_empty(), "plugin-1 script missing: {entries:?}");
+    assert!(
+        !ten_entries.is_empty(),
+        "plugin-10 script missing: {entries:?}"
+    );
+    assert!(
+        one_entries
+            .iter()
+            .all(|entry| entry["plugin"] == json!("plugin-1")),
+        "{one_entries:?}"
+    );
+    assert!(
+        ten_entries
+            .iter()
+            .all(|entry| entry["plugin"] == json!("plugin-10")),
+        "{ten_entries:?}"
+    );
+    // Unknown internal events stay in the unknown bucket.
+    let by_plugin = startup["by_plugin"].as_object().unwrap();
+    assert_eq!(by_plugin["unknown"]["source"], json!("unknown"));
+    assert_eq!(by_plugin["plugin-1"]["source"], json!("observed"));
+    assert_eq!(by_plugin["plugin-10"]["source"], json!("observed"));
+    let entries_sum: f64 = entries
+        .iter()
+        .map(|entry| entry["self_ms"].as_f64().unwrap())
+        .sum();
+    let self_total = startup["self_total_ms"].as_f64().unwrap();
+    assert!(
+        (entries_sum - self_total).abs() < 0.002,
+        "entries sum {entries_sum} != self_total_ms {self_total}"
+    );
+    let plugin_sum: f64 = by_plugin
+        .values()
+        .map(|entry| entry["self_ms"].as_f64().unwrap())
+        .sum();
+    assert!(
+        (plugin_sum - self_total).abs() < 0.01,
+        "by_plugin sum {plugin_sum} != self_total_ms {self_total}"
+    );
+    destroy(&service, &linked_id).await?;
+
+    // Copy mode: the copied destination path still maps back to the source
+    // plugin label in plugin_roots.
+    let copied = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [plugin_one],
+            "plugin_source": "copy",
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let copied_id = copied["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = call(
+        &service,
+        "debug_profile",
+        json!({
+            "experiment_id": copied_id,
+            "measures": ["startup"],
+            "samples": 1
+        }),
+    )
+    .await?;
+    let startup = &report["data"]["runs"][0]["startup"];
+    let entries = array(&startup["entries"]);
+    let copied_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("/plugin/startup.lua"))
+        })
+        .collect();
+    assert!(
+        !copied_entries.is_empty(),
+        "copied script missing: {entries:?}"
+    );
+    assert!(
+        copied_entries
+            .iter()
+            .all(|entry| entry["plugin"] == json!("plugin-1")),
+        "{copied_entries:?}"
+    );
+    assert_eq!(
+        startup["by_plugin"]["plugin-1"]["source"],
+        json!("observed")
+    );
+    destroy(&service, &copied_id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_profile_rejects_invalid_samples_without_starting() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let dirs_before = private_dirs()?;
+    let created = create(&service, json!({ "mode": "clean" })).await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dirs_after = private_dirs()?;
+    let pids_after = processes_with("nvim-mcp-dbg-")?;
+
+    for samples in [0usize, 11] {
+        let error = call(
+            &service,
+            "debug_profile",
+            json!({
+                "experiment_id": id,
+                "measures": ["startup"],
+                "samples": samples
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("samples must be between 1 and 10"),
+            "{error}"
+        );
+        assert!(
+            private_dirs()? <= dirs_after,
+            "invalid samples started an instance directory"
+        );
+        let mut pids_now = processes_with("nvim-mcp-dbg-")?;
+        let mut pids_baseline = pids_after.clone();
+        pids_now.sort();
+        pids_baseline.sort();
+        assert_eq!(pids_now, pids_baseline, "invalid samples started a process");
+    }
+
+    // Omitted samples uses the default, and both bounds start that many.
+    let defaulted = call(
+        &service,
+        "debug_profile",
+        json!({ "experiment_id": id, "measures": ["startup"] }),
+    )
+    .await?;
+    assert_eq!(defaulted["data"]["instances"], json!(3));
+    let lower = call(
+        &service,
+        "debug_profile",
+        json!({ "experiment_id": id, "measures": ["startup"], "samples": 1 }),
+    )
+    .await?;
+    assert_eq!(lower["data"]["instances"], json!(1));
+    let upper = call(
+        &service,
+        "debug_profile",
+        json!({ "experiment_id": id, "measures": ["startup"], "samples": 10 }),
+    )
+    .await?;
+    assert_eq!(upper["data"]["instances"], json!(10));
+
+    destroy(&service, &id).await?;
+    assert!(private_dirs()? <= dirs_before, "profile leaked private directories");
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_bisect_rejects_invalid_budget_without_starting() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let dirs_before = private_dirs()?;
+    let pids_before = processes_with("nvim-mcp-dbg-")?;
+    let created = create(
+        &service,
+        json!({ "mode": "bisect", "plugins": plugin_list(), "confirm_trusted": true }),
+    )
+    .await?;
+    let experiment = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dirs_after = private_dirs()?;
+    let pids_after = processes_with("nvim-mcp-dbg-")?;
+    let steps: Value = serde_json::from_str(BISECT_STEPS)?;
+
+    for budget in [3usize, 513] {
+        let error = call(
+            &service,
+            "debug_bisect_plugins",
+            json!({
+                "action": "start",
+                "experiment_id": experiment,
+                "steps": steps,
+                "budget": budget
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("budget must be between 4 and 512"), "{error}");
+        assert!(private_dirs()? <= dirs_after, "invalid budget created a dir");
+        let mut pids_now = processes_with("nvim-mcp-dbg-")?;
+        let mut pids_baseline = pids_after.clone();
+        pids_now.sort();
+        pids_baseline.sort();
+        assert_eq!(pids_now, pids_baseline, "invalid budget started a process");
+    }
+
+    for budget in [4usize, 512] {
+        let started = call(
+            &service,
+            "debug_bisect_plugins",
+            json!({
+                "action": "start",
+                "experiment_id": experiment,
+                "steps": steps,
+                "budget": budget
+            }),
+        )
+        .await?;
+        assert_eq!(started["data"]["budget"], json!(budget));
+        let bisect_id = started["data"]["bisect_id"].as_str().unwrap().to_string();
+        call(
+            &service,
+            "debug_bisect_plugins",
+            json!({ "action": "cancel", "bisect_id": bisect_id }),
+        )
+        .await?;
+        let job = bisect_until_done(&service, &bisect_id).await?;
+        assert!(
+            matches!(job["status"].as_str(), Some("done") | Some("cancelled")),
+            "{job}"
+        );
+    }
+
+    destroy(&service, &experiment).await?;
+    assert!(private_dirs()? <= dirs_before, "bisect test leaked private directories");
+    let mut pids_now = processes_with("nvim-mcp-dbg-")?;
+    let mut pids_baseline = pids_before;
+    pids_now.sort();
+    pids_baseline.sort();
+    assert_eq!(pids_now, pids_baseline, "bisect test left processes behind");
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_debug_bisect_cancel_reaps_trial_processes() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let dirs_before = private_dirs()?;
+    let pids_before = processes_with("nvim-mcp-dbg-")?;
+    let created = create(
+        &service,
+        json!({ "mode": "bisect", "plugins": plugin_list(), "confirm_trusted": true }),
+    )
+    .await?;
+    let experiment = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pids_with_experiment = processes_with("nvim-mcp-dbg-")?;
+    let slow_steps = json!([
+        { "type": "wait", "condition": "vim.g.never_true", "timeout_ms": 30000 },
+        {
+            "type": "assert",
+            "query": { "probe": "option", "params": { "name": "tabstop" } },
+            "path": "value",
+            "op": "eq",
+            "value": 8
+        }
+    ]);
+    let started = call(
+        &service,
+        "debug_bisect_plugins",
+        json!({
+            "action": "start",
+            "experiment_id": experiment,
+            "steps": slow_steps,
+            "budget": 32
+        }),
+    )
+    .await?;
+    let bisect_id = started["data"]["bisect_id"].as_str().unwrap().to_string();
+
+    // Wait until a trial sandbox is actually running before cancelling.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pids = processes_with("nvim-mcp-dbg-")?;
+        if pids.len() > pids_with_experiment.len() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("bisect trial did not start a process: {pids:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    call(
+        &service,
+        "debug_bisect_plugins",
+        json!({ "action": "cancel", "bisect_id": bisect_id }),
+    )
+    .await?;
+    let job = bisect_until_done(&service, &bisect_id).await?;
+    assert!(
+        matches!(job["status"].as_str(), Some("cancelled") | Some("done")),
+        "{job}"
+    );
+    destroy(&service, &experiment).await?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pids = processes_with("nvim-mcp-dbg-")?;
+        if pids.is_empty() || pids.len() <= pids_before.len() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("cancelled bisect left processes behind: {pids:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(private_dirs()? <= dirs_before, "cancelled bisect leaked dirs");
+    service.cancel().await?;
+    Ok(())
+}
+
 // =============================================================================
 // U13: bisect
 // =============================================================================

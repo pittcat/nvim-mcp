@@ -22,7 +22,7 @@ use tracing::instrument;
 use crate::server::core::NeovimMcpServer;
 
 use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
-use super::profile::{DEFAULT_SAMPLES, ProfileOptions, run_profile_resolved};
+use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
 use super::replay::{
     DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health_resolved, run_steps,
 };
@@ -1769,13 +1769,19 @@ impl NeovimMcpServer {
             .sandbox(&experiment_id)
             .ok_or_else(|| invalid(format!("unknown experiment: {experiment_id}")))?;
         handle.touch(self.debug_session.now_ms());
+        let samples = samples.unwrap_or(DEFAULT_SAMPLES);
+        if !(1..=MAX_SAMPLES).contains(&samples) {
+            return Err(invalid_params(format!(
+                "samples must be between 1 and {MAX_SAMPLES}; got {samples}"
+            )));
+        }
         let options = ProfileOptions {
             measures: if measures.is_empty() {
                 ProfileOptions::default().measures
             } else {
                 measures
             },
-            samples: samples.unwrap_or(DEFAULT_SAMPLES),
+            samples,
             steps,
             timeout: step_timeout(timeout_ms),
         };
@@ -1835,6 +1841,12 @@ impl NeovimMcpServer {
             BisectAction::Start => {
                 let experiment_id = experiment_id
                     .ok_or_else(|| invalid_params("experiment_id is required for start"))?;
+                let budget = budget.unwrap_or(DEFAULT_BUDGET);
+                if !(4..=512).contains(&budget) {
+                    return Err(invalid_params(format!(
+                        "budget must be between 4 and 512; got {budget}"
+                    )));
+                }
                 let handle = self
                     .debug_session
                     .sandbox(&experiment_id)
@@ -1877,7 +1889,6 @@ impl NeovimMcpServer {
                         ));
                     }
                 }
-                let budget = budget.unwrap_or(DEFAULT_BUDGET).clamp(4, 512);
                 let job = BisectJob::new(
                     self.debug_session.next_id("bisect"),
                     budget,

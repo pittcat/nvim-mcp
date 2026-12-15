@@ -824,6 +824,79 @@ mod tests {
         }
     }
 
+    struct CancelRaceRunner {
+        required: Vec<String>,
+        calls: AtomicU64,
+        cancel_at: Option<(Arc<BisectJob>, u64)>,
+    }
+
+    #[async_trait]
+    impl TrialRunner for CancelRaceRunner {
+        async fn run(&self, enabled: &[String]) -> TrialOutcome {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((job, cancel_at)) = &self.cancel_at
+                && call == *cancel_at
+            {
+                job.cancel();
+            }
+            if self.required.iter().all(|name| enabled.contains(name)) {
+                TrialOutcome::Fail("assertion failed".to_string())
+            } else {
+                TrialOutcome::Pass
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_during_trial_and_at_completion() {
+        let plugins = vec![plugin("a", &[]), plugin("b", &[])];
+        let job = BisectJob::new("race".to_string(), 32, 0);
+        let baseline_runner = CancelRaceRunner {
+            required: vec!["a".to_string(), "b".to_string()],
+            calls: AtomicU64::new(0),
+            cancel_at: None,
+        };
+        let baseline = run_bisect(&baseline_runner, &plugins, 32, job.as_ref()).await;
+        let total_calls = baseline_runner.calls.load(Ordering::SeqCst);
+        assert!(total_calls >= 2);
+
+        // Cancel while a trial is running: it completes, then the next trial
+        // observes cancellation instead of starting another sandbox.
+        let active_job = BisectJob::new("race-active".to_string(), 32, 0);
+        let active_runner = CancelRaceRunner {
+            required: vec!["a".to_string(), "b".to_string()],
+            calls: AtomicU64::new(0),
+            cancel_at: Some((Arc::clone(&active_job), 1)),
+        };
+        let active = run_bisect(&active_runner, &plugins, 32, active_job.as_ref()).await;
+        assert_eq!(active["status"], json!("cancelled"), "{active}");
+        assert_eq!(active["trials_run"], json!(1));
+        assert!(active_job.is_finished());
+
+        // Cancel during the final trial: completion is still reported
+        // consistently, the job finishes and no additional trial starts.
+        let last_job = BisectJob::new("race-last".to_string(), 32, 0);
+        let last_runner = CancelRaceRunner {
+            required: vec!["a".to_string(), "b".to_string()],
+            calls: AtomicU64::new(0),
+            cancel_at: Some((Arc::clone(&last_job), total_calls)),
+        };
+        let completed = run_bisect(&last_runner, &plugins, 32, last_job.as_ref()).await;
+        assert_eq!(
+            last_runner.calls.load(Ordering::SeqCst),
+            total_calls,
+            "cancellation at completion must not start another trial"
+        );
+        assert_eq!(completed["status"], baseline["status"], "{completed}");
+        assert_eq!(
+            completed["candidates"], baseline["candidates"],
+            "{completed}"
+        );
+        assert!(last_job.is_finished());
+        let snapshot = last_job.snapshot().await;
+        assert_eq!(snapshot["status"], json!("done"), "{snapshot}");
+    }
+
     struct AlwaysInvalid;
 
     #[async_trait]

@@ -798,6 +798,8 @@ mod tests {
             "suggested_action",
             "stale_connection",
             "unknown_connection",
+            "self_ms",
+            "self_total_ms",
             "reconnect",
             "source",
             "observed",

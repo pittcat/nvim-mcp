@@ -460,13 +460,17 @@ markers. Truncated responses never claim to be complete.
 
 - **`debug_profile`**: Measure start-up, callback and Lua cost
   - Parameters: `experiment_id`, `measures` (`startup`, `callbacks`, `lua`),
-    `samples` (default 3, maximum 10), `steps`, `timeout_ms`
+    `samples` (default 3, valid range 1–10; explicit out-of-range values are
+    rejected before any instance starts), `steps`, `timeout_ms`
   - Returns: cold and warm start-up samples with median, per-event callback
     counts and times (keyed by registration ID, actual fired event and
     definition), per-plugin callback and start-up attribution
     (`callbacks_by_plugin`, `startup.by_plugin`, with unmatched entries kept
-    as `unknown`), Lua heap before and after, `warnings`, and what was not
-    covered
+    as `unknown`; startup attribution matches source paths against copied or
+    linked plugin roots by path components and longest prefix, uses the third
+    column as self time on three-column sourced lines, excludes unparsable
+    lines from the self-time total and reports `self_total_ms`), Lua heap
+    before and after, `warnings`, and what was not covered
   - Notes: only experiment instances are instrumented; a live instance is
     never wrapped. The experiment must still match its confirmed plan digest,
     otherwise create it again. If the warm seed cannot be saved, later samples are
@@ -475,7 +479,9 @@ markers. Truncated responses never claim to be complete.
 - **`debug_bisect_plugins`**: Narrow a stable failure to a plugin set
   - Parameters: `action` (`start`, `status`, `cancel`), `experiment_id`,
     `bisect_id`, `plugins`, `steps` (must contain an `assert`), `budget`
-    (default 32), `timeout_ms`, `confirm_trusted`, `trust_digest` (both
+    (default 32, valid range 4–512; explicit out-of-range values are rejected
+    before starting a job or instance), `timeout_ms`, `confirm_trusted`,
+    `trust_digest` (both
     required when the configuration differs from the confirmed experiment;
     a changed plugin list returns the full new plan first)
   - Returns: a verified local minimum with single-plugin results and the

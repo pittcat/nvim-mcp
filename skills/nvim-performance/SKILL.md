@@ -24,16 +24,24 @@ configuration rule.
    - `callbacks`: per-event callback counts and times, keyed by registration
      ID, the event that actually fired, and the definition;
    - `lua`: Lua heap before and after the steps.
-3. **Use enough samples.** `samples` defaults to 3 and accepts at most 10. Use
-   the same configuration and the same step list for every sample. Report the
+3. **Use enough samples.** `samples` defaults to 3 and must be 1–10; explicit
+   values outside that range are rejected before any instance starts. Use the
+   same configuration and the same step list for every sample. Report the
    median, not a single run.
 4. **Separate cold from warm.** A warm sample reuses the saved seed. If the
    seed cannot be saved, later samples are labeled `cold` and a warning is
    reported; do not present them as warm.
 5. **Report coverage.** Keep `warnings`, `what was not covered`, unmatched
    attribution recorded as `unknown`, and the plugin attribution lists
-   `callbacks_by_plugin` and `startup.by_plugin`. Do not extend a conclusion
-   beyond the measured measures.
+   `callbacks_by_plugin` and `startup.by_plugin`. Attribution extracts a
+   recognizable source path and matches it against copied or linked plugin
+   roots by path components and longest prefix, so `plugin-1` never matches
+   `plugin-10`; unmatched internal events and inline callbacks stay
+   `unknown`. Startup `self_ms` uses the third numeric column on sourced
+   lines (the second includes sourced time; two-column lines use the second),
+   and unparsable timing lines are excluded from `self_total_ms`, which must
+   match the per-entry and per-plugin sums. Do not extend a conclusion beyond
+   the measured measures.
 6. **Clean up.** Destroy the experiment and report any residue.
 
 ## Trace ownership
@@ -54,8 +62,14 @@ Use `debug_bisect_plugins` only when all of the following hold:
 - every trial can be compared against the same baseline assertion.
 
 Call `action: "start"` with `experiment_id`, `plugins`, `steps`, `budget`
-(default 32) and `timeout_ms`. The response returns a `bisect_id`; save it.
-Start does not return the final result.
+(default 32; explicit values must be 4–512 and out-of-range values are
+rejected before starting any job or instance) and `timeout_ms`. The response
+returns a `bisect_id`; save it. Start does not return the final result.
+
+The verification report's four-trial experiment only completed the baseline,
+and the single-plugin example used budget 16 with 7 actual trials. Do not
+promise a universal minimum budget from those runs; report the budget used
+and the trials actually run.
 
 Poll and cancel with that `bisect_id`, not the `experiment_id`:
 
@@ -102,3 +116,6 @@ released when the session closes. Report that cleanup when it matters.
 - Startup cost is not the same as runtime cost; do not generalize one to the
   other.
 - An undecided bisect result must not be reported as "plugin X is the cause".
+- The reported example budgets are observations of individual runs, not a
+  general minimum; budget exhaustion is a limit of the evidence, not proof
+  that no plugin causes the failure.
