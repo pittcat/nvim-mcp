@@ -563,35 +563,53 @@ impl KittySession {
                 "source": "kitty",
             }));
         }
-        let delta_cols = i64::from(cols) - i64::from(identity.cols);
-        let delta_rows = i64::from(rows) - i64::from(identity.rows);
         let mut command_error: Option<String> = None;
-        if delta_cols != 0
-            && let Err(error) = self.run_rc(&[
-                "resize-window",
-                "--match",
-                &format!("id:{}", identity.window_id),
-                "--increment",
-                &delta_cols.to_string(),
-                "--axis",
-                "horizontal",
-            ])
-        {
+        // Kitty exposes absolute cell sizes on resize-os-window; prefer it so
+        // the requested rows/cols are reached in one operation. If the window
+        // manager or layout refuses it, fall back to incremental resizing and
+        // finally report the actual size and the refusal reason.
+        let absolute = self.run_rc(&[
+            "resize-os-window",
+            "--match",
+            &format!("id:{}", identity.window_id),
+            "--unit",
+            "cells",
+            "--width",
+            &cols.to_string(),
+            "--height",
+            &rows.to_string(),
+        ]);
+        if let Err(error) = absolute {
             command_error = Some(error);
-        }
-        if delta_rows != 0
-            && command_error.is_none()
-            && let Err(error) = self.run_rc(&[
-                "resize-window",
-                "--match",
-                &format!("id:{}", identity.window_id),
-                "--increment",
-                &delta_rows.to_string(),
-                "--axis",
-                "vertical",
-            ])
-        {
-            command_error = Some(error);
+            let delta_cols = i64::from(cols) - i64::from(identity.cols);
+            let delta_rows = i64::from(rows) - i64::from(identity.rows);
+            if delta_cols != 0
+                && let Err(error) = self.run_rc(&[
+                    "resize-window",
+                    "--match",
+                    &format!("id:{}", identity.window_id),
+                    "--increment",
+                    &delta_cols.to_string(),
+                    "--axis",
+                    "horizontal",
+                ])
+            {
+                command_error = Some(error);
+            }
+            if delta_rows != 0
+                && command_error.is_none()
+                && let Err(error) = self.run_rc(&[
+                    "resize-window",
+                    "--match",
+                    &format!("id:{}", identity.window_id),
+                    "--increment",
+                    &delta_rows.to_string(),
+                    "--axis",
+                    "vertical",
+                ])
+            {
+                command_error = Some(error);
+            }
         }
         let deadline = Instant::now() + timeout.min(Duration::from_secs(3));
         let mut actual = (identity.cols, identity.rows);
