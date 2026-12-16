@@ -302,10 +302,10 @@ pub struct SandboxSpec {
     #[serde(default)]
     pub ui_backend: Option<UiBackend>,
     /// Grid/terminal rows (default 24, maximum 200).
-    #[serde(default)]
+    #[serde(default, alias = "height")]
     pub rows: Option<u16>,
     /// Grid/terminal columns (default 80, maximum 500).
-    #[serde(default)]
+    #[serde(default, alias = "width")]
     pub cols: Option<u16>,
     /// Explicit terminal backend selection (pty or kitty).
     #[serde(default)]
