@@ -111,14 +111,32 @@ establishment phase:
   a file at a specific position
   - Parameters: `connection_id` (string), `document` (DocumentIdentifier),
     `line` (number), `character` (number) (all positions are 0-indexed),
-    `expected` (object, optional) - Context observed earlier
+    `expected` (object, optional) - Context observed earlier,
+    `mode` (switch or show, optional, default switch),
+    `window` (current, reuse, smart, auto or split, optional),
+    `preserve_focus` (boolean, optional), `center` (boolean, optional)
+  - `mode`: `switch` preserves the legacy behavior and shows the target in the
+    current window. `show` reuses a suitable code window or opens a split
+    without changing input focus. `window` is a policy alias: `current`
+    switches, `reuse` behaves like `show`, and `split` forces a new split in
+    show mode. `preserve_focus: true` also selects show mode.
+  - `show` skips floating windows, terminal, help, Quickfix and other
+    non-file buffers, and modified windows that would lose unsaved work. It
+    first reuses a window already showing the target buffer, then an ordinary
+    unmodified file window in the current tab, then opens a split. Paths are
+    normalized and compared through symbolic links.
   - `expected`: `buffer_id`, `path`, and/or `changedtick`. The target verifies
     it in the same call before moving and refuses with
     `error_type: "context_changed"` (`suggested_action: "re-read"`) when the
     selected document drifted, so a stale selection can never move a different
-    buffer
+    buffer. Invalid coordinates and unreadable targets are refused with
+    `invalid_params` or `invalid_target` before any visible window, buffer or
+    cursor change.
   - Returns: Navigation result with `path` (string), `line` (number, 0-based),
-    `column` (number, 0-based)
+    `column` (number, 0-based, UTF-8 byte offset), and in show mode
+    `buffer_id`, `window_id`, `focus_preserved`, `reused_window`,
+    `created_window` and `centered`. Columns are UTF-8 byte offsets on
+    character boundaries; a column inside a multibyte character is refused.
 
 - **`cursor_position`**: Get the current cursor position: buffer name,
   and zero-based row/col index

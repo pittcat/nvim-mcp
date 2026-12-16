@@ -723,6 +723,12 @@ mod tests {
                 path: "stub".to_string(),
                 line: 0,
                 column: 0,
+                buffer_id: None,
+                window_id: None,
+                focus_preserved: None,
+                reused_window: None,
+                created_window: None,
+                centered: None,
             })
         }
 

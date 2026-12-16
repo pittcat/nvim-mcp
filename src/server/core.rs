@@ -1981,6 +1981,12 @@ mod tests {
                 path: self.target.clone(),
                 line: 0,
                 column: 0,
+                buffer_id: None,
+                window_id: None,
+                focus_preserved: None,
+                reused_window: None,
+                created_window: None,
+                centered: None,
             })
         }
 
@@ -2158,6 +2164,12 @@ mod tests {
                 path: self.target.clone(),
                 line: 0,
                 column: 0,
+                buffer_id: None,
+                window_id: None,
+                focus_preserved: None,
+                reused_window: None,
+                created_window: None,
+                centered: None,
             })
         }
 

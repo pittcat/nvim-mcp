@@ -592,6 +592,95 @@ async fn call_read_tool(
 
 #[tokio::test]
 #[traced_test]
+async fn test_navigate_tool_show_mode_and_validation_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _guard) = setup_connected_service!();
+    let base = tempfile::tempdir()?;
+    let first = base.path().join("first.txt");
+    let second = base.path().join("second.txt");
+    std::fs::write(&first, "first\n")?;
+    std::fs::write(&second, "second-a\nsecond-b\n")?;
+    open_buffer_and_id(&service, &connection_id, &first).await?;
+    let before = exec_lua_json(
+        &service,
+        &connection_id,
+        "return { win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf() }",
+    )
+    .await?;
+
+    let mut args = Map::new();
+    args.insert(
+        "connection_id".to_string(),
+        Value::String(connection_id.clone()),
+    );
+    args.insert(
+        "document".to_string(),
+        json!({ "absolute_path": second.to_string_lossy() }),
+    );
+    args.insert("line".to_string(), Value::from(1));
+    args.insert("character".to_string(), Value::from(0));
+    args.insert("mode".to_string(), Value::String("show".to_string()));
+    args.insert("center".to_string(), Value::Bool(true));
+    let result = service
+        .call_tool(call_tool_req("navigate", Some(args.clone())))
+        .await?;
+    let payload: Value = serde_json::from_str(
+        result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.as_str())
+            .unwrap_or(""),
+    )?;
+    assert_eq!(payload["line"], 1);
+    assert_eq!(payload["focus_preserved"], true);
+    let after = exec_lua_json(
+        &service,
+        &connection_id,
+        "return { win = vim.api.nvim_get_current_win() }",
+    )
+    .await?;
+    assert_eq!(before["result"]["win"], after["result"]["win"]);
+    let shown = exec_lua_json(
+        &service,
+        &connection_id,
+        "return { buf = vim.api.nvim_get_current_buf() }",
+    )
+    .await?;
+    assert_eq!(shown["result"]["buf"], payload["buffer_id"]);
+
+    let mut bad = args;
+    bad.insert("character".to_string(), Value::from(999));
+    let error = match service
+        .call_tool(call_tool_req("navigate", Some(bad)))
+        .await
+    {
+        Err(rmcp::ServiceError::McpError(error)) => error,
+        other => panic!("expected navigate validation error, got {other:?}"),
+    };
+    assert!(
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type"))
+            .and_then(|value| value.as_str())
+            == Some("invalid_params"),
+        "{error:?}"
+    );
+    let unchanged = exec_lua_json(
+        &service,
+        &connection_id,
+        "return { win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf() }",
+    )
+    .await?;
+    assert_eq!(after["result"]["win"], unchanged["result"]["win"]);
+    assert_eq!(shown["result"]["buf"], unchanged["result"]["buf"]);
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_read_tool_line_ranges_match_across_document_ids()
 -> Result<(), Box<dyn std::error::Error>> {
     let (service, connection_id, _guard) = setup_connected_service!();

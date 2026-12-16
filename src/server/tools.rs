@@ -158,6 +158,21 @@ pub struct NavigateParams {
     /// no longer holds.
     #[serde(default)]
     pub expected: Option<DocumentExpectation>,
+    /// Navigation mode: `switch` (default, legacy behavior that changes the
+    /// current window) or `show` (reuses a code window or opens a split
+    /// without changing input focus).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Window policy alias: `current` switches the current window, `reuse`
+    /// behaves like mode `show`, and `split` forces a new split in show mode.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// Alias for mode `show` when true; mode `switch` when false
+    #[serde(default)]
+    pub preserve_focus: Option<bool>,
+    /// Center the target line in the target window
+    #[serde(default)]
+    pub center: Option<bool>,
 }
 
 fn default_read_end() -> i64 {
@@ -202,6 +217,25 @@ fn read_document_error(error: crate::neovim::NeovimError) -> McpError {
         for (prefix, error_type) in [
             ("invalid_params:", "invalid_params"),
             ("invalid_buffer:", "invalid_buffer"),
+        ] {
+            if let Some(rest) = message.strip_prefix(prefix) {
+                return McpError::invalid_params(
+                    rest.trim_start().to_string(),
+                    Some(serde_json::json!({ "error_type": error_type })),
+                );
+            }
+        }
+    }
+    context_changed_error(error)
+}
+
+/// Map target-side navigation validation failures to parameter errors while
+/// keeping the structured `context_changed` refusal.
+fn navigation_error(error: crate::neovim::NeovimError) -> McpError {
+    if let crate::neovim::NeovimError::Api(message) = &error {
+        for (prefix, error_type) in [
+            ("invalid_params:", "invalid_params"),
+            ("invalid_target:", "invalid_target"),
         ] {
             if let Some(rest) = message.strip_prefix(prefix) {
                 return McpError::invalid_params(
@@ -746,16 +780,61 @@ impl NeovimMcpServer {
             document,
             position,
             expected,
+            mode,
+            window,
+            preserve_focus,
+            center,
         }): Parameters<NavigateParams>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "navigate");
-        tracing::debug!(context_id = %context_id, "Navigating to {} at line {}, char {}",
-            summarize_document(&document), position.line, position.character);
+        let mode = mode.as_deref();
+        if let Some(mode) = mode
+            && !matches!(mode, "switch" | "show" | "focus" | "preserve")
+        {
+            return Err(McpError::invalid_params(
+                format!("unknown navigation mode '{mode}'; use 'switch' or 'show'"),
+                None,
+            ));
+        }
+        let window = window.as_deref();
+        if let Some(window) = window
+            && !matches!(window, "current" | "reuse" | "smart" | "auto" | "split")
+        {
+            return Err(McpError::invalid_params(
+                format!(
+                    "unknown window policy '{window}'; use 'current', 'reuse', 'smart', 'auto' or 'split'"
+                ),
+                None,
+            ));
+        }
+        let show = match preserve_focus {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                matches!(mode, Some("show" | "focus" | "preserve"))
+                    || matches!(window, Some("reuse" | "smart" | "auto" | "split"))
+            }
+        };
+        if preserve_focus == Some(true)
+            && mode.is_some_and(|value| !matches!(value, "switch" | "show" | "focus" | "preserve"))
+        {
+            return Err(McpError::invalid_params(
+                "preserve_focus conflicts with the requested navigation mode",
+                None,
+            ));
+        }
+        let options = crate::neovim::NavigateOptions {
+            mode: Some(if show { "show" } else { "switch" }.to_string()),
+            force_split: window == Some("split"),
+            center: center.unwrap_or(false),
+        };
+        tracing::debug!(context_id = %context_id, "Navigating to {} at line {}, char {} (mode: {:?})",
+            summarize_document(&document), position.line, position.character, options.mode);
         let client = self.get_connection_pinned(&connection_id)?.client;
         let result = client
-            .navigate_checked(document, position, expected)
+            .navigate_with_options(document, position, expected, options)
             .await
-            .map_err(context_changed_error)?;
+            .map_err(navigation_error)?;
         tracing::debug!(context_id = %context_id, "Navigation complete: {}", preview_text(&result.path, 120));
         Ok(CallToolResult::success(vec![Content::json(result)?]))
     }
@@ -1118,6 +1197,12 @@ mod tests {
             "page.cursor",
             "cleanup.process_reaped",
             "cleanup.directory_removed",
+            "focus_preserved",
+            "reused_window",
+            "created_window",
+            "window_id",
+            "invalid_params",
+            "invalid_target",
         ]
         .into_iter()
         .collect();

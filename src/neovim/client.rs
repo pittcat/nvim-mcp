@@ -102,6 +102,24 @@ pub trait NeovimClientTrait: Sync + Send {
         self.navigate(document, position).await
     }
 
+    /// Navigate with optional presentation options (mode and centering).
+    /// Clients that cannot implement the options fall back to the legacy
+    /// navigation contract.
+    async fn navigate_with_options(
+        &self,
+        document: DocumentIdentifier,
+        position: Position,
+        expected: Option<DocumentExpectation>,
+        options: NavigateOptions,
+    ) -> Result<NavigateResult, NeovimError> {
+        if options.mode.as_deref() == Some("show") || options.center {
+            return Err(NeovimError::Api(
+                "this client cannot present a location without changing focus".to_string(),
+            ));
+        }
+        self.navigate_checked(document, position, expected).await
+    }
+
     /// Read after verifying a caller-supplied document expectation in the same
     /// target-side call. Clients that cannot verify it must refuse.
     async fn read_document_checked(
@@ -456,6 +474,23 @@ pub struct Position {
     pub character: u64,
 }
 
+/// Presentation options for navigation.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct NavigateOptions {
+    /// `"switch"` (default, legacy behavior) changes the current window;
+    /// `"show"` presents the location by reusing a window or opening a split
+    /// while preserving input focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Force a new split instead of reusing an eligible window in `show` mode
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_split: bool,
+    /// Center the target line in the window
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub center: bool,
+}
+
 /// Result of a navigate operation
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -466,6 +501,24 @@ pub struct NavigateResult {
     pub line: u64,
     /// The column number (0-based)
     pub column: u64,
+    /// The buffer that was displayed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_id: Option<u64>,
+    /// The window that shows the target
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+    /// Whether the input focus window was preserved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_preserved: Option<bool>,
+    /// Whether an existing window was reused
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_window: Option<bool>,
+    /// Whether a new window was created
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_window: Option<bool>,
+    /// Whether the target line was centered
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered: Option<bool>,
 }
 
 /// Context a caller expects to still hold before a document operation runs.
@@ -1086,14 +1139,48 @@ where
         position: Position,
         expected: Option<DocumentExpectation>,
     ) -> Result<NavigateResult, NeovimError> {
+        self.navigate_with_options(document, position, expected, NavigateOptions::default())
+            .await
+    }
+
+    async fn navigate_with_options(
+        &self,
+        document: DocumentIdentifier,
+        position: Position,
+        expected: Option<DocumentExpectation>,
+        options: NavigateOptions,
+    ) -> Result<NavigateResult, NeovimError> {
         let context_id = self
             .target()
             .map(|target| preview_text(&target, 48))
             .unwrap_or_else(|| "nvim-client".to_string());
-        let text_document = self.resolve_text_document_identifier(&document).await?;
-        let _text_document_uri = text_document.uri.clone();
-        let _target_line = position.line;
-        let _target_character = position.character;
+        // Navigation must let the target validate missing or unreadable paths
+        // without changing anything visibly, so do not fail path resolution
+        // merely because the file does not exist on disk yet.
+        let text_document = match &document {
+            DocumentIdentifier::BufferId(_) => {
+                self.resolve_text_document_identifier(&document).await?
+            }
+            DocumentIdentifier::AbsolutePath(path) => {
+                match make_text_document_identifier_from_path(path) {
+                    Ok(identifier) => identifier,
+                    Err(_) => TextDocumentIdentifier {
+                        uri: format!("file://{}", path.display()),
+                        version: None,
+                    },
+                }
+            }
+            DocumentIdentifier::ProjectRelativePath(relative) => {
+                let absolute = self.get_project_root().await?.join(relative);
+                match make_text_document_identifier_from_path(&absolute) {
+                    Ok(identifier) => identifier,
+                    Err(_) => TextDocumentIdentifier {
+                        uri: format!("file://{}", absolute.display()),
+                        version: None,
+                    },
+                }
+            }
+        };
 
         let mut params = serde_json::to_value(TextDocumentPositionParams {
             text_document,
@@ -1104,6 +1191,15 @@ where
             && !expected.is_empty()
         {
             params["expected"] = serde_json::to_value(expected).unwrap_or_default();
+        }
+        if let Some(mode) = options.mode.as_deref() {
+            params["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        if options.force_split {
+            params["force_split"] = serde_json::Value::Bool(true);
+        }
+        if options.center {
+            params["center"] = serde_json::Value::Bool(true);
         }
 
         let result = self

@@ -122,6 +122,25 @@ the read-only default and the resource fallback.
    line range, and whether the content is saved or modified. Quote only the
    lines needed for the explanation.
 
+## Present a location without stealing input
+
+`navigate` has two modes. Use the legacy default (`mode: "switch"`) only when
+the user asked to switch to the location. When the user asked to show, reveal
+or discuss a location while continuing to type, pass `mode: "show"` (also
+accepted as `window: "reuse"`); add `center: true` to center the line. `show`
+reuses a code window or opens a split without changing input focus, skips
+floating windows, terminals, help, Quickfix and modified windows, and returns
+`reused_window` or `created_window`, `window_id`, `buffer_id` and
+`focus_preserved`. If the server does not advertise `mode`, report the
+location as line/column text instead of calling legacy navigation and
+stealing focus.
+
+Coordinates are zero-based and columns are UTF-8 byte offsets. Out-of-range
+lines, columns past the line end and columns inside a multibyte character are
+refused before any visible change. Loading a file can run autocmds; the target
+revalidates the expectation and coordinates before committing the display and
+keeps unsaved windows untouched.
+
 ## Unsaved content
 
 - `read` with `buffer_id` returns the current buffer text, including unsaved

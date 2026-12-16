@@ -10,8 +10,8 @@ pub mod selection;
 pub mod integration_tests;
 
 pub use client::{
-    DocumentExpectation, DocumentIdentifier, NeovimClient, NeovimClientTrait, Position,
-    string_or_struct,
+    DocumentExpectation, DocumentIdentifier, NavigateOptions, NeovimClient, NeovimClientTrait,
+    Position, string_or_struct,
 };
 
 pub use discovery::{DiscoveryOptions, discover_instances};
