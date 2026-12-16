@@ -1000,6 +1000,162 @@ async fn sync_with_marks<C: NeovimClientTrait>(
 #[tokio::test]
 #[traced_test]
 #[cfg(any(unix, windows))]
+async fn test_events_lua_subscribe_notify_read_and_cleanup() {
+    use tokio::time::{Duration, timeout};
+
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("events.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+
+    let mut receiver = client.subscribe_events().expect("event receiver");
+    let client_channel = client.channel_id().expect("channel id");
+    let setup = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({
+            "op": "subscribe",
+            "kind": "session",
+            "channel": client_channel
+        }),
+    )
+    .await;
+    assert_eq!(setup["ok"], true, "{setup}");
+    let channel = setup["result"]["channel"].as_u64().unwrap();
+    assert!(channel > 0, "{setup}");
+    assert!(setup["result"]["signature"].as_str().is_some());
+
+    // Move the cursor to trigger a session event, routed separately from the
+    // debug notification queue.
+    client
+        .execute_lua("vim.api.nvim_win_set_cursor(0, { 2, 1 })")
+        .await
+        .unwrap();
+    let event = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("event arrives")
+        .expect("event channel open");
+    assert_eq!(event.name, "nvim_mcp_event");
+    let payload = event.args.first().and_then(|arg| arg.as_str()).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(payload["channel"], channel);
+    assert_eq!(payload["kind"], "session");
+    assert!(payload["signature"].as_str().is_some());
+
+    // Debug notifications were not consumed by subscription routing.
+    let debug_stats = client.execute_lua("return 1").await.unwrap();
+    assert_eq!(debug_stats.as_i64(), Some(1));
+
+    let session = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({ "op": "read", "kind": "session" }),
+    )
+    .await;
+    assert_eq!(session["ok"], true, "{session}");
+    assert_eq!(session["result"]["window"]["cursor"]["line"], 1);
+    assert_eq!(session["result"]["window"]["cursor"]["column"], 1);
+    assert!(
+        session["result"]["buffer"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("events.txt")
+    );
+    let selection = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({ "op": "read", "kind": "selection" }),
+    )
+    .await;
+    assert_eq!(selection["result"]["selection"]["active"], false);
+    assert_eq!(selection["result"]["selection"]["range_known"], false);
+    let buffers = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({ "op": "read", "kind": "buffers" }),
+    )
+    .await;
+    assert!(buffers["result"]["count"].as_u64().unwrap() >= 1);
+    let quickfix = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({ "op": "read", "kind": "quickfix" }),
+    )
+    .await;
+    assert_eq!(quickfix["result"]["empty"], true);
+    let diagnostics = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({ "op": "read", "kind": "diagnostics" }),
+    )
+    .await;
+    assert_eq!(diagnostics["result"]["total"], 0);
+
+    // Poll reports the current signatures for subscribed kinds.
+    client
+        .execute_lua("vim.api.nvim_win_set_cursor(0, { 1, 0 })")
+        .await
+        .unwrap();
+    let polled = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({
+            "op": "poll",
+            "kinds": ["session", "quickfix"],
+            "channel": client_channel
+        }),
+    )
+    .await;
+    assert_eq!(polled["ok"], true, "{polled}");
+    assert!(polled["result"]["signatures"]["session"].as_str().is_some());
+    assert!(
+        polled["result"]["signatures"]["quickfix"]
+            .as_str()
+            .is_some()
+    );
+
+    // Unsubscribe cleans the final kind, augroup and timer on the target.
+    let unsubscribe = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({
+            "op": "unsubscribe",
+            "kind": "session",
+            "channel": client_channel
+        }),
+    )
+    .await;
+    assert_eq!(unsubscribe["ok"], true, "{unsubscribe}");
+    assert_eq!(unsubscribe["result"]["remaining_kinds"], 0);
+    assert_eq!(unsubscribe["result"]["cleaned"], true);
+    let cleaned = client
+        .execute_lua(
+            "local state = package.loaded['nvim_mcp.events_state']; return vim.json.encode({ channels = state and vim.tbl_count(state.channels) or 0 })",
+        )
+        .await
+        .unwrap();
+    let cleaned: serde_json::Value = serde_json::from_str(cleaned.as_str().unwrap()).unwrap();
+    assert_eq!(cleaned["channels"], 0);
+    // Repeated unsubscribe is idempotent.
+    let repeat = execute_lua_envelope(
+        &client,
+        include_str!("lua/events.lua"),
+        serde_json::json!({
+            "op": "unsubscribe",
+            "kind": "session",
+            "channel": client_channel
+        }),
+    )
+    .await;
+    assert_eq!(repeat["ok"], true);
+    assert_eq!(repeat["result"]["remaining_kinds"], 0);
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
 async fn test_review_marks_diff_attribution_shift_budget_and_cleanup() {
     let base = tempfile::tempdir().unwrap();
     let path = base.path().join("marks.txt");

@@ -4,6 +4,7 @@ pub mod debug;
 mod hybrid_router;
 pub(crate) mod lua_tools;
 mod resources;
+pub(crate) mod subscriptions;
 pub(crate) mod tools;
 
 #[cfg(test)]

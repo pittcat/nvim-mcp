@@ -76,6 +76,15 @@ path and project match.
 
 ## Diagnostics and review lists
 
+When the host supports resource subscriptions, `nvim-diagnostics://{connection_id}`
+can be subscribed to for change notifications; re-read it after a notification
+to obtain the updated counts and bounded items. `nvim-session://` and
+`nvim-selection://` are useful alongside it for context. Subscriptions carry
+only the changed URI, are scoped to the session and connection generation, and
+do not survive disconnect or a replaced process. If subscriptions are
+unavailable, call `debug_inspect_lsp` or `get_context` again instead of
+claiming that live updates will arrive.
+
 When the user asks to collect language-server diagnostics or publish review
 findings, first read the live state with `debug_inspect_lsp` and the source
 with `read`. Do not turn a read-only diagnostic question into a publish.

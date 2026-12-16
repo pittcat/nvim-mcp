@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use tokio::{
     io::AsyncWrite,
     net::TcpStream,
-    sync::Mutex,
+    sync::{Mutex, broadcast},
     time::{Duration, timeout},
 };
 use tracing::{debug, info, instrument, warn};
@@ -135,6 +135,49 @@ pub trait NeovimClientTrait: Sync + Send {
             ));
         }
         self.read_document(document, start, end).await
+    }
+
+    /// Subscribe to target-side event notifications routed separately from
+    /// the debug notification tracker. Clients that cannot route events return
+    /// `None`.
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<NeovimEvent>> {
+        None
+    }
+
+    /// RPC channel id assigned by the target, if known.
+    fn channel_id(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Notification emitted by a target-side event subscription channel.
+#[derive(Debug, Clone)]
+pub struct NeovimEvent {
+    pub name: String,
+    pub args: Vec<Value>,
+}
+
+/// Fan-out for target-side event notifications, separate from the debug
+/// notification queue so subscriptions never consume debug trace records.
+#[derive(Clone)]
+pub struct EventTracker {
+    sender: broadcast::Sender<NeovimEvent>,
+}
+
+impl Default for EventTracker {
+    fn default() -> Self {
+        let (sender, _) = broadcast::channel(256);
+        Self { sender }
+    }
+}
+
+impl EventTracker {
+    pub fn emit(&self, name: String, args: Vec<Value>) {
+        let _ = self.sender.send(NeovimEvent { name, args });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<NeovimEvent> {
+        self.sender.subscribe()
     }
 }
 
@@ -297,6 +340,7 @@ impl NotificationTracker {
 pub struct NeovimHandler<T> {
     _marker: std::marker::PhantomData<T>,
     notification_tracker: NotificationTracker,
+    event_tracker: EventTracker,
 }
 
 impl<T> NeovimHandler<T> {
@@ -304,11 +348,16 @@ impl<T> NeovimHandler<T> {
         NeovimHandler {
             _marker: std::marker::PhantomData,
             notification_tracker: NotificationTracker::default(),
+            event_tracker: EventTracker::default(),
         }
     }
 
     pub fn notification_tracker(&self) -> NotificationTracker {
         self.notification_tracker.clone()
+    }
+
+    pub fn event_tracker(&self) -> EventTracker {
+        self.event_tracker.clone()
     }
 }
 
@@ -317,6 +366,7 @@ impl<T> Clone for NeovimHandler<T> {
         NeovimHandler {
             _marker: std::marker::PhantomData,
             notification_tracker: self.notification_tracker.clone(),
+            event_tracker: self.event_tracker.clone(),
         }
     }
 }
@@ -330,6 +380,10 @@ where
 
     async fn handle_notify(&self, name: String, args: Vec<Value>, _neovim: Neovim<T>) {
         info!("handling notification: {name:?}");
+        if name == "nvim_mcp_event" || name.starts_with("nvim_mcp_event:") {
+            self.event_tracker.emit(name, args);
+            return;
+        }
         self.notification_tracker
             .record_notification(name, args)
             .await;
@@ -603,6 +657,8 @@ where
 {
     connection: StdMutex<Option<NeovimConnection<T>>>,
     notification_tracker: StdMutex<Option<NotificationTracker>>,
+    event_tracker: StdMutex<Option<EventTracker>>,
+    channel_id: StdMutex<Option<u64>>,
     disconnected: AtomicBool,
 }
 
@@ -641,6 +697,8 @@ where
             inner: Arc::new(ClientInner {
                 connection: StdMutex::new(None),
                 notification_tracker: StdMutex::new(None),
+                event_tracker: StdMutex::new(None),
+                channel_id: StdMutex::new(None),
                 disconnected: AtomicBool::new(false),
             }),
             config: NeovimClientConfig::default(),
@@ -674,7 +732,13 @@ where
         })
     }
 
-    fn install(&self, connection: NeovimConnection<T>, tracker: NotificationTracker) {
+    fn install(
+        &self,
+        connection: NeovimConnection<T>,
+        tracker: NotificationTracker,
+        event_tracker: EventTracker,
+        channel_id: Option<u64>,
+    ) {
         *self
             .connection
             .lock()
@@ -683,6 +747,14 @@ where
             .notification_tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
+        *self
+            .event_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(event_tracker);
+        *self
+            .channel_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = channel_id;
         self.disconnected.store(false, Ordering::SeqCst);
     }
 }
@@ -749,8 +821,16 @@ impl NeovimClient<Connection> {
         );
         let handler = NeovimHandler::new();
         let notification_tracker = handler.notification_tracker();
+        let event_tracker = handler.event_tracker();
         match create::new_path(path, handler).await {
             Ok((nvim, io_handler)) => {
+                let channel_id = match nvim.get_api_info().await {
+                    Ok(values) => values.first().and_then(|value| match value {
+                        Value::Integer(integer) => integer.as_u64(),
+                        _ => None,
+                    }),
+                    Err(_) => None,
+                };
                 let connection = NeovimConnection::new(
                     nvim,
                     Arc::new(tokio::spawn(async move {
@@ -760,7 +840,8 @@ impl NeovimClient<Connection> {
                     })),
                     path.to_string(),
                 );
-                self.inner.install(connection, notification_tracker);
+                self.inner
+                    .install(connection, notification_tracker, event_tracker, channel_id);
                 debug!("Successfully connected to Neovim at {}", path);
                 info!(
                     context_id = format!("sock:{}", preview_text(path, 48)),
@@ -796,8 +877,16 @@ impl NeovimClient<TcpStream> {
         );
         let handler = NeovimHandler::new();
         let notification_tracker = handler.notification_tracker();
+        let event_tracker = handler.event_tracker();
         match create::new_tcp(address, handler).await {
             Ok((nvim, io_handler)) => {
+                let channel_id = match nvim.get_api_info().await {
+                    Ok(values) => values.first().and_then(|value| match value {
+                        Value::Integer(integer) => integer.as_u64(),
+                        _ => None,
+                    }),
+                    Err(_) => None,
+                };
                 let connection = NeovimConnection::new(
                     nvim,
                     Arc::new(tokio::spawn(async move {
@@ -807,7 +896,8 @@ impl NeovimClient<TcpStream> {
                     })),
                     address.to_string(),
                 );
-                self.inner.install(connection, notification_tracker);
+                self.inner
+                    .install(connection, notification_tracker, event_tracker, channel_id);
                 debug!("Successfully connected to Neovim at {}", address);
                 info!(
                     context_id = format!("tcp:{}", preview_text(address, 48)),
@@ -975,6 +1065,23 @@ impl<T> NeovimClientTrait for NeovimClient<T>
 where
     T: AsyncWrite + Send + 'static,
 {
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<NeovimEvent>> {
+        self.inner
+            .event_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(EventTracker::subscribe)
+    }
+
+    fn channel_id(&self) -> Option<u64> {
+        *self
+            .inner
+            .channel_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn target(&self) -> Option<String> {
         self.inner
             .connection
@@ -1021,6 +1128,18 @@ where
             let tracker = self
                 .inner
                 .notification_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let _event_tracker = self
+                .inner
+                .event_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let _channel_id = self
+                .inner
+                .channel_id
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();

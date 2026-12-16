@@ -47,6 +47,34 @@ identification, the resource fallback and the read-only default.
 6. **Continue or hand off.** Point the user to the specific skill for the next
    step instead of doing unrelated reads here.
 
+## Resources and subscriptions
+
+For a bound connection, read `nvim-session://{connection_id}`,
+`nvim-buffers://{connection_id}`, `nvim-diagnostics://{connection_id}`,
+`nvim-quickfix://{connection_id}` and `nvim-selection://{connection_id}`. When
+the host supports MCP resource subscriptions, subscribe to a URI with
+`resources/subscribe` and stop with `resources/unsubscribe`. Notifications
+contain only the changed URI; re-read the resource to get the new snapshot.
+A subscribe does not emit an initial update, so read once after subscribing.
+Bursts may be coalesced and the latest snapshot is authoritative.
+
+Subscriptions are per session and per connection generation. If a second
+session subscribes to the same instance, the sessions update independently.
+Unsubscribing in one session never affects another. When a connection is
+disconnected or replaced, or an address is reused by a new process, old
+subscriptions stop; do not claim that events continue across a replacement,
+and subscribe again after binding the new generation. Publishing findings
+invalidates Quickfix immediately; other Quickfix changes reach subscribers
+through the periodic version check.
+
+If the host or server does not support subscriptions or returns an error for
+`resources/subscribe`, fall back to reading the resource or using tools such
+as `get_context`, `get_quickfix` and `debug_inspect_lsp`. This skill cannot
+keep a resident listener alive on
+its own and must not claim that updates will arrive without a
+subscription-capable host. All five resources remain readable without
+subscribing.
+
 ## External edit sync (opt-in)
 
 External editor sync is off unless the user registers a hook manually. The

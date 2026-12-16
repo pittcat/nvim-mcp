@@ -19,6 +19,7 @@ use crate::{
         debug::session::DebugSession,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
+        subscriptions::SubscriptionManager,
     },
 };
 
@@ -264,6 +265,8 @@ pub struct NeovimMcpServer {
     auto_recovery: Arc<AutoRecovery>,
     /// Recently removed dead connection IDs, scoped to this registry.
     stale_connections: Arc<DashMap<String, StaleConnection>>,
+    /// Per-session MCP resource subscriptions and their target event tasks.
+    pub(crate) subscriptions: SubscriptionManager,
 }
 
 impl NeovimMcpServer {
@@ -289,6 +292,7 @@ impl NeovimMcpServer {
                 attempts: DashMap::new(),
             }),
             stale_connections: Arc::new(DashMap::new()),
+            subscriptions: SubscriptionManager::new(),
         }
     }
 
@@ -435,6 +439,14 @@ impl NeovimMcpServer {
             .stale_connections
             .get(connection_id)
             .map(|entry| entry.value().generation);
+        if let Some(previous) = self
+            .nvim_clients
+            .get(connection_id)
+            .map(|entry| entry.value().generation)
+        {
+            self.subscriptions
+                .cancel_connection_sync(connection_id, Some(previous));
+        }
         let mut entry = self
             .nvim_clients
             .entry(connection_id.to_string())
@@ -605,9 +617,15 @@ impl NeovimMcpServer {
         connection_id: &str,
         generation: u64,
     ) -> Option<ConnectionRecord> {
-        self.nvim_clients
+        let removed = self
+            .nvim_clients
             .remove_if(connection_id, |_, record| record.generation == generation)
-            .map(|(_, record)| record)
+            .map(|(_, record)| record);
+        if removed.is_some() {
+            self.subscriptions
+                .cancel_connection_sync(connection_id, Some(generation));
+        }
+        removed
     }
 
     /// Detach the traces of a connection in this session. Trace IDs are

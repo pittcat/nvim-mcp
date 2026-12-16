@@ -482,9 +482,9 @@ impl NeovimMcpServer {
         // tearing down the old one, so a failed dial keeps the old connection.
         let connect_lock = self.connect_lock(&path);
         let _guard = connect_lock.lock().await;
-        let old_client = self
+        let old_connection = self
             .connection_snapshot(&connection_id)
-            .map(|snap| snap.client);
+            .map(|snap| (snap.client, snap.generation));
 
         // Dispatch to the path or TCP transport based on the target string.
         let client = connect_target(&path).await?;
@@ -492,7 +492,10 @@ impl NeovimMcpServer {
         self.setup_new_client(&connection_id, client, expected.as_ref(), &ctx)
             .await?;
 
-        if let Some(old_client) = old_client {
+        if let Some((old_client, old_generation)) = old_connection {
+            self.subscriptions
+                .cleanup_connection(&connection_id, Some(old_generation), Some(&old_client))
+                .await;
             self.stop_traces_on_client(&connection_id, old_client.as_ref())
                 .await;
             let _ = old_client.disconnect().await;
@@ -547,9 +550,9 @@ impl NeovimMcpServer {
         // tearing down the old one, so a failed dial keeps the old connection.
         let connect_lock = self.connect_lock(&address);
         let _guard = connect_lock.lock().await;
-        let old_client = self
+        let old_connection = self
             .connection_snapshot(&connection_id)
-            .map(|snap| snap.client);
+            .map(|snap| (snap.client, snap.generation));
 
         let mut client = NeovimClient::default();
         client.connect_tcp(&address).await?;
@@ -557,7 +560,10 @@ impl NeovimMcpServer {
         self.setup_new_client(&connection_id, Arc::new(client), expected.as_ref(), &ctx)
             .await?;
 
-        if let Some(old_client) = old_client {
+        if let Some((old_client, old_generation)) = old_connection {
+            self.subscriptions
+                .cleanup_connection(&connection_id, Some(old_generation), Some(&old_client))
+                .await;
             self.stop_traces_on_client(&connection_id, old_client.as_ref())
                 .await;
             let _ = old_client.disconnect().await;
@@ -633,6 +639,9 @@ impl NeovimMcpServer {
 
         // Remove the connection only if it is still the record we inspected.
         if let Some(record) = self.remove_connection_if(&connection_id, generation) {
+            self.subscriptions
+                .cleanup_connection(&connection_id, Some(generation), Some(&record.client))
+                .await;
             self.clear_recovery_state(&connection_id);
             if let Err(e) = record.client.disconnect().await {
                 return Err(McpError::internal_error(
@@ -839,8 +848,18 @@ impl NeovimMcpServer {
         Parameters(request): Parameters<PublishFindingsRequest>,
     ) -> Result<CallToolResult, McpError> {
         let connection_id = request.connection_id.clone();
+        let target_quickfix = request
+            .target
+            .as_deref()
+            .is_none_or(|target| target == "quickfix");
         let client = self.get_connection_pinned(&connection_id)?.client;
         let result = publish_findings(client.as_ref(), request).await?;
+        if target_quickfix {
+            self.subscriptions.notify_kind(
+                &connection_id,
+                crate::server::subscriptions::ResourceKind::Quickfix,
+            );
+        }
         Ok(CallToolResult::success(vec![Content::json(result)?]))
     }
 
@@ -1163,6 +1182,11 @@ mod tests {
             "nvim-connections://",
             "nvim-tools://",
             "nvim-instances://",
+            "nvim-session://",
+            "nvim-buffers://",
+            "nvim-diagnostics://",
+            "nvim-quickfix://",
+            "nvim-selection://",
             "vim.fn.serverstart()",
             "readonly_query",
             "capability_probe",

@@ -7,6 +7,7 @@ use serde_json::json;
 use tracing::{debug, instrument, warn};
 
 use super::core::NeovimMcpServer;
+use super::subscriptions::{ResourceKind, read_resource as read_subscription_resource};
 use crate::logging::request_context_id;
 
 fn new_resource(uri: &str, name: &str, description: Option<&str>) -> Resource {
@@ -34,6 +35,7 @@ impl ServerHandler for NeovimMcpServer {
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
+                .enable_resources_subscribe()
                 .build(),
             ..Default::default()
         }
@@ -78,6 +80,13 @@ impl ServerHandler for NeovimMcpServer {
                     "List of tools available for connection {connection_id}"
                 )),
             ));
+            for kind in ResourceKind::ALL {
+                resources.push(new_resource(
+                    &kind.uri(&connection_id),
+                    &format!("{} ({connection_id})", kind.as_str()),
+                    Some(kind.description()),
+                ));
+            }
         }
 
         Ok(ListResourcesResult {
@@ -97,6 +106,22 @@ impl ServerHandler for NeovimMcpServer {
         debug!(context_id = %context_id, "Reading resource: {}", uri);
         self.ensure_startup_connections().await;
         self.refresh_auto_connections().await;
+
+        if let Some((kind, connection_id)) = ResourceKind::parse_uri(&uri) {
+            let client = self.get_connection_pinned(&connection_id)?.client;
+            let value = read_subscription_resource(client.as_ref(), kind).await?;
+            return Ok(ReadResourceResult {
+                contents: vec![ResourceContents::text(
+                    serde_json::to_string_pretty(&value).map_err(|e| {
+                        McpError::internal_error(
+                            "Failed to serialize resource snapshot",
+                            Some(json!({"error": e.to_string()})),
+                        )
+                    })?,
+                    uri,
+                )],
+            });
+        }
 
         match uri.as_str() {
             "nvim-connections://" => {
@@ -248,6 +273,52 @@ impl ServerHandler for NeovimMcpServer {
                 Some(json!({"uri": uri})),
             )),
         }
+    }
+
+    #[instrument(skip(self))]
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let context_id = request_context_id(&context, "subscribe");
+        debug!(context_id = %context_id, "Subscribing to resource: {}", request.uri);
+        self.ensure_startup_connections().await;
+        self.refresh_auto_connections().await;
+        let Some((kind, connection_id)) = ResourceKind::parse_uri(&request.uri) else {
+            return Err(McpError::invalid_params(
+                format!("unknown subscribable resource URI: {}", request.uri),
+                Some(json!({ "error_type": "invalid_params" })),
+            ));
+        };
+        let pinned = self.get_connection_pinned(&connection_id)?;
+        self.subscriptions
+            .subscribe(
+                request,
+                context,
+                &connection_id,
+                pinned.generation,
+                pinned.client,
+                kind,
+            )
+            .await
+    }
+
+    #[instrument(skip(self))]
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let context_id = request_context_id(&context, "unsubscribe");
+        debug!(context_id = %context_id, "Unsubscribing from resource: {}", request.uri);
+        let connection = if let Some((_, connection_id)) = ResourceKind::parse_uri(&request.uri) {
+            self.connection_snapshot(&connection_id)
+                .map(|snapshot| (snapshot.generation, snapshot.client))
+        } else {
+            None
+        };
+        self.subscriptions.unsubscribe(request, connection).await
     }
 
     // Override list_tools to use HybridToolRouter
