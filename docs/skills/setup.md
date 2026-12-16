@@ -191,6 +191,73 @@ runs in the project and that the plugin called `setup`, then repeat steps 3
 to 8. Without the plugin, confirm the native socket exists and that the
 server is allowed to read the run directory.
 
+## Optional external edit hooks
+
+External edit sync is disabled by default. Enabling it means registering one
+command hook per client so a successful write event can refresh clean
+buffers in the already-open Neovim instance. The program never edits client
+configuration.
+
+Configure the user's project root explicitly in the command. The hook reads
+the client event from standard input and prints a JSON report; it never takes
+the instance address from the event.
+
+Claude Code (PostToolUse for Edit and Write):
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nvim-mcp hook --project \"$CLAUDE_PROJECT_DIR\""
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex (PostToolUse for apply_patch):
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nvim-mcp hook --project \"$PWD\""
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Use the client's documented hook file for the JSON above and replace the
+project variable with the user's actual project root. Run a clean saved file
+edit and confirm the report contains `"status": "completed"` and a per-file
+`"status": "refreshed"`; an unopened file reports `not_loaded`, a modified
+buffer reports `conflict` and keeps its unsaved text, and ambiguous or missing
+instances are skipped. Hook execution is deadline-bounded (`--timeout-ms`) and
+reports `timeout` without blocking the host. Remove the hook entry to disable
+automatic sync. The manual fallback works without any hook:
+
+```bash
+nvim-mcp open --project "$PWD" src/main.rs
+```
+
+It shows the file with the focus-preserving navigation mode and returns
+non-zero when no unique instance can be selected.
+
 ## 5. Two transport hops
 
 Keep the two hops apart:

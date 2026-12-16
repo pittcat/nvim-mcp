@@ -1294,6 +1294,10 @@ mod tests {
             "include_text",
             "max_lines",
             "max_bytes",
+            "apply_patch",
+            "delete_not_supported",
+            "path_outside_project",
+            "temporary_artifact",
         ]
         .into_iter()
         .collect();

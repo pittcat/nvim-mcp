@@ -970,6 +970,110 @@ async fn test_context_snapshot_is_single_call_live_and_versioned() {
 #[tokio::test]
 #[traced_test]
 #[cfg(any(unix, windows))]
+async fn test_surface_sync_refreshes_clean_and_preserves_conflicts() {
+    let base = tempfile::tempdir().unwrap();
+    let clean = base.path().join("clean.txt");
+    let dirty = base.path().join("dirty.txt");
+    let unopened = base.path().join("unopened.txt");
+    std::fs::write(&clean, "clean-old\n").unwrap();
+    std::fs::write(&dirty, "dirty-old\n").unwrap();
+    std::fs::write(&unopened, "unopened\n").unwrap();
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &clean).await;
+    let clean_quoted = serde_json::to_string(&clean.to_string_lossy()).unwrap();
+    let dirty_quoted = serde_json::to_string(&dirty.to_string_lossy()).unwrap();
+    client
+        .execute_lua(&format!(
+            "vim.fn.bufload(vim.fn.bufadd({dirty_quoted})); vim.api.nvim_buf_set_lines(vim.fn.bufnr({dirty_quoted}), 0, 0, false, {{ 'UNSAVED' }}); vim.o.tabstop = 9"
+        ))
+        .await
+        .unwrap();
+    let before = visible_state(&client).await;
+    // External client changes both files on disk.
+    std::fs::write(&clean, "clean-new\n").unwrap();
+    std::fs::write(&dirty, "dirty-new\n").unwrap();
+
+    let params = serde_json::json!({
+        "op": "sync",
+        "files": [
+            clean.to_string_lossy(),
+            dirty.to_string_lossy(),
+            unopened.to_string_lossy()
+        ]
+    });
+    let raw = client
+        .execute_lua_with_args(
+            include_str!("lua/surface.lua"),
+            vec![rmpv::Value::from(params.to_string())],
+        )
+        .await
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    let results = envelope["result"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["status"], "refreshed");
+    assert_eq!(results[0]["attribution"], "external");
+    assert_eq!(results[0]["modified"], false);
+    assert_eq!(results[1]["status"], "conflict");
+    assert_eq!(results[1]["modified"], true);
+    assert_eq!(results[1]["disk_differs"], true);
+    assert_eq!(results[2]["status"], "not_loaded");
+
+    let clean_lines = client
+        .execute_lua(&format!(
+            "return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr({clean_quoted}), 0, -1, false), '\\n')"
+        ))
+        .await
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(clean_lines, "clean-new");
+    let dirty_lines = client
+        .execute_lua(&format!(
+            "return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr({dirty_quoted}), 0, -1, false), '\\n')"
+        ))
+        .await
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(dirty_lines, "UNSAVED\ndirty-old");
+    let dirty_modified = client
+        .execute_lua(&format!(
+            "return vim.bo[vim.fn.bufnr({dirty_quoted})].modified"
+        ))
+        .await
+        .unwrap()
+        .as_bool()
+        .unwrap();
+    assert!(dirty_modified, "conflict must keep the modified flag");
+    let tabstop = client
+        .execute_lua("return vim.o.tabstop")
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert_eq!(tabstop, 9);
+    let after = visible_state(&client).await;
+    assert_eq!(after["win"], before["win"]);
+    assert_eq!(after["buf"], before["buf"]);
+    assert_eq!(after["cursor"], before["cursor"]);
+    let unopened_quoted = serde_json::to_string(&unopened.to_string_lossy()).unwrap();
+    let unopened_exists = client
+        .execute_lua(&format!("return vim.fn.bufexists({unopened_quoted})"))
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert_eq!(unopened_exists, 0, "unopened files must not be loaded");
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
 async fn test_quickfix_publish_keeps_source_and_focus_unchanged() {
     let base = tempfile::tempdir().unwrap();
     let path = base.path().join("review.txt");

@@ -21,8 +21,13 @@ use tracing::{error, info, warn};
 use nvim_mcp::{
     NeovimMcpServer, SelectionCriteria, SelectionResolution, TargetKind,
     auto_connect_current_project_targets, auto_connect_single_target, buffer_summary,
-    classify_target, http_transport, list_instances, logging::init_logging, monitor::MonitorEvent,
-    monitor::MonitorOptions, monitor::WatchRunner, resolve_instances,
+    classify_target, http_transport, list_instances,
+    logging::init_logging,
+    monitor::MonitorEvent,
+    monitor::MonitorOptions,
+    monitor::WatchRunner,
+    resolve_instances,
+    surface::{HookReport, OpenReport, SkipRecord, SurfaceOptions, handle_hook, open_files},
 };
 use skills::{INSTALL_AFTER_HELP, SETUP_GUIDE, SKILLS_LONG_HELP, TOP_LEVEL_LONG_HELP};
 
@@ -145,6 +150,51 @@ enum Commands {
         #[command(subcommand)]
         command: InstancesCommand,
     },
+    /// Show explicit files in the unique project Neovim instance without stealing focus
+    Open(OpenArgs),
+    /// Synchronize externally edited files after a client hook event on stdin
+    Hook(HookArgs),
+}
+
+#[derive(Args)]
+struct OpenArgs {
+    /// Project root limiting instance discovery
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Explicit instance address instead of project discovery
+    #[arg(long)]
+    target: Option<String>,
+    /// Explicit instance PID instead of project discovery
+    #[arg(long)]
+    pid: Option<u64>,
+    /// Zero-based line to show
+    #[arg(long, default_value_t = 0)]
+    line: u64,
+    /// Zero-based UTF-8 byte column to show
+    #[arg(long, default_value_t = 0)]
+    column: u64,
+    /// Deadline in milliseconds for the whole operation
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+    /// Files to show in the editor
+    #[arg(value_name = "FILE", required = true)]
+    files: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct HookArgs {
+    /// Project root limiting discovery and event paths
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Explicit instance address instead of project discovery
+    #[arg(long)]
+    target: Option<String>,
+    /// Explicit instance PID instead of project discovery
+    #[arg(long)]
+    pid: Option<u64>,
+    /// Deadline in milliseconds; hook output reports timeout instead of blocking
+    #[arg(long, default_value_t = 2000)]
+    timeout_ms: u64,
 }
 
 #[derive(Subcommand)]
@@ -274,6 +324,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Commands::Skills { command } => run_skills(command)?,
             Commands::Setup => print!("{SETUP_GUIDE}"),
             Commands::Instances { command } => run_instances(command).await?,
+            Commands::Open(args) => run_open(args).await?,
+            Commands::Hook(args) => run_hook(args).await?,
         }
         return Ok(());
     }
@@ -338,6 +390,48 @@ fn run_install(args: InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    Ok(())
+}
+
+async fn run_open(args: OpenArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let options = SurfaceOptions {
+        project: args.project,
+        target: args.target,
+        pid: args.pid,
+        timeout: std::time::Duration::from_millis(args.timeout_ms.max(1)),
+    };
+    let report: OpenReport = open_files(&options, &args.files, args.line, args.column).await;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if report.status != "completed" {
+        return Err(format!("open failed: {}", report.status).into());
+    }
+    Ok(())
+}
+
+async fn run_hook(args: HookArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt;
+    let options = SurfaceOptions {
+        project: args.project,
+        target: args.target,
+        pid: args.pid,
+        timeout: std::time::Duration::from_millis(args.timeout_ms.max(1)),
+    };
+    let mut input = String::new();
+    let mut stdin = tokio::io::stdin().take(1024 * 1024 + 1);
+    let report: HookReport = match stdin.read_to_string(&mut input).await {
+        Ok(_) => handle_hook(&options, &input).await,
+        Err(error) => HookReport {
+            status: "skipped".to_string(),
+            client: "unknown".to_string(),
+            skipped: vec![SkipRecord {
+                path: None,
+                reason: "stdin_read_failed".to_string(),
+                detail: Some(error.to_string()),
+            }],
+            ..Default::default()
+        },
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

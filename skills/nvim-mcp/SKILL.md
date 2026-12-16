@@ -47,6 +47,34 @@ identification, the resource fallback and the read-only default.
 6. **Continue or hand off.** Point the user to the specific skill for the next
    step instead of doing unrelated reads here.
 
+## External edit sync (opt-in)
+
+External editor sync is off unless the user registers a hook manually. The
+standalone CLI has two entry points:
+
+- `nvim-mcp hook` reads one client hook event from standard input (Claude Code
+  Edit/Write or Codex `apply_patch` PostToolUse) and refreshes only clean,
+  loaded buffers whose files changed. Unopened files are reported as not
+  loaded and are never added to the editor; modified buffers are reported as
+  conflicts with their text and modified flag preserved; deletes, failed
+  events, unknown formats and ambiguous or missing instances are skipped with
+  a reason. It never uses an event-provided address or cwd to widen discovery;
+  pass the user's project root with `--project` (or an explicit `--target`).
+  Hook execution is deadline-bounded and reports `timeout` instead of blocking
+  the host.
+- `nvim-mcp open FILE...` is the manual fallback: it shows explicit files with
+  the focus-preserving navigation mode in the unique project instance and
+  exits non-zero when the target is missing or ambiguous.
+
+Both commands print a JSON report with per-file results and metadata, never
+patch text or buffer contents. Enabling sync is a user action: editing the
+client's hook configuration is outside this skill. When the user asks how to
+enable or disable it, point to the two client snippets and verification steps
+in the offline setup guide (`nvim-mcp setup`, section "Optional external edit
+hooks"). To disable, remove the hook entry and leave the manual `open` command
+as the fallback. Do not claim that sync is active without a recorded hook
+report.
+
 ## Without the plugin
 
 Modern Neovim exposes a native runtime socket even when the plugin is absent.

@@ -2,6 +2,7 @@ pub mod http_transport;
 pub mod logging;
 mod neovim;
 mod server;
+pub mod surface;
 
 #[cfg(test)]
 pub mod test_utils;
