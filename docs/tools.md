@@ -303,7 +303,8 @@ three classes:
 - **Runs configuration** executes a copy of a configuration in a Neovim
   instance owned by the server: `debug_sandbox`, `debug_reproduce_issue`,
   `debug_check_health`, `debug_profile`, `debug_bisect_plugins`. The working
-  instance is not modified, but the copied configuration runs with the
+  instance is not modified. Authorized live observation/input on a working
+  instance is a separate explicit flow through `debug_ui`, but the copied configuration runs with the
   current user's permissions.
 
 Every answer uses the same envelope:
@@ -464,13 +465,17 @@ markers. Truncated responses never claim to be complete.
 
 - **`debug_sandbox`**: Manage isolated Neovim instances and run steps
   - Parameters: `action` (`plan`, `create`, `list`, `destroy`, `run`,
-    `compare`, `reload`), `experiment_id`, `other_experiment_id`, `mode`
-    (`clean`, `minimal`, `user_config`, `custom`, `bisect`), `config_path`,
-    `plugin_dirs`, `files`, `plugins`, `label`, `confirm_trusted`,
-    `trust_digest`, `steps`,
-    `timeout_ms`, `seed_data_from`, `data_dirs`, `allow_network`,
-    `startup_timeout_ms`, `ttl_ms`, `plugin_source`, `module_prefixes`,
-    `setup`
+    `compare`, `reload`, `observe_terminal`, `capture`, `read_image`,
+    `recover`, `resize`, `input`), `experiment_id`,
+    `other_experiment_id`, `mode` (`clean`, `minimal`, `user_config`,
+    `custom`, `bisect`), `config_path`, `plugin_dirs`, `files`, `plugins`,
+    `label`, `confirm_trusted`, `trust_digest`, `steps`, `timeout_ms`,
+    `seed_data_from`, `data_dirs`, `allow_network`, `startup_timeout_ms`,
+    `ttl_ms`, `plugin_source`, `module_prefixes`, `setup`, `ui_backend`
+    (`temporary` default, `persistent`, `pty`, `kitty`), `rows` (default 24,
+    maximum 200), `cols` (default 80, maximum 500), `terminal` (`pty` or
+    `kitty`; equivalent explicit selection), `image_id`, `control_key`,
+    `keys`, `key_mode`, `idle_ms`, `cursor`, `limit`
   - Returns: the plan with entry points, risks, `trust_digest`,
     `requires_confirmation`, `data_sources`, `network_allowed`,
     `network_boundary`, `isolation_not_guaranteed`, plugin inventory
@@ -544,10 +549,58 @@ markers. Truncated responses never claim to be complete.
       does not prove setup took effect: global load guards may still be set;
       do not bulk-delete user globals — use an explicit setup call or rebuild
       the instance. `setup` is never replayed implicitly.
+    - **UI backends and capabilities**: `ui_backend: "temporary"` keeps the
+      legacy temporary one-shot grid sampling for `screen` and preserves the
+      80x24 default and old call behavior. `persistent` subscribes to redraw
+      before attaching, attaches once at create, keeps an ordered bounded
+      frame history across calls, and only changes size through an explicit
+      resize request; old-size flushes never satisfy a new-size wait. `pty`
+      launches a real TUI in a managed pseudo-terminal (managed isolated XDG
+      and listening socket, no headless flag) and exposes `observe_terminal`,
+      `terminal_input`, `resize`, `capture`, `read_image` and `recover`.
+      `kitty` runs a dedicated Kitty instance with a private control socket
+      and single verified window; native window capture is reported with its
+      source and never falls back to a simulated image. Create returns the
+      actually declared `capabilities`; unsupported capabilities fail before
+      side effects. UI backend, rows, cols and terminal selection are bound
+      into the plan and `trust_digest`.
+    - **Frames, history and waits**: frame references bind the MCP session,
+      experiment, target generation and monotonic sequence. Each history
+      keeps at most 32 frames or 16 MiB (oldest evicted first); current frames
+      over 500x200 or over budget fail explicitly. Queue overflow or an
+      invalid primary-grid delta invalidates the generation and requires
+      reattach plus a fresh baseline; stale or evicted references never
+      silently resolve to the latest frame. Text results use a 256 KiB
+      default budget with fixed-frame pagination (`cursor`, `limit`,
+      `max_bytes`) on a requested `frame_id`. Text waits check every complete
+      frame in order, check the current frame first, and report timeout with
+      the condition and last trusted frame summary; next-refresh allows
+      identical content, changed requires a visible difference after the
+      baseline, and idle resets on every refresh.
+    - **Terminal evidence**: independent actions `observe_terminal`,
+      `terminal_input`, `resize`, `recover` and `capture` access the managed
+      terminal handle outside the run operation lock, so they still work
+      while a run holds the lock and Neovim RPC is blocked. `recover` sends
+      only one explicitly selected control key (`enter`, `ctrl-c`,
+      `ctrl-d`, `escape`, `tab`, ...), never replays earlier input and
+      reports uncertain outcomes without automatic retry. `terminal_input`
+      writes bytes once through the serialized writer and reports
+      `accepted_bytes`, `status: "uncertain"` and `auto_retry: false` on
+      partial writes/EIO. Invalid/zero/oversized dimensions are rejected
+      before allocation or ioctl. `capture` stores a PNG artifact in the
+      owning MCP session; default results carry metadata and `image_id` only.
+      `read_image` is the explicit path that returns MCP image content and
+      only resolves in the owning session, until eviction or experiment
+      destruction. Single images are limited to 8 MiB and 16 million pixels;
+      the session holds at most 32 MiB and evicts oldest images; metadata,
+      errors and default logs never include PNG bytes, absolute paths or
+      screen text. PTY images are deterministic simulated renders with fixed
+      font/cell metrics and report missing glyph coverage instead of
+      accepting tofu; desktop images report a native source.
     - **Steps**: `open` accepts only files inside the experiment's private
       directory. `destroy` asks the instance to quit, kills and reaps it if
-      needed, then removes the private directory. The nvim-mcp plugin does
-      not start its server inside an experiment.
+      needed, then removes the private directory and its session images. The
+      nvim-mcp plugin does not start its server inside an experiment.
 
 - **`debug_run_tests`**: Run a test suite in a separate child process
   - Parameters: `experiment_id`, `runner` (`auto` default, `plenary`,
@@ -580,11 +633,59 @@ markers. Truncated responses never claim to be complete.
     commands (`command`) inside the experiment instance with the current
     user's permissions and side effects; only use steps you trust
 
-- **`debug_check_health`**: Run `:checkhealth` for one component
-  - Parameters: `experiment_id` (or `mode` and `config_path`), `component`,
+- **`debug_ui`**: Authorized observation, waiting, assertions and input on a
+  working Neovim instance
+  - Parameters: `action` (`request`, `attach`, `observe`, `wait`, `diff`,
+    `assert`, `input`, `detach`, `revoke`, `list`), `connection_id` or
+    `target`, `handle_id`, `permissions` (`observe` and/or `input`),
+    `observe`, `input`, `ttl_ms` (default `300000`, no implicit renewal),
+    `approval_timeout_ms`, `keys`, `mode`, `frame_id`, `cursor`, `limit`,
+    `max_bytes`, `condition`, `text`, `since`, `timeout_ms`, `idle_ms`,
+    `base`, `target_frame`, `path`, `op`, `value`, `text`, `line`, `col`,
+    `cursor_row`, `cursor_col`, `float_path`, `float_visible`, `window`,
+    `count`, `relative`, `anchor`, `row`, `width`, `height`, `border`,
+    `message`, `query`
+  - Returns for `request`: the `handle_id`, target connection/generation,
+    permissions, expiry and capabilities; the grant is created only after an
+    explicit local confirmation in the target through the `nvim-mcp.ui` Lua
+    plugin binds one-time challenge, nonce, target PID/servername, MCP
+    session, connection generation and permission set. Caller-supplied
+    approval fields are ignored; ambiguous targets, missing plugin, denied or
+    cancelled prompt, timeout or any mismatched confirmation field return an
+    explicit error and attach nothing. `attach` preserves the target's
+    existing UI size and only opens a dedicated RPC channel and UI; `observe`,
+    `wait`, `diff`, `assert` return frame evidence; `input` requires the
+    explicit input permission, is serialized and rechecked immediately before
+    each send, and never automatically retries an uncertain outcome;
+    `detach` and `revoke` release only this server's own UI and close its
+    dedicated channel while preserving the working process, buffers, window
+    size and original UI. Local plugin revocation, expiry, disconnect or a
+    reconnect that changes the target generation immediately invalidate the
+    handle and wake blocked waits. The working instance's Lua execution
+    boundary is unchanged and this authorization is not a sandbox.
+  - Notes: plugin path `lua/nvim-mcp/ui.lua`; when the target does not have the
+    plugin installed the request is refused with `plugin_missing`. A handle
+    is private to the MCP session that created it.
+
+- **`debug_check_health`**: Run `:checkhealth` for one component or an
+  aggregated health summary
+  - Parameters: `experiment_id` (or legacy `mode` and `config_path`),
+    `component` (legacy single-component branch), `summary` (true selects
+    the summary branch), `components` (non-empty list for summary mode),
     `timeout_ms`
-  - Returns: the report, with `status` `checked`, `component_missing` or
-    `check_failed`
+  - Returns: legacy mode returns the report with `status` `checked`,
+    `component_missing` or `check_failed`. Summary mode requires
+    `experiment_id` and returns `status`/`healthy`/`all_healthy`/`complete`,
+    `summary`, per-component results with `source`, `reason`,
+    `original_status`, `errors`, `warnings`, `report`, truncation counts and
+    diagnostics, startup messages, `plugins.lazy_nvim` status
+    (`not_installed`, `deferred`, `loaded`, `error`), merged diagnostics
+    preserving original severity, source provenance and duplicate `count`,
+    plus warnings/budget. Timeout, collection error, missing component and
+    actual report errors stay distinct; a component failure does not hide
+    another component's results. `component` mixed with `summary` or
+    `components`, an empty summary component list, or a summary without
+    `experiment_id` is rejected before any child process starts.
   - Notes: runs in a separate child process. Passing an experiment requires
     that its confirmed configuration digest still matches the executed
     configuration; otherwise `confirmation_required` asks to create or
@@ -656,14 +757,55 @@ markers. Truncated responses never claim to be complete.
 - `tests`: run the test runner in a separate process (`runner`, `file`,
   `timeout_ms`, `cursor`, `limit`); the result includes counts, failures,
   `report_path`, `page` and timeout/parse flags
-- `screen`: take a main-grid text snapshot (`width` default 80, `height`
-  default 24) from `nvim_ui_attach` `grid_line` events; returns `lines`,
-  `cursor` and grid metadata (floating windows are separate grids and are
-  not composited)
+- `screen`: take a main-grid text snapshot. In default temporary mode,
+  `width` (default 80) and `height` (default 24) attach, wait for a complete
+  `flush` within the step deadline (no fixed sleep), detach on every outcome
+  and report primary redraw/cleanup errors separately. In persistent mode no
+  reattach occurs; optional `width`/`height` perform an explicit UI resize and
+  wait for a complete frame of that size before returning; optional
+  `frame_id` reads a specific retained frame, and `cursor`/`limit`/`max_bytes`
+  page a fixed frame with a 256 KiB default text budget. Returns `frame_id`,
+  `seq`, `generation`, `source`, `lines`, raw/size information, zero-based
+  `cursor`, `mode`, `page.next_cursor` and legacy grid fields. Wide-character
+  continuation cells contribute no space, real spaces are preserved and
+  trailing blanks are trimmed only in the compatibility `lines` view.
+  Non-composited floating windows are reported by `window`/`floats` probes
+  and composed assertions rather than painted into the main grid.
+- `screen_wait`: wait for a screen condition (`condition`: `text_present` /
+  `text_absent` / `next_refresh` / `changed` / `idle`; optional `text`,
+  `since` baseline frame, `timeout_ms`, `idle_ms`). It checks the current
+  frame after arming, then every complete frame in order. Matches return
+  `matched_frame` evidence; timeout returns condition, elapsed time and the
+  last trusted frame summary; dropped frames report `resync_required`;
+  cancellation reports `cancelled`. Empty text is a distinct `empty_text`
+  error. `changed` accepts an explicit pre-action baseline and compares
+  lines/size/cursor/mode; cursor- or mode-only diffs have empty changed lines
+  and report those fields separately.
+- `screen_diff`: compare `base` and optional `target` frame references
+  (`base_frame`/`target_frame` aliases accepted). Readers never advance a
+  shared baseline; stale, evicted, cross-experiment and future references
+  fail distinctly. Returns changed rows with both `before`/`after` sides
+  (`null` for a missing row, `""` for an existing empty row), size/cursor/mode
+  before/after/change flags and `text_changed`.
+- `screen_assert`: compose assertions over a chosen or current frame and
+  current-page float geometry (`frame_id`, `path`, `op`, `value`/`expected`,
+  `text`, `condition`, `line`, `col`, zero-based grid coordinates, `mode`,
+  `cursor_row`/`cursor_col`/`cursor`, `float_path`, `window`, `count`,
+  `relative`, `anchor`, `row`, `width`, `height`, `border`, `query`,
+  `message`). Float probes report actual screen/outer rectangles, borders,
+  relative placement, z-order occlusion and `visible_text`; occluded lower
+  text is not accepted as visible. The probe records frame sequence before
+  and after the Lua probe and retries once if frames changed; a still-unstable
+  observation fails as `inconsistent_observation`. Failures return the step
+  index, frame/window evidence, actual, expected and evidence source, and end
+  the run before later edit steps.
+- `resize`: explicitly resize a persistent UI or managed terminal
+  (`width`/`cols`, `height`/`rows`) and wait for the actual reported size.
 - `query`: run a read-only probe (`probe`, `params`); probes include
   `keymap`, `option`, `autocmd`, `command`, `runtime`, `plugin`, `lsp`,
-  `treesitter`, `highlight`, `messages`, `environment`, `window`,
-  `complete`, `extmarks` and `statusline`
+  `treesitter`, `highlight`, `messages`, `environment`, `window`, `floats`,
+  `complete`, `extmarks` and `statusline`. `floats` returns current-tabpage
+  windows/floats, geometry, visibility and occlusion evidence.
 - `assert`: compare a probe result or a Lua expression (`query` or `lua`,
   `path`, `op`, `value`, `message`)
 

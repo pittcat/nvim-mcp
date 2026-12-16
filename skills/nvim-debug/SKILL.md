@@ -153,3 +153,35 @@ modification marks while review marks stay until cleared by batch.
   them across two editors, and do not attribute a message from one instance
   to another project. When several instances share a project, say which PID
   and `connection_id` produced each finding.
+
+
+## Visible UI faults and evidence
+
+When the symptom is what the screen shows (text reconstruction, floating
+windows, cursor/mode, menu state), collect frame evidence instead of inferring
+from buffer text alone:
+
+1. Prefer an isolated experiment. For a repeated interaction use
+   `debug_sandbox` with `ui_backend: "persistent"`; for a one-off legacy
+   snapshot use the default temporary `screen` step. Read the initial frame,
+   send keys or run the interaction, then use `screen_wait` (`text_present`,
+   `text_absent`, `next_refresh`, `changed`, `idle`) rather than fixed sleeps.
+   Compare frames with `screen_diff` against an explicit baseline and fail
+   with `screen_assert` (which also reports current-page float geometry and
+   z-order occlusion). A timeout reports the condition and the last trusted
+   frame; a stale or evicted frame reference must be reported and rebuilt, not
+   silently replaced.
+2. On the working instance, do not attach a grid UI without authorization.
+   Use `debug_ui` only after the user explicitly approves the exact target and
+   `observe`/`input` scope through the local `nvim-mcp.ui` prompt; detect
+   revocation/expiry/disconnect as authorization failure. Never bypass a
+   refusal with `exec_lua`.
+3. For terminal/font/color faults or when RPC is blocked, use a separate
+   `ui_backend: "pty"` (or dedicated `"kitty"`) experiment: `observe_terminal`
+   and `capture` add independent evidence; `read_image` returns bytes only on
+   explicit request; `recover` sends one selected control key and never
+   replays prior input. Report missing glyphs, unavailable desktop or missing
+   capture permission as unverified instead of accepting blank/box images.
+4. For plugin/config faults use `debug_check_health` summary to distinguish
+   missing installation, not-collected probes, partial failure and real
+   errors; keep startup messages, provenance and duplicate counts.

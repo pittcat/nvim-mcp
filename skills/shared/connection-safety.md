@@ -167,3 +167,40 @@ smallest tail that answers the question and summarize instead of quoting.
 Every result states which instance it came from, which tools or resources were
 used, what was not checked, and how to re-check it. When a tool is missing,
 say what it would have provided and what remains unverified.
+
+
+## Authorized live UI access and terminal evidence
+
+UI automation in an isolated experiment is the default path. Prefer
+`debug_sandbox` with `ui_backend: "persistent"` (or `"temporary"` for the
+legacy one-shot snapshot) and `screen_wait`, `screen_diff` and `screen_assert`
+over fixed sleeps, manual pixel guesses or repeated `exec_lua` polling.
+
+Working-instance observation or input requires a separate explicit
+authorization through `debug_ui`. Ask the user for the exact target,
+permissions (`observe` and/or `input`), and a finite lifetime before calling
+`action: "request"`. The local `nvim-mcp.ui` plugin must be installed on the
+target and must show the consent prompt; never inject, fake or auto-approve it
+in the user's working instance, and never pass caller-supplied approval fields
+to bypass it. A handle is bound to the MCP session, target PID/servername,
+connection generation and expiry; reconnect, revocation or expiry invalidates
+it. Do not attempt to bypass a refused or revoked `debug_ui` authorization by
+using `exec_lua`, `nvim_input` or another arbitrary-code tool against the
+working instance. `input` permission allows arbitrary editor operations,
+including discarding unsaved buffers: warn the user and only use it when
+explicitly granted. `detach`/`revoke` releases only this server's own UI; never
+close the working process or resize/restart the user's instance.
+
+When a task needs independent terminal evidence, create a PTY or dedicated
+Kitty experiment (`ui_backend: "pty"` or `"kitty"`) rather than attaching a
+grid UI to a user terminal. Use `observe_terminal`, `capture`, `read_image`
+and `recover` independently of the run operation lock and Neovim RPC. Never
+replay input whose outcome is unknown (`status: "uncertain"`, `auto_retry:
+false`); observe the terminal first and recover only with an explicit selected
+control key. Native desktop capture must come from the verified dedicated
+window; a missing desktop, missing permission, unverifiable Wayland source or
+failed window identity check is reported as a gap, never replaced with a
+simulated image or a full-screen grab. Report missing glyph coverage instead
+of treating a valid PNG as a visual pass. Image metadata and default logs do
+not contain PNG bytes, absolute paths or screen text; read bytes explicitly
+with `read_image` only in the owning session.

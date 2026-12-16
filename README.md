@@ -9,6 +9,22 @@ connections and access buffer and connection information via structured resource
 Supports both stdio and HTTP server transport modes for different integration
 scenarios.
 
+
+## UI automation and terminal evidence
+
+- Persistent `debug_sandbox` UI frames, condition waits (`screen_wait`), frame
+  diffs (`screen_diff`), composed screen/float assertions (`screen_assert`) and
+  explicit resizes.
+- Authorized live UI access via `debug_ui` with local `nvim-mcp.ui` consent,
+  scoped observe/input permissions, finite TTL, revocation and cleanup that
+  preserves the working instance.
+- Health summaries (`debug_check_health` with `summary: true`) distinguishing
+  missing components, collection failures, partial failure and real errors.
+- Managed PTY and dedicated Kitty terminal experiments with independent
+  observe/input/resize/recover paths, deterministic PTY PNG rendering with
+  glyph coverage reporting, session-scoped native window capture and bounded
+  image artifacts.
+
 ## Features
 
 - **Multi-Connection Support**: Manage multiple concurrent Neovim instances

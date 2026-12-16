@@ -52,3 +52,62 @@ jobs:
         with:
           token: ${{secrets.CODECOV_TOKEN}}
           fail_ci_if_error: github.actor != 'dependabot[bot]'
+
+  terminal-macos:
+    needs:
+      - lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-nix
+      - name: Compile and run PTY/image model tests on macOS
+        run: nix develop . --command cargo test --lib -- --show-output server::debug::terminal server::debug::artifacts neovim::ui
+
+  terminal-linux-pty:
+    needs:
+      - lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-nix
+      - name: Run PTY and image model tests on Linux
+        run: nix develop . --command cargo test --lib -- --show-output server::debug::terminal server::debug::artifacts neovim::ui
+
+  desktop-linux-x11:
+    # Runs on a Linux runner with Xvfb and ImageMagick. Virtual X11 checks
+    # cover window selection and capture mechanics but do not replace the
+    # controlled real desktop acceptance evidence.
+    needs:
+      - lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-nix
+      - name: Install virtual X11 tools
+        run: sudo apt-get update && sudo apt-get install -y xvfb imagemagick x11-apps
+      - name: Run virtual X11 capture checks
+        run: |
+          xvfb-run -a nix develop . --command cargo test --lib -- --show-output server::debug::terminal::capture server::debug::terminal::kitty
+
+  desktop-macos:
+    # Requires a real macOS desktop session and Screen Recording permission.
+    # A missing desktop or permission is reported as a blocked/unverified gate,
+    # never as a green pass.
+    needs:
+      - lint
+    runs-on: [self-hosted, macos, desktop]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run desktop capture acceptance on a real macOS session
+        run: ./scripts/run-test.sh -- --show-output desktop_capture
+
+  desktop-linux-wayland:
+    # Wayland requires a portal selection by a real user; run on a controlled
+    # desktop runner and keep missing portal evidence visible.
+    needs:
+      - lint
+    runs-on: [self-hosted, linux, wayland]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run Wayland/portal window selection acceptance
+        run: ./scripts/run-test.sh -- --show-output desktop_capture

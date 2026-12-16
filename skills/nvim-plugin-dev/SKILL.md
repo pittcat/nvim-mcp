@@ -181,3 +181,34 @@ it; do not substitute tools that do not exist.
 - Screen snapshots cover the main grid only; they are not pixel rendering.
 - Do not claim a fix when the assertion was not run or the experiment could
   not be created.
+
+
+## UI-driven plugin verification
+
+After the baseline tests, verify visible plugin behavior with complete screen
+frames rather than a fixed delay:
+
+1. Create the experiment with `ui_backend: "persistent"` and explicit
+   `cols`/`rows` when the plugin reacts to UI size or popup placement. Read
+   the first `screen` frame, then drive it with `keys`/`lua` steps and wait
+   with `screen_wait` for the target text, a next refresh, a change from a
+   named baseline frame, or an idle period. Use `screen_diff` to report
+   changed rows/size/cursor/mode and `screen_assert` for composed assertions
+   including current-page floating windows (`floats` probe, border/relative
+   geometry, occlusion). A failed assertion reports actual/expected and ends
+   the run before later edits; a stale frame requires a new baseline.
+2. Keep old temporary `screen`, Lua `wait`, snapshots and existing step
+   arguments working; do not make new fields mandatory. Do not attach a UI to
+   the working instance for verification. Only if live diagnosis is explicitly
+   requested should `debug_ui` be used, and only after the user confirms the
+   exact target, permissions and finite TTL through the local `nvim-mcp.ui`
+   prompt. A revoked/expired/disconnected grant stops input immediately; never
+   use `exec_lua` to work around an authorization refusal.
+3. For terminal/font/color behavior or blocked RPC, use a separate PTY or
+   Kitty experiment and the independent `observe_terminal`/`capture`/
+   `recover` actions. Capture evidence is session-scoped; read bytes only with
+   `read_image`; never retry uncertain input automatically and recover only by
+   sending one explicitly selected control key.
+4. Use `debug_check_health` summary to locate plugin loading, messages and
+   real report errors; missing lazy.nvim or deferred loading is not reported
+   as a load failure.

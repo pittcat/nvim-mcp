@@ -119,6 +119,12 @@
                 # Integration tests
                 neovim-unwrapped
                 lua-language-server
+                # Desktop/window capture helpers for virtual X11 checks
+                xorg.xvfb
+                imagemagick
+                # CJK-capable fonts for deterministic PTY rendering checks
+                noto-fonts-cjk-sans
+                dejavu_fonts
 
                 go
                 gopls

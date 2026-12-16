@@ -330,3 +330,28 @@ outside this change, including existing MD013 line-length findings. Their
 unrelated auto-fixes were reverted. The new/changed Markdown documents were
 checked separately with markdownlint-cli2 and MD013 disabled, matching the
 existing documentation convention.
+
+
+## UI automation and terminal verification scenarios (2026-12-16)
+
+The 2026-12-16 Neovim UI/terminal plan defines scenarios E1-E8 and stress
+checks S1-S8 in `docs/plans/2026-12-16-2021-feat-neovim-ui-terminal-plan.md`.
+Automated coverage in this repository currently verifies:
+
+| Scenario family | Evidence |
+| --- | --- |
+| Grid fidelity, spaces, wide/combining text, batched resize/cursor, split scroll, clear/shrink/grow, randomized updates, malformed payloads | `cargo test --lib neovim::ui::grid` (T001-T009) |
+| Complete-frame stream, two flushes per notification, early/delayed first frame, cancellation, overflow resync | `cargo test --lib neovim::ui::stream` (T010-T014, T017 model coverage) |
+| Persistent attachment, single UIEnter attachment, explicit 100x30 resize, Chinese float assertions and geometry, AE1 | `experiment_tests::test_t020_t021_t097...`, `test_t001_t044_t046_ae1...` |
+| Image waits, next refresh, explicit baseline diff, reconstruction, frame errors | `cargo test --lib neovim::ui::history` (T025-T034), `test_t026_t027_t028_t030_t033_t097...` |
+| Live authorization: observe-only denial, input, detach/revoke, reconnection invalidation, preservation of working instance | `experiment_tests::test_t035_t037_t038_t040_t042...` |
+| Float visibility/z-order geometry helper | `observe.lua` `floats` probe, exercised by AE1 integration |
+| Health summary aggregation, missing/deferred lazy, provenance/duplicates, truncation, request validation | `cargo test --lib server::debug::health`, `test_t099_t051_t052...` |
+| Managed PTY model, DSR responses, resize, OSC neutrality, key conversion, write reports, renderer glyph/color/width/missing-font checks, PNG validation, artifact budgets/session isolation | `cargo test --lib server::debug::terminal`, `server::debug::artifacts`; `test_t058_t061_t062_t064_t068_t073_t074_t075...` |
+| Release/tool docs and skills | `scripts/check-skills-package.sh`, `tests/ui_protocol.rs`, `tests/ui_stress.rs` |
+
+Real-plugin/real-Agent acceptance (E1-E8), real Linux X11/Wayland/macOS desktop
+window capture with a live Kitty display, and the long-running stress gates
+(S1-S8) require dedicated desktop/Agent runners and are recorded as unverified
+in `docs/reports/neovim-ui-terminal-verification.md`; simulated-model and
+synthetic tests do not replace them.
