@@ -2229,7 +2229,12 @@ async fn screen_assert_step(
             "actual": actual,
             "expected": expected,
             "source": "observed",
-            "evidence_source": source_kind,
+            "evidence_source": if args.query.is_some() {
+                format!("{source_kind}+query_probe")
+            } else {
+                source_kind
+            },
+            "query_probe": args.query.as_ref().map(|query| query.probe.clone()),
             "observation": {
                 "frame_seq_before": frame_seq_before,
                 "frame_seq_after": frame_seq_after,
@@ -2251,7 +2256,13 @@ async fn screen_assert_step(
                 "actual": observed_actual.borrow().clone(),
                 "expected": args.value.clone().or_else(|| args.text.clone().map(Value::String)).or_else(|| args.mode.clone().map(Value::String)),
                 "source": "observed",
-                "evidence_source": if needs_floats { "frame+float_probe" } else { "frame" },
+                "evidence_source": if needs_floats {
+                    "frame+float_probe"
+                } else if args.query.is_some() {
+                    "frame+query_probe"
+                } else {
+                    "frame"
+                },
                 "reason": reason,
                 "error_type": "screen_assertion_failed",
                 "observation": {
