@@ -447,9 +447,16 @@ impl LiveGrant {
 
     pub fn describe(&self) -> Value {
         let attached = self.attached.load(Ordering::SeqCst);
+        let status = if self.revoked.load(Ordering::SeqCst) {
+            "revoked"
+        } else {
+            "granted"
+        };
         json!({
             "handle_id": self.handle_id,
-            "status": if self.revoked.load(Ordering::SeqCst) { "revoked" } else { "granted" },
+            "handle": self.handle_id,
+            "status": status,
+            "authorization_status": status,
             "permissions": self.permission_names(),
             "target": {
                 "connection_id": self.connection_id,
@@ -1455,6 +1462,10 @@ async fn attach_grant(
             if let Some(map) = data.as_object_mut() {
                 map.insert("attached".to_string(), json!(true));
                 map.insert("size".to_string(), json!({ "cols": cols, "rows": rows }));
+                map.insert("cols".to_string(), json!(cols));
+                map.insert("rows".to_string(), json!(rows));
+                map.insert("width".to_string(), json!(cols));
+                map.insert("height".to_string(), json!(rows));
                 map.insert("frame_id".to_string(), json!(frame.frame_id));
                 map.insert("seq".to_string(), json!(frame.seq));
                 map.insert("source".to_string(), json!("independent grid"));
@@ -2348,6 +2359,7 @@ async fn input_grant(
                     "handle_id": grant.handle_id,
                     "accepted": true,
                     "status": "sent",
+                    "sent": keys,
                     "receipt": receipt,
                     "sent_at": sent_at,
                     "auto_retry": false,
