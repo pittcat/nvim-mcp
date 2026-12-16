@@ -4896,3 +4896,83 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
     service.cancel().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[traced_test]
+async fn test_t045_t046_overlapping_floats_use_window_identity_zorder_and_actual_screen_rect()
+-> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/interactive")],
+            "plugin_source": "link",
+            "ui_backend": "persistent",
+            "cols": 50,
+            "rows": 10,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let opened = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": r#"
+local a_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(a_buf, 0, -1, false, { 'HIDDEN-LOW', 'VISIBLE-LOW' })
+vim.g.win_a = vim.api.nvim_open_win(a_buf, false, { relative = 'editor', anchor = 'NW', row = 1, col = 1, width = 18, height = 2, zindex = 10, style = 'minimal' })
+local b_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(b_buf, 0, -1, false, { 'TOP-FLOAT' })
+vim.g.win_b = vim.api.nvim_open_win(b_buf, false, { relative = 'editor', anchor = 'NW', row = 1, col = 1, width = 18, height = 1, zindex = 20, style = 'minimal' })
+return { a = vim.g.win_a, b = vim.g.win_b }
+"# }
+        ]),
+    )
+    .await?;
+    let returned = &opened["data"]["run"]["steps"][0]["result"]["returned"];
+    let win_a = returned["a"].as_i64().unwrap();
+    let win_b = returned["b"].as_i64().unwrap();
+    let asserted = run(
+        &service,
+        &id,
+        json!([
+            { "type": "screen_assert", "window": win_a, "text": "VISIBLE-LOW" },
+            { "type": "screen_assert", "window": win_a, "condition": "text_present", "text": "HIDDEN-LOW", "value": false },
+            { "type": "screen_assert", "window": win_a, "path": "visible", "op": "eq", "value": true },
+            { "type": "screen_assert", "window": win_a, "path": "occluded_by.0", "op": "eq", "value": win_b },
+            { "type": "screen_assert", "window": win_a, "path": "screen.row", "op": "eq", "value": 1 },
+            { "type": "screen_assert", "window": win_a, "path": "screen.col", "op": "eq", "value": 1 },
+            { "type": "screen_assert", "window": win_b, "text": "TOP-FLOAT" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        asserted["data"]["run"]["completed"],
+        json!(true),
+        "{asserted}"
+    );
+
+    // Fully occluded lower text is not accepted as visible.
+    let hidden = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": format!("vim.api.nvim_win_set_config({win_b}, {{ relative = 'editor', anchor = 'NW', row = 1, col = 1, width = 18, height = 2, zindex = 20 }}); return true") },
+            { "type": "screen_assert", "window": win_a, "condition": "text_present", "text": "VISIBLE-LOW", "value": true }
+        ]),
+    )
+    .await?;
+    assert_eq!(hidden["data"]["run"]["completed"], json!(false), "{hidden}");
+    assert_eq!(hidden["data"]["run"]["failed_index"], json!(1), "{hidden}");
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}

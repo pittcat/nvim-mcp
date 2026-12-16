@@ -164,9 +164,31 @@ local function apply_occlusion(floats)
                 -- keep count of fully hidden lines implicit
             end
         end
+        -- Geometric coverage of the content rectangle: a higher float that
+        -- completely covers this window's rectangle means none of its text
+        -- can be considered visible, even when the buffer has short lines.
+        local covered_rect = 0
+        if all_cells > 0 then
+            for row = target.screen.row, target.screen.end_row do
+                for col = target.screen.col, target.screen.end_col do
+                    local hidden = false
+                    for _, other in ipairs(higher) do
+                        local a = other.screen
+                        if row >= a.row and row <= a.end_row
+                            and col >= a.col and col <= a.end_col then
+                            hidden = true
+                            break
+                        end
+                    end
+                    if hidden then
+                        covered_rect = covered_rect + 1
+                    end
+                end
+            end
+        end
         target.occluded_by = occluded_by
-        target.visible = #higher == 0 or covered_cells < all_cells
-        target.fully_occluded = all_cells > 0 and covered_cells >= all_cells
+        target.visible = #higher == 0 or covered_rect < all_cells
+        target.fully_occluded = all_cells > 0 and covered_rect >= all_cells
         target.visible_lines = visible_lines
         target.visible_text = table.concat(visible_lines, "\n")
         target.source = "observed"
@@ -194,10 +216,14 @@ local function observe_floats()
     local windows = {}
     local floats = {}
     for _, win in ipairs(vim.api.nvim_list_wins()) do
-        local info = window_info(win)
-        table.insert(windows, info)
-        if info.floating then
-            table.insert(floats, info)
+        -- Restrict the observation to the current tabpage explicitly, so a
+        -- same-named float on another tabpage can never be returned.
+        if vim.api.nvim_win_get_tabpage(win) == tabpage then
+            local info = window_info(win)
+            table.insert(windows, info)
+            if info.floating then
+                table.insert(floats, info)
+            end
         end
     end
     apply_occlusion(floats)
