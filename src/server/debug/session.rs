@@ -645,18 +645,22 @@ impl DebugSession {
             .map(|entry| Arc::clone(entry.value()))
             .collect();
         for handle in stale_sandboxes {
-            let had_sandbox = {
-                let inner = handle.inner.lock().await;
-                // A sandbox that is actively running a tool call is not idle;
-                // never reclaim it silently while an edit is in progress.
-                if matches!(
-                    inner.status,
-                    SandboxStatus::Running | SandboxStatus::Starting | SandboxStatus::Closing
-                ) {
-                    false
-                } else {
-                    inner.sandbox.is_some()
+            // Never block the reaper behind an in-progress tool call. A
+            // running operation is left alone until it releases the lock;
+            // a blocked UI wait is woken by destroy/close, not by a second
+            // lock acquisition here.
+            let had_sandbox = match handle.inner.try_lock() {
+                Ok(inner) => {
+                    if matches!(
+                        inner.status,
+                        SandboxStatus::Running | SandboxStatus::Starting | SandboxStatus::Closing
+                    ) {
+                        false
+                    } else {
+                        inner.sandbox.is_some()
+                    }
                 }
+                Err(_) => false,
             };
             if had_sandbox {
                 let cleanup = self.close_sandbox_at(&handle, now).await;
