@@ -897,6 +897,79 @@ async fn test_navigate_stops_when_load_callback_changes_target() {
 #[tokio::test]
 #[traced_test]
 #[cfg(any(unix, windows))]
+async fn test_context_snapshot_is_single_call_live_and_versioned() {
+    use crate::neovim::DocumentExpectation;
+
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("context-live.txt");
+    let original = "disk line\n";
+    std::fs::write(&path, original).unwrap();
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+    client
+        .execute_lua("vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unsaved 中文' })")
+        .await
+        .unwrap();
+
+    // One target-side call returns the versioned snapshot.
+    let params = serde_json::json!({
+        "include_text": true,
+        "max_lines": 1,
+        "max_bytes": 1024
+    });
+    let raw = client
+        .execute_lua_with_args(
+            include_str!("lua/context.lua"),
+            vec![rmpv::Value::from(params.to_string())],
+        )
+        .await
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    let snapshot = &envelope["result"];
+    assert_eq!(snapshot["buffer"]["modified"], true);
+    assert_eq!(snapshot["text"]["included"], true);
+    assert_eq!(snapshot["text"]["text"], "unsaved 中文");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // The returned expected object directly guards a follow-up read.
+    let expected: DocumentExpectation =
+        serde_json::from_value(snapshot["expected"].clone()).unwrap();
+    let content = client
+        .read_document_checked(
+            crate::neovim::DocumentIdentifier::BufferId(snapshot["buffer"]["id"].as_u64().unwrap()),
+            0,
+            -1,
+            Some(expected.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(content, "unsaved 中文");
+
+    // Editing after the snapshot makes the same guard fail clearly.
+    client
+        .execute_lua("vim.api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })")
+        .await
+        .unwrap();
+    let error = client
+        .read_document_checked(
+            crate::neovim::DocumentIdentifier::BufferId(snapshot["buffer"]["id"].as_u64().unwrap()),
+            0,
+            -1,
+            Some(expected),
+        )
+        .await
+        .expect_err("old snapshot version must be rejected");
+    assert!(
+        matches!(&error, crate::neovim::NeovimError::Api(message) if message.starts_with("context_changed:")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
 async fn test_quickfix_publish_keeps_source_and_focus_unchanged() {
     let base = tempfile::tempdir().unwrap();
     let path = base.path().join("review.txt");
@@ -931,8 +1004,7 @@ async fn test_quickfix_publish_keeps_source_and_focus_unchanged() {
         )
         .await
         .unwrap();
-    let published: serde_json::Value =
-        serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    let published: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
     assert_eq!(published["ok"], true, "{published}");
     assert_eq!(published["result"]["size"], 1);
     assert_eq!(published["result"]["opened_window"], false);

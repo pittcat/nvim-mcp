@@ -913,6 +913,280 @@ async fn test_quickfix_tools_read_publish_and_validate_batches()
 
 #[tokio::test]
 #[traced_test]
+async fn test_get_context_snapshot_selection_scope_and_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _guard) = setup_connected_service!();
+    let base = tempfile::tempdir()?;
+    let path = base.path().join("live.txt");
+    std::fs::write(&path, "saved one\nsaved two\n")?;
+    let buffer_id = open_buffer_and_id(&service, &connection_id, &path).await?;
+
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, { '已修改中文', 'second\\tline', 'third' })",
+    )
+    .await?;
+    assert_eq!(std::fs::read_to_string(&path)?, "saved one\nsaved two\n");
+
+    let snapshot = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(snapshot["buffer"]["id"], buffer_id);
+    assert_eq!(snapshot["buffer"]["modified"], true);
+    assert_eq!(snapshot["buffer"]["loaded"], true);
+    assert!(snapshot["version"]["changedtick"].is_i64());
+    assert_eq!(snapshot["selection"]["active"], false);
+    assert_eq!(snapshot["selection"]["range_known"], false);
+    assert!(snapshot["diagnostics"]["counts"].is_object());
+    assert_eq!(snapshot["text"]["included"], false);
+    assert!(snapshot.to_string().len() < 16 * 1024);
+    let expected = snapshot["expected"].clone();
+
+    // The snapshot version is directly usable as the read guard and proves
+    // the content came from the live buffer, not the file on disk.
+    let mut read_args = Map::new();
+    read_args.insert(
+        "connection_id".to_string(),
+        Value::String(connection_id.clone()),
+    );
+    read_args.insert("document".to_string(), json!({ "buffer_id": buffer_id }));
+    read_args.insert("start".to_string(), Value::from(0));
+    read_args.insert("end".to_string(), Value::from(-1));
+    read_args.insert("expected".to_string(), expected.clone());
+    let read_result = service
+        .call_tool(call_tool_req("read", Some(read_args)))
+        .await?;
+    let content = read_result
+        .content
+        .first()
+        .and_then(|item| item.as_text())
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    assert_eq!(content, "已修改中文\nsecond\tline\nthird");
+
+    // A later edit invalidates the old version with context_changed.
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_buf_set_lines(0, 0, 1, false, { '已修改中文!' })",
+    )
+    .await?;
+    let drifted = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "expected": expected }),
+    )
+    .await
+    .expect_err("changedtick drift must be refused");
+    assert_eq!(error_type(&drifted), Some("context_changed"), "{drifted:?}");
+
+    // Bounded text is truncated on a valid UTF-8 boundary and reports why.
+    let bounded = call_json_tool(
+        &service,
+        "get_context",
+        json!({
+            "connection_id": connection_id,
+            "include_text": true,
+            "max_lines": 1,
+            "max_bytes": 4
+        }),
+    )
+    .await?;
+    assert_eq!(bounded["text"]["included"], true);
+    assert_eq!(bounded["text"]["truncated"], true);
+    assert_eq!(bounded["text"]["truncated_lines"], true);
+    assert_eq!(bounded["text"]["truncated_bytes"], true);
+    assert_eq!(bounded["text"]["text"], "已");
+    assert_eq!(bounded["text"]["text"].as_str().unwrap().len(), 3);
+    assert!(
+        !bounded["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains('\u{FFFD}')
+    );
+    assert!(!bounded["warnings"].as_array().unwrap().is_empty());
+
+    let full = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "include_text": true }),
+    )
+    .await?;
+    assert_eq!(full["text"]["truncated"], false);
+    assert!(
+        full["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("second\tline")
+    );
+
+    // Active visual selections: charwise, linewise, blockwise and exit.
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, { '中文', 'abc', '末' }); vim.api.nvim_win_set_cursor(0, { 1, 0 }); vim.cmd('normal! v')",
+    )
+    .await?;
+    let charwise = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "include_text": true }),
+    )
+    .await?;
+    assert_eq!(charwise["selection"]["active"], true);
+    assert_eq!(charwise["selection"]["selection_mode"], "charwise");
+    assert_eq!(charwise["selection"]["start_line"], 0);
+    assert_eq!(charwise["selection"]["start_col"], 0);
+    assert_eq!(charwise["selection"]["end_line"], 1);
+    assert_eq!(charwise["selection"]["end_col"], 3);
+    assert_eq!(charwise["selection"]["columns_known"], true);
+    assert_eq!(charwise["text"]["source"], "selection");
+    assert_eq!(charwise["text"]["text"], "中");
+
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.cmd('normal! \\27'); vim.api.nvim_win_set_cursor(0, { 1, 0 }); vim.cmd('normal! Vj')",
+    )
+    .await?;
+    let linewise = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "include_text": true }),
+    )
+    .await?;
+    assert_eq!(linewise["selection"]["selection_mode"], "linewise");
+    assert_eq!(linewise["selection"]["start_line"], 0);
+    assert_eq!(linewise["selection"]["end_line"], 2);
+    assert_eq!(linewise["selection"]["end_col"], -1);
+    assert_eq!(linewise["text"]["text"], "中文\nabc");
+
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.cmd('normal! \\27'); vim.api.nvim_win_set_cursor(0, { 1, 0 }); vim.cmd('normal! \\22j'); vim.cmd('normal! l')",
+    )
+    .await?;
+    let blockwise = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "include_text": true }),
+    )
+    .await?;
+    assert_eq!(blockwise["selection"]["selection_mode"], "blockwise");
+    assert_eq!(blockwise["selection"]["columns_known"], false);
+    assert_eq!(blockwise["text"]["included"], true);
+    assert_eq!(blockwise["text"]["contiguous"], false);
+    assert!(blockwise["text"].get("text").is_none());
+    assert_eq!(blockwise["text"]["lines"], json!(["中", "ab"]));
+
+    exec_lua_json(&service, &connection_id, "vim.cmd('normal! \\27')").await?;
+    let no_selection = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(no_selection["selection"]["active"], false);
+    assert_eq!(no_selection["selection"]["range_known"], false);
+    assert!(
+        no_selection["selection"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("historical")
+    );
+
+    // Diagnostics summary counts severities without returning the items.
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.diagnostic.set(vim.api.nvim_create_namespace('ctx-test'), 0, { { lnum = 0, col = 0, message = 'err', severity = 1 }, { lnum = 1, col = 0, message = 'warn', severity = 2 } })",
+    )
+    .await?;
+    let with_diags = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(with_diags["diagnostics"]["counts"]["ERROR"], 1);
+    assert_eq!(with_diags["diagnostics"]["counts"]["WARN"], 1);
+    assert_eq!(with_diags["diagnostics"]["total"], 2);
+    assert!(with_diags["diagnostics"].get("items").is_none());
+
+    // Nested semantic scopes come from the attached parser; no parser returns
+    // the basic fields with an explicit unavailable state.
+    let lua_file = base.path().join("scope.lua");
+    std::fs::write(
+        &lua_file,
+        "local function outer()\n  local function inner()\n    local x = 1\n  end\nend\n",
+    )?;
+    let lua_buf = open_buffer_and_id(&service, &connection_id, &lua_file).await?;
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.bo[0].filetype = 'lua'; vim.api.nvim_win_set_cursor(0, { 3, 4 })",
+    )
+    .await?;
+    let scoped = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id, "buffer": lua_buf }),
+    )
+    .await?;
+    if scoped["scope"]["available"] == true {
+        let chain = scoped["scope"]["chain"].as_array().unwrap();
+        assert!(
+            chain
+                .iter()
+                .any(|node| node["type"] == "function_declaration"
+                    && (node["name"] == "inner" || node["name"] == "outer"))
+        );
+        assert!(chain.iter().any(|node| node["type"] == "chunk"));
+    } else {
+        assert!(
+            scoped["scope"]["basis"]
+                .as_str()
+                .unwrap()
+                .contains("parser")
+        );
+        assert_eq!(scoped["buffer"]["id"], lua_buf);
+    }
+
+    let plain_file = base.path().join("plain.noparser");
+    std::fs::write(&plain_file, "plain text\n")?;
+    open_buffer_and_id(&service, &connection_id, &plain_file).await?;
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.bo[0].filetype = 'no_such_ft_for_context'",
+    )
+    .await?;
+    let no_parser = call_json_tool(
+        &service,
+        "get_context",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(no_parser["scope"]["available"], false);
+    assert!(
+        no_parser["scope"]["basis"]
+            .as_str()
+            .unwrap()
+            .contains("parser")
+    );
+    assert_eq!(no_parser["buffer"]["line_count"], 1);
+
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_navigate_tool_show_mode_and_validation_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let (service, connection_id, _guard) = setup_connected_service!();

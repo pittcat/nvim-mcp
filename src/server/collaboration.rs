@@ -5,6 +5,28 @@ use serde_json::{Value as JsonValue, json};
 use crate::neovim::{DocumentExpectation, NeovimClientTrait};
 
 const QUICKFIX_LUA: &str = include_str!("../neovim/lua/quickfix.lua");
+const CONTEXT_LUA: &str = include_str!("../neovim/lua/context.lua");
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct GetContextRequest {
+    /// Unique identifier for the target Neovim instance
+    pub connection_id: String,
+    /// Buffer to snapshot; defaults to the current buffer
+    #[serde(default)]
+    pub buffer: Option<u64>,
+    /// Optional context observed earlier; verified in the same target-side call
+    #[serde(default)]
+    pub expected: Option<DocumentExpectation>,
+    /// Include a bounded live text excerpt (default false)
+    #[serde(default)]
+    pub include_text: Option<bool>,
+    /// Maximum lines when text is included (default 80, maximum 400)
+    #[serde(default)]
+    pub max_lines: Option<u64>,
+    /// Maximum UTF-8 bytes when text is included (default 16384, maximum 65536)
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetQuickfixRequest {
@@ -205,6 +227,81 @@ pub async fn run_quickfix_lua(
             Some(json!({ "error_type": code, "observed": observed })),
         )),
     }
+}
+
+pub async fn run_context_lua(
+    client: &dyn NeovimClientTrait,
+    params: JsonValue,
+) -> Result<JsonValue, McpError> {
+    let result = client
+        .execute_lua_with_args(CONTEXT_LUA, vec![serialize_params(params)?])
+        .await?;
+    let raw = result.as_str().ok_or_else(|| {
+        McpError::internal_error("Invalid context result format".to_string(), None)
+    })?;
+    let envelope: JsonValue = serde_json::from_str(raw).map_err(|error| {
+        McpError::internal_error(format!("Failed to parse context result: {error}"), None)
+    })?;
+    if envelope.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+        return Ok(envelope.get("result").cloned().unwrap_or(JsonValue::Null));
+    }
+    let error = envelope.get("error").cloned().unwrap_or(JsonValue::Null);
+    let code = error
+        .get("code")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("internal_error");
+    let message = error
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("context snapshot failed");
+    let observed = error.get("observed").cloned().unwrap_or(JsonValue::Null);
+    match code {
+        "context_changed" => Err(McpError::invalid_request(
+            format!(
+                "The context changed before the snapshot was taken ({message}); re-read it and choose again"
+            ),
+            Some(json!({
+                "error_type": "context_changed",
+                "suggested_action": "re-read",
+                "observed": observed,
+            })),
+        )),
+        "invalid_buffer" | "invalid_params" => Err(McpError::invalid_params(
+            message.to_string(),
+            Some(json!({ "error_type": code })),
+        )),
+        _ => Err(McpError::internal_error(
+            message.to_string(),
+            Some(json!({ "error_type": code, "observed": observed })),
+        )),
+    }
+}
+
+pub async fn get_context(
+    client: &dyn NeovimClientTrait,
+    request: GetContextRequest,
+) -> Result<JsonValue, McpError> {
+    let mut params = serde_json::Map::new();
+    if let Some(buffer) = request.buffer {
+        params.insert("buffer".to_string(), json!(buffer));
+    }
+    if let Some(expected) = request.expected {
+        params.insert(
+            "expected".to_string(),
+            serde_json::to_value(expected)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?,
+        );
+    }
+    if let Some(include_text) = request.include_text {
+        params.insert("include_text".to_string(), json!(include_text));
+    }
+    if let Some(max_lines) = request.max_lines {
+        params.insert("max_lines".to_string(), json!(max_lines));
+    }
+    if let Some(max_bytes) = request.max_bytes {
+        params.insert("max_bytes".to_string(), json!(max_bytes));
+    }
+    run_context_lua(client, JsonValue::Object(params)).await
 }
 
 pub async fn get_quickfix(

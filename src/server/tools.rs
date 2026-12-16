@@ -12,8 +12,8 @@ use rmcp::{
 use tracing::instrument;
 
 use super::collaboration::{
-    GetLocationListRequest, GetQuickfixRequest, PublishFindingsRequest, get_location_list,
-    get_quickfix, publish_findings,
+    GetContextRequest, GetLocationListRequest, GetQuickfixRequest, PublishFindingsRequest,
+    get_context, get_location_list, get_quickfix, publish_findings,
 };
 use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_all_targets};
 use super::lua_tools;
@@ -774,6 +774,20 @@ impl NeovimMcpServer {
     }
 
     #[tool(
+        description = "Get a versioned single-call snapshot of the current buffer, cursor, active selection, modified state, diagnostics summary and semantic scope chain; returns bounded live text only when include_text is true"
+    )]
+    #[instrument(skip_all)]
+    pub async fn get_context(
+        &self,
+        Parameters(request): Parameters<GetContextRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let connection_id = request.connection_id.clone();
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let result = get_context(client.as_ref(), request).await?;
+        Ok(CallToolResult::success(vec![Content::json(result)?]))
+    }
+
+    #[tool(
         description = "Read the current or a specific Quickfix list with list ID, version, title, current index, pagination and invalid entries; line is zero-based and character is a UTF-8 byte column when unambiguous, while native lnum/col/vcol are preserved"
     )]
     #[instrument(skip_all)]
@@ -1270,6 +1284,16 @@ mod tests {
             "severity",
             "source",
             "title",
+            "selection_mode",
+            "selection.active",
+            "range_known",
+            "truncated_lines",
+            "truncated_bytes",
+            "contiguous",
+            "get_context",
+            "include_text",
+            "max_lines",
+            "max_bytes",
         ]
         .into_iter()
         .collect();

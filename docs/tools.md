@@ -142,6 +142,30 @@ establishment phase:
   and zero-based row/col index
   - Parameters: `connection_id` (string) - Target Neovim connection
 
+### Context snapshot
+
+- **`get_context`**: Get a compact, versioned snapshot from the live editor in one target-side call
+  - Parameters: `connection_id` (string), `buffer` (number, optional),
+    `expected` (object, optional), `include_text` (boolean, optional),
+    `max_lines` (number, optional), `max_bytes` (number, optional)
+  - Returns `buffer` (`id`, `path`, `name`, `filetype`, `modified`,
+    `changedtick`, `line_count`), `version`, `expected` (directly usable as
+    the read/navigate `expected` guard), `cursor` (zero-based line, UTF-8 byte
+    column, window, mode), `selection` (active visual range or an explicit
+    inactive result that never uses historical marks), `diagnostics`
+    (per-severity counts only), `scope` (attached Tree-sitter ancestor chain
+    with node types, names and ranges, or an unavailable state) and `warnings`.
+  - By default no text is returned. `include_text: true` adds a bounded live
+    excerpt (`max_lines` default 80, maximum 400; `max_bytes` default 16384,
+    maximum 65536), truncated on a UTF-8 boundary with flags and warnings. A
+    blockwise selection is returned as separate `lines` with
+    `contiguous: false` instead of fabricated contiguous text. Blocks may
+    omit columns when `columns_known` is false.
+  - `expected` is verified in the same call and a mismatch returns
+    `context_changed` (`suggested_action: "re-read"`). Missing parsers still
+    return the basic fields with `scope.available: false`.
+  - Side effects: none
+
 ### Quickfix and review lists
 
 - **`get_quickfix`**: Read the current or a specific Quickfix list

@@ -11,9 +11,34 @@ appear when the buffer is read by ID.
 Read `references/connection-safety.md` first. It defines instance selection,
 the read-only default and the resource fallback.
 
+## One-call snapshot
+
+When the server exposes `get_context`, prefer it for cursor, selection,
+unsaved-state, scope and diagnostic-summary questions. One call returns a
+versioned snapshot: buffer ID, path, name, modified state and changedtick;
+zero-based cursor line and UTF-8 byte column; the active visual selection;
+per-severity diagnostic counts; the attached Tree-sitter ancestor scope chain;
+and warnings. Pass the returned `expected` object to a later `read` or
+`navigate` call to guard the exact revision you observed.
+
+By default no buffer text is included. Pass `include_text: true` (with
+optional `max_lines` and `max_bytes`) only when the answer needs bounded live
+text; report truncation from `truncated_lines`, `truncated_bytes` and the
+warnings. A blockwise selection has `columns_known: false` and is returned as
+separate `lines` with `contiguous: false`, never as fabricated contiguous
+text. When no visual selection is active, `selection.active` and `range_known`
+are false and the reason states that historical marks are not used. If the
+scope is unavailable, say so; the basic fields are still valid. A missing
+parser is never created by the snapshot.
+
+If `get_context` is unavailable (older server), use the guarded read and
+active-selection Lua fallback below. The snapshot does not return full
+diagnostic items; use the debug/LSP tools for those.
+
 ## Workflow
 
-1. **Identify the instance and buffer.** Call `debug_get_environment` for the
+1. **Identify the instance and buffer.** If `get_context` is available, call
+   it once for a snapshot; otherwise call `debug_get_environment` for the
    connection. It returns the current buffer, window, cursor, mode, working
    directory and the buffer modified state.
 2. **Locate other buffers.** Call `list_buffers` to list open buffers with

@@ -20,6 +20,9 @@ Read `references/connection-safety.md` first.
    user did not name the buffer. Re-run `debug_get_environment` after the
    binding changes; two editors can open the same project, so never carry
    client or diagnostics evidence from one instance to the other.
+   Use `get_context` when you only need the compact versioned diagnostic counts
+   and semantic scope chain in one call; it still leaves full diagnostics and
+   attachment evidence to `debug_inspect_lsp`.
 2. **Inspect the LSP state.** Call `debug_inspect_lsp` with `buffer` (buffer
    ID) and no `log_tail` by default. Read:
    - attached clients and their IDs;
