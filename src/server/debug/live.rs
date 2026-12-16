@@ -151,6 +151,7 @@ pub struct LiveUiRequest {
     /// Authorization handle returned by `request`.
     pub handle_id: Option<String>,
     /// Permissions requested: `observe` and/or `input` (default observe).
+    #[serde(alias = "permission")]
     pub permissions: Option<Vec<LivePermission>>,
     /// Convenience flag for the observe permission.
     pub observe: Option<bool>,
@@ -588,7 +589,11 @@ async fn verify_active(
         ));
     }
     if Instant::now() >= grant.expires_instant {
-        revoke_and_spawn_release(grant, "authorization expired");
+        grant.mark_revoked_with_code("authorization expired", "authorization_expired");
+        let grant_release = Arc::clone(grant);
+        tokio::spawn(async move {
+            let _ = grant_release.release_own_ui().await;
+        });
         return Err(LiveDenied::new(
             "authorization_expired",
             "live authorization expired; request a new grant",
@@ -998,6 +1003,7 @@ async fn request_grant(
         .clamp(1, MAX_LIVE_TTL_MS);
     let approval_timeout_ms = req
         .approval_timeout_ms
+        .or(req.timeout_ms)
         .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS)
         .clamp(1, MAX_APPROVAL_TIMEOUT_MS);
 
