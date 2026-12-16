@@ -2,10 +2,32 @@ use rmcp::{ErrorData as McpError, schemars};
 use rmpv::Value;
 use serde_json::{Value as JsonValue, json};
 
-use crate::neovim::{DocumentExpectation, NeovimClientTrait};
+use crate::neovim::{DocumentExpectation, DocumentIdentifier, NavigateOptions, NeovimClientTrait};
 
 const QUICKFIX_LUA: &str = include_str!("../neovim/lua/quickfix.lua");
 const CONTEXT_LUA: &str = include_str!("../neovim/lua/context.lua");
+const REVIEW_LUA: &str = include_str!("../neovim/lua/review.lua");
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ReviewMarksRequest {
+    /// Unique identifier for the target Neovim instance
+    pub connection_id: String,
+    /// Action: list, next, prev, jump or clear (default list)
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Restrict to one review batch
+    #[serde(default)]
+    pub batch_id: Option<u64>,
+    /// Restrict to one buffer
+    #[serde(default)]
+    pub buffer: Option<u64>,
+    /// Mark ID for action jump
+    #[serde(default)]
+    pub mark_id: Option<u64>,
+    /// Clear every batch when true (action clear)
+    #[serde(default)]
+    pub all: Option<bool>,
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetContextRequest {
@@ -140,6 +162,9 @@ pub struct PublishFindingsRequest {
     /// Source recorded in the list context; defaults to `nvim-mcp`
     #[serde(default)]
     pub source: Option<String>,
+    /// Also create review marks for loaded finding buffers (default false)
+    #[serde(default, alias = "marks")]
+    pub review_marks: Option<bool>,
 }
 
 fn serialize_params(params: JsonValue) -> Result<Value, McpError> {
@@ -227,6 +252,135 @@ pub async fn run_quickfix_lua(
             Some(json!({ "error_type": code, "observed": observed })),
         )),
     }
+}
+
+pub async fn run_review_lua(
+    client: &dyn NeovimClientTrait,
+    params: JsonValue,
+) -> Result<JsonValue, McpError> {
+    let result = client
+        .execute_lua_with_args(REVIEW_LUA, vec![serialize_params(params)?])
+        .await?;
+    let raw = result.as_str().ok_or_else(|| {
+        McpError::internal_error("Invalid review result format".to_string(), None)
+    })?;
+    let envelope: JsonValue = serde_json::from_str(raw).map_err(|error| {
+        McpError::internal_error(format!("Failed to parse review result: {error}"), None)
+    })?;
+    if envelope.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+        return Ok(envelope.get("result").cloned().unwrap_or(JsonValue::Null));
+    }
+    let error = envelope.get("error").cloned().unwrap_or(JsonValue::Null);
+    let code = error
+        .get("code")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("internal_error");
+    let message = error
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("review operation failed");
+    if code == "invalid_params" {
+        Err(McpError::invalid_params(
+            message.to_string(),
+            Some(json!({ "error_type": "invalid_params" })),
+        ))
+    } else {
+        Err(McpError::internal_error(
+            message.to_string(),
+            Some(json!({ "error_type": code })),
+        ))
+    }
+}
+
+pub async fn review_marks(
+    client: &dyn NeovimClientTrait,
+    request: ReviewMarksRequest,
+) -> Result<JsonValue, McpError> {
+    let action = request.action.unwrap_or_else(|| "list".to_string());
+    let mut params = serde_json::Map::new();
+    match action.as_str() {
+        "list" => {
+            params.insert("op".to_string(), json!("list"));
+        }
+        "next" | "prev" => {
+            params.insert("op".to_string(), json!("target"));
+            params.insert("action".to_string(), json!(action));
+        }
+        "jump" => {
+            params.insert("op".to_string(), json!("target"));
+            params.insert("action".to_string(), json!("jump"));
+            if let Some(mark_id) = request.mark_id {
+                params.insert("mark_id".to_string(), json!(mark_id));
+            } else {
+                return Err(McpError::invalid_params(
+                    "review_marks jump requires mark_id",
+                    Some(json!({ "error_type": "invalid_params" })),
+                ));
+            }
+        }
+        "clear" => {
+            params.insert("op".to_string(), json!("clear"));
+            if let Some(all) = request.all {
+                params.insert("all".to_string(), json!(all));
+            }
+        }
+        other => {
+            return Err(McpError::invalid_params(
+                format!(
+                    "unknown review_marks action '{other}'; use list, next, prev, jump or clear"
+                ),
+                Some(json!({ "error_type": "invalid_params" })),
+            ));
+        }
+    }
+    if let Some(batch_id) = request.batch_id {
+        params.insert("batch_id".to_string(), json!(batch_id));
+    }
+    if let Some(buffer) = request.buffer {
+        params.insert("buffer".to_string(), json!(buffer));
+    }
+    let mut result = run_review_lua(client, JsonValue::Object(params)).await?;
+    if matches!(action.as_str(), "next" | "prev" | "jump") {
+        let target = result.get("target").cloned().unwrap_or(JsonValue::Null);
+        if target.is_null() {
+            result["status"] = json!(
+                result
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("no_marks")
+            );
+            result["jumped"] = json!(false);
+        } else {
+            let buffer = target
+                .get("buffer_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| {
+                    McpError::internal_error("review target lacks buffer_id".to_string(), None)
+                })?;
+            let line = target.get("line").and_then(JsonValue::as_u64).unwrap_or(0);
+            let character = target
+                .get("character")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let navigation = client
+                .navigate_with_options(
+                    DocumentIdentifier::BufferId(buffer),
+                    crate::neovim::Position { line, character },
+                    None,
+                    NavigateOptions {
+                        mode: Some("show".to_string()),
+                        force_split: false,
+                        center: true,
+                    },
+                )
+                .await?;
+            result["navigation"] = serde_json::to_value(navigation)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            result["jumped"] = json!(true);
+            result["status"] = json!("jumped");
+        }
+    }
+    Ok(result)
 }
 
 pub async fn run_context_lua(
@@ -351,6 +505,8 @@ pub async fn publish_findings(
     client: &dyn NeovimClientTrait,
     request: PublishFindingsRequest,
 ) -> Result<JsonValue, McpError> {
+    let review_enabled = request.review_marks == Some(true);
+    let mut review_findings: Vec<JsonValue> = Vec::new();
     let mut findings = Vec::with_capacity(request.findings.len());
     for finding in request.findings {
         let nested = finding.document.unwrap_or_default();
@@ -376,11 +532,21 @@ pub async fn publish_findings(
             document.insert("end_character".to_string(), json!(end_character));
         }
         let document = JsonValue::Object(document);
+        let message = finding.message;
+        let severity = finding.severity;
+        if review_enabled {
+            let mut review = document.as_object().cloned().unwrap_or_default();
+            review.insert("message".to_string(), json!(message));
+            if let Some(severity) = &severity {
+                review.insert("severity".to_string(), json!(severity));
+            }
+            review_findings.push(JsonValue::Object(review));
+        }
         let mut entry = json!({
             "document": document,
-            "message": finding.message,
+            "message": message,
         });
-        if let Some(severity) = finding.severity {
+        if let Some(severity) = severity {
             entry["severity"] = json!(severity);
         }
         if let Some(expected) = finding.expected {
@@ -414,5 +580,27 @@ pub async fn publish_findings(
     if let Some(source) = request.source {
         params["source"] = json!(source);
     }
-    run_quickfix_lua(client, params).await
+    let mut result = run_quickfix_lua(client, params).await?;
+    if review_enabled {
+        let review_params = json!({
+            "op": "publish",
+            "findings": review_findings,
+            "source": "findings",
+        });
+        match run_review_lua(client, review_params).await {
+            Ok(review) => {
+                if let Some(batch_id) = review.get("batch_id") {
+                    result["review_batch_id"] = batch_id.clone();
+                }
+                result["review_marks"] = review;
+            }
+            Err(error) => {
+                result["review_marks"] = json!({
+                    "error": error.to_string(),
+                    "status": "error",
+                });
+            }
+        }
+    }
+    Ok(result)
 }

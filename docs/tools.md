@@ -196,7 +196,8 @@ establishment phase:
 - **`publish_findings`**: Publish validated findings as a new list
   - Parameters: `connection_id` (string), `findings` (array), `target`
     (quickfix or location, optional), `window` (number, optional), `title`
-    (string, optional), `source` (string, optional)
+    (string, optional), `source` (string, optional), `review_marks`
+    (boolean, optional)
   - Each finding has `message` and either flattened `path`, `line`,
     `character`, `end_line`, `end_character`, `severity`, `expected`, `nr`,
     `module`, `user_data` or a nested `document` with the same location
@@ -213,7 +214,39 @@ establishment phase:
     previous list remains available through Neovim's native history up to its
     history capacity (`:colder` / `:lolder`), and the result warns about this.
     Location lists and the Quickfix list are independent. Lists are visible
-    to every user of the same Neovim instance.
+    to every user of the same Neovim instance. Passing `review_marks: true`
+    also creates review marks for findings whose buffers are loaded, in a
+    batch whose ID is returned as `review_batch_id` and `review_marks`.
+
+### Review marks
+
+Review marks are opt-in visual extmarks in the dedicated `nvim-mcp-review`
+namespace. They never modify source files or buffer text. Hook marks are
+enabled only with `nvim-mcp hook --marks`; `publish_findings` creates review
+marks only when its `review_marks` option is true. Batches are bounded and
+older batches are evicted to release their indices.
+
+- **`review_marks`**: List, jump to, or clear review marks
+  - Parameters: `connection_id` (string), `action` (list, next, prev, jump or
+    clear; optional, default list), `batch_id` (number, optional), `buffer`
+    (number, optional), `mark_id` (number, optional), `all` (boolean,
+    optional)
+  - `list` returns marks with actual positions (extmark tracking keeps them
+    valid after later line inserts), `kind` (added, changed, deleted or
+    review), `batch_id`, `mark_id`, `buffer_id`, `path`, `line`,
+    `character`, optional `end_line`/`end_character`, severity/message for
+    review marks, and `attribution` (agent or external). Deleted lines use a
+    valid anchor line and record `original_line`.
+  - `next`, `prev` and `jump` select a mark in the current buffer (or
+    `buffer`, filtered by `batch_id`; `jump` requires `mark_id`) and move the
+    cursor using the focus-preserving navigation mode. They return `target`,
+    `navigation` and `jumped`.
+  - `clear` removes one batch when `batch_id` is given, optionally limited to
+    one `buffer`; `all: true` is required to clear every batch. It reports
+    `cleared_marks`, `removed_batches` and `remaining_batches`.
+  - Saving a buffer successfully clears its modification (added/changed/
+    deleted) marks; review marks stay until cleared by batch. A failed save
+    keeps the marks. Buffer wipeout prunes its mark index.
 
 ### Buffer Operations
 

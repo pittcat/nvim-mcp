@@ -1187,6 +1187,164 @@ async fn test_get_context_snapshot_selection_scope_and_limits()
 
 #[tokio::test]
 #[traced_test]
+async fn test_review_marks_tool_publish_jump_clear_and_no_source_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _guard) = setup_connected_service!();
+    let base = tempfile::tempdir()?;
+    let path = base.path().join("review-target.txt");
+    let original = "line0\nline1\nline2\n";
+    std::fs::write(&path, original)?;
+    let buffer_id = open_buffer_and_id(&service, &connection_id, &path).await?;
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_win_set_cursor(0, { 1, 0 })",
+    )
+    .await?;
+
+    let published = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "title": "review",
+            "review_marks": true,
+            "findings": [{
+                "path": path.to_string_lossy(),
+                "line": 1,
+                "character": 1,
+                "message": "review issue",
+                "severity": "error"
+            }]
+        }),
+    )
+    .await?;
+    let batch_id = published["review_batch_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing review batch: {published}"));
+    assert_eq!(published["review_marks"]["created"], 1);
+    assert_eq!(published["review_marks"]["attribution"], "agent");
+    assert_eq!(std::fs::read_to_string(&path)?, original);
+
+    let listed = call_json_tool(
+        &service,
+        "review_marks",
+        json!({ "connection_id": connection_id, "action": "list" }),
+    )
+    .await?;
+    let marks = listed["marks"].as_array().unwrap();
+    assert_eq!(marks.len(), 1, "{listed}");
+    let mark = &marks[0];
+    assert_eq!(mark["kind"], "review");
+    assert_eq!(mark["batch_id"], batch_id);
+    assert_eq!(mark["buffer_id"], buffer_id);
+    assert_eq!(mark["line"], 1);
+    assert_eq!(mark["character"], 1);
+    assert_eq!(mark["severity"], "error");
+    assert_eq!(mark["message"], "review issue");
+    assert_eq!(mark["attribution"], "agent");
+
+    // next/prev/jump use the focus-preserving navigation and move the cursor.
+    let next = call_json_tool(
+        &service,
+        "review_marks",
+        json!({ "connection_id": connection_id, "action": "next" }),
+    )
+    .await?;
+    assert_eq!(next["jumped"], true, "{next}");
+    assert_eq!(next["target"]["line"], 1);
+    assert_eq!(next["navigation"]["focus_preserved"], true);
+    let cursor = exec_lua_json(
+        &service,
+        &connection_id,
+        "return vim.api.nvim_win_get_cursor(0)",
+    )
+    .await?;
+    assert_eq!(cursor["result"][0], 2);
+
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_win_set_cursor(0, { 1, 0 })",
+    )
+    .await?;
+    let prev = call_json_tool(
+        &service,
+        "review_marks",
+        json!({ "connection_id": connection_id, "action": "prev" }),
+    )
+    .await?;
+    assert_eq!(prev["jumped"], true, "{prev}");
+    assert_eq!(prev["target"]["line"], 1);
+    let mark_id = mark["mark_id"].as_u64().unwrap();
+    exec_lua_json(
+        &service,
+        &connection_id,
+        "vim.api.nvim_win_set_cursor(0, { 1, 0 })",
+    )
+    .await?;
+    let jumped = call_json_tool(
+        &service,
+        "review_marks",
+        json!({
+            "connection_id": connection_id,
+            "action": "jump",
+            "mark_id": mark_id
+        }),
+    )
+    .await?;
+    assert_eq!(jumped["jumped"], true, "{jumped}");
+    assert_eq!(jumped["target"]["mark_id"], mark_id);
+
+    // Clear only the requested batch.
+    let cleared = call_json_tool(
+        &service,
+        "review_marks",
+        json!({
+            "connection_id": connection_id,
+            "action": "clear",
+            "batch_id": batch_id
+        }),
+    )
+    .await?;
+    assert_eq!(cleared["cleared_marks"], 1);
+    let after = call_json_tool(
+        &service,
+        "review_marks",
+        json!({ "connection_id": connection_id, "action": "list" }),
+    )
+    .await?;
+    assert_eq!(after["total"], 0);
+    let extmarks = exec_lua_json(
+        &service,
+        &connection_id,
+        "local ns = vim.api.nvim_get_namespaces()['nvim-mcp-review']; return ns and #vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}) or 0",
+    )
+    .await?;
+    assert_eq!(extmarks["result"], 0);
+    assert_eq!(std::fs::read_to_string(&path)?, original);
+    let lines = exec_lua_json(
+        &service,
+        &connection_id,
+        "return vim.api.nvim_buf_get_lines(0, 0, -1, false)",
+    )
+    .await?;
+    assert_eq!(lines["result"], json!(["line0", "line1", "line2"]));
+
+    let invalid_clear = call_json_tool(
+        &service,
+        "review_marks",
+        json!({ "connection_id": connection_id, "action": "clear" }),
+    )
+    .await
+    .expect_err("clear without batch_id or all must fail");
+    assert_eq!(error_type(&invalid_clear), Some("invalid_params"));
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_navigate_tool_show_mode_and_validation_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let (service, connection_id, _guard) = setup_connected_service!();

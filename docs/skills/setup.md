@@ -248,8 +248,13 @@ edit and confirm the report contains `"status": "completed"` and a per-file
 `"status": "refreshed"`; an unopened file reports `not_loaded`, a modified
 buffer reports `conflict` and keeps its unsaved text, and ambiguous or missing
 instances are skipped. Hook execution is deadline-bounded (`--timeout-ms`) and
-reports `timeout` without blocking the host. Remove the hook entry to disable
-automatic sync. The manual fallback works without any hook:
+reports `timeout` without blocking the host. Add `--marks` to the hook command
+only when the user wants review marks for verified diffs; marks are visual
+annotations only, default off, and can be listed, jumped or cleared through
+`review_marks` (`clear` with a batch ID, or `all: true` for full cleanup).
+Saving a buffer clears its modification marks; review findings clear by
+batch. Remove the hook entry to disable automatic sync. The manual fallback
+works without any hook:
 
 ```bash
 nvim-mcp open --project "$PWD" src/main.rs

@@ -967,6 +967,272 @@ async fn test_context_snapshot_is_single_call_live_and_versioned() {
     );
 }
 
+async fn execute_lua_envelope<C: NeovimClientTrait>(
+    client: &C,
+    code: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let raw = client
+        .execute_lua_with_args(code, vec![rmpv::Value::from(params.to_string())])
+        .await
+        .unwrap();
+    serde_json::from_str(raw.as_str().unwrap()).unwrap()
+}
+
+async fn sync_with_marks<C: NeovimClientTrait>(
+    client: &C,
+    files: serde_json::Value,
+) -> serde_json::Value {
+    execute_lua_envelope(
+        client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "__define" }),
+    )
+    .await;
+    execute_lua_envelope(
+        client,
+        include_str!("lua/surface.lua"),
+        serde_json::json!({ "op": "sync", "marks": true, "files": files }),
+    )
+    .await
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_review_marks_diff_attribution_shift_budget_and_cleanup() {
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("marks.txt");
+    std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+    let path_json = serde_json::to_string(&path.to_string_lossy()).unwrap();
+
+    // Changed + added lines, verified agent attribution.
+    std::fs::write(&path, "alpha\nBETA\ngamma\ndelta\n").unwrap();
+    let synced = sync_with_marks(
+        &client,
+        serde_json::json!([{
+            "path": path.to_string_lossy(),
+            "verification": { "kind": "edit", "old": "beta", "new": "BETA" }
+        }]),
+    )
+    .await;
+    assert_eq!(synced["ok"], true, "{synced}");
+    let result = &synced["result"]["results"][0];
+    assert_eq!(result["status"], "refreshed");
+    assert_eq!(result["attribution"], "agent");
+    assert_eq!(result["mark_attribution"], "agent");
+    assert_eq!(result["marks_created"], 2, "{synced}");
+    assert_eq!(result["mark_counts"]["changed"], 1);
+    assert_eq!(result["mark_counts"]["added"], 1);
+    let batch_id = result["mark_batch_id"].as_u64().unwrap();
+
+    let listed = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list" }),
+    )
+    .await;
+    let marks = listed["result"]["marks"].as_array().unwrap();
+    assert_eq!(marks.len(), 2, "{listed}");
+    let kinds: Vec<&str> = marks
+        .iter()
+        .map(|mark| mark["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"changed") && kinds.contains(&"added"),
+        "{kinds:?}"
+    );
+    assert!(marks.iter().all(|mark| mark["batch_id"] == batch_id));
+    assert!(marks.iter().all(|mark| mark["attribution"] == "agent"));
+
+    // Duplicate sync is unchanged and creates no extra marks.
+    let duplicate = sync_with_marks(
+        &client,
+        serde_json::json!([{
+            "path": path.to_string_lossy(),
+            "verification": { "kind": "edit", "old": "beta", "new": "BETA" }
+        }]),
+    )
+    .await;
+    assert_eq!(duplicate["result"]["results"][0]["status"], "unchanged");
+    let after_duplicate = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list" }),
+    )
+    .await;
+    assert_eq!(after_duplicate["result"]["total"], 2);
+
+    // A later edit above the marks shifts their positions while keeping them locatable.
+    client
+        .execute_lua("vim.api.nvim_buf_set_lines(0, 0, 0, false, { 'top' })")
+        .await
+        .unwrap();
+    let shifted = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list" }),
+    )
+    .await;
+    let shifted_marks = shifted["result"]["marks"].as_array().unwrap();
+    let changed = shifted_marks
+        .iter()
+        .find(|mark| mark["kind"] == "changed")
+        .unwrap();
+    let added = shifted_marks
+        .iter()
+        .find(|mark| mark["kind"] == "added")
+        .unwrap();
+    assert_eq!(changed["line"], 2);
+    assert_eq!(added["line"], 4);
+
+    // Path-only changes are attributed to an external change, not the agent.
+    let unverified = base.path().join("unverified.txt");
+    std::fs::write(&unverified, "old\n").unwrap();
+    let unverified_json = serde_json::to_string(&unverified.to_string_lossy()).unwrap();
+    client
+        .execute_lua(&format!("vim.fn.bufload(vim.fn.bufadd({unverified_json}))"))
+        .await
+        .unwrap();
+    std::fs::write(&unverified, "concurrent\n").unwrap();
+    let external = sync_with_marks(
+        &client,
+        serde_json::json!([{
+            "path": unverified.to_string_lossy(),
+            "verification": { "kind": "edit", "old": "old", "new": "agent-value" }
+        }]),
+    )
+    .await;
+    assert_eq!(external["result"]["results"][0]["status"], "refreshed");
+    assert_eq!(external["result"]["results"][0]["attribution"], "external");
+    assert_eq!(
+        external["result"]["results"][0]["mark_attribution"],
+        "external"
+    );
+
+    // Deletion to an empty file anchors a valid deletion mark at line 0.
+    let emptied = base.path().join("emptied.txt");
+    std::fs::write(&emptied, "one\ntwo\n").unwrap();
+    open_scratch_file(&client, &emptied).await;
+    std::fs::write(&emptied, "").unwrap();
+    let deleted = sync_with_marks(
+        &client,
+        serde_json::json!([{ "path": emptied.to_string_lossy() }]),
+    )
+    .await;
+    assert_eq!(deleted["result"]["results"][0]["status"], "refreshed");
+    assert_eq!(deleted["result"]["results"][0]["mark_counts"]["deleted"], 1);
+    assert_eq!(deleted["result"]["results"][0]["attribution"], "external");
+
+    // Review marks from explicit publish remain on save success while
+    // modification marks are cleared; save failure keeps modification marks.
+    let path_buf = client
+        .execute_lua(&format!("return vim.fn.bufnr({path_json})"))
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap() as u64;
+    client
+        .execute_lua(&format!("vim.api.nvim_set_current_buf({path_buf})"))
+        .await
+        .unwrap();
+    let published = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({
+            "op": "publish",
+            "source": "findings",
+            "findings": [{
+                "path": path.to_string_lossy(),
+                "line": 0,
+                "character": 0,
+                "message": "review finding",
+                "severity": "error"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(published["ok"], true, "{published}");
+    let review_batch = published["result"]["batch_id"].as_u64().unwrap();
+    assert_eq!(published["result"]["created"], 1);
+    let failed_save = client
+        .execute_lua(
+            "local ok = pcall(function() vim.cmd('write /nonexistent-dir-for-review/out.txt') end); return vim.json.encode({ ok = ok })",
+        )
+        .await
+        .unwrap();
+    let failed_save: serde_json::Value =
+        serde_json::from_str(failed_save.as_str().unwrap()).unwrap();
+    assert_eq!(failed_save["ok"], false);
+    let before_save = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list", "buffer": path_buf }),
+    )
+    .await;
+    assert!(
+        before_save["result"]["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mark| mark["kind"] == "changed"),
+        "failed save must keep modification marks"
+    );
+    client.execute_lua("vim.cmd.write()").await.unwrap();
+    let after_save = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list", "buffer": path_buf }),
+    )
+    .await;
+    let remaining = after_save["result"]["marks"].as_array().unwrap();
+    assert!(
+        remaining.iter().all(|mark| mark["kind"] == "review"),
+        "save success must clear modification marks only: {remaining:?}"
+    );
+    assert!(
+        remaining
+            .iter()
+            .any(|mark| mark["batch_id"] == review_batch && mark["message"] == "review finding")
+    );
+    let cleared = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "clear", "batch_id": review_batch }),
+    )
+    .await;
+    assert_eq!(cleared["result"]["cleared_marks"], 1);
+    let after_clear = execute_lua_envelope(
+        &client,
+        include_str!("lua/review.lua"),
+        serde_json::json!({ "op": "list", "buffer": path_buf }),
+    )
+    .await;
+    assert_eq!(after_clear["result"]["total"], 0);
+
+    // A large diff over the budget refreshes the buffer but skips marks.
+    let big = base.path().join("big.txt");
+    let old_lines: Vec<String> = (0..600).map(|index| format!("old-{index}")).collect();
+    std::fs::write(&big, old_lines.join("\n") + "\n").unwrap();
+    open_scratch_file(&client, &big).await;
+    let new_lines: Vec<String> = (0..600).map(|index| format!("new-{index}")).collect();
+    std::fs::write(&big, new_lines.join("\n") + "\n").unwrap();
+    let budget = sync_with_marks(
+        &client,
+        serde_json::json!([{ "path": big.to_string_lossy() }]),
+    )
+    .await;
+    assert_eq!(budget["result"]["results"][0]["status"], "refreshed");
+    assert_eq!(
+        budget["result"]["results"][0]["marks_skipped_reason"],
+        "diff_budget_exceeded"
+    );
+    let _ = batch_id;
+}
+
 #[tokio::test]
 #[traced_test]
 #[cfg(any(unix, windows))]

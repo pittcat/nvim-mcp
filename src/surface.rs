@@ -12,6 +12,7 @@ use crate::neovim::{
 };
 
 const SURFACE_LUA: &str = include_str!("./neovim/lua/surface.lua");
+const REVIEW_LUA: &str = include_str!("./neovim/lua/review.lua");
 const DEFAULT_HOOK_TIMEOUT_MS: u64 = 2000;
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -26,6 +27,8 @@ pub struct SurfaceOptions {
     pub pid: Option<u64>,
     /// Upper bound for the whole operation.
     pub timeout: Duration,
+    /// Opt-in review marks for hook-triggered diffs
+    pub marks: bool,
 }
 
 impl Default for SurfaceOptions {
@@ -35,6 +38,7 @@ impl Default for SurfaceOptions {
             target: None,
             pid: None,
             timeout: Duration::from_millis(DEFAULT_HOOK_TIMEOUT_MS),
+            marks: false,
         }
     }
 }
@@ -82,6 +86,16 @@ pub struct SurfaceFileResult {
     pub attribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_differs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_batch_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks_created: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_counts: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_attribution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks_skipped_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -122,6 +136,7 @@ struct HookTarget {
     raw_path: String,
     operation: String,
     previous_raw: Option<String>,
+    verification: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -309,6 +324,8 @@ struct PatchOp {
     kind: String,
     path: String,
     move_to: Option<String>,
+    removed: Vec<String>,
+    added: Vec<String>,
 }
 
 fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
@@ -317,6 +334,9 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
     let mut ops: Vec<PatchOp> = Vec::new();
     for raw_line in command.lines() {
         let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
         if line == "*** Begin Patch" {
             saw_begin = true;
             continue;
@@ -334,6 +354,8 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
                 kind: "add".to_string(),
                 path: path.to_string(),
                 move_to: None,
+                removed: Vec::new(),
+                added: Vec::new(),
             });
             continue;
         }
@@ -346,6 +368,8 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
                 kind: "update".to_string(),
                 path: path.to_string(),
                 move_to: None,
+                removed: Vec::new(),
+                added: Vec::new(),
             });
             continue;
         }
@@ -358,6 +382,8 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
                 kind: "delete".to_string(),
                 path: path.to_string(),
                 move_to: None,
+                removed: Vec::new(),
+                added: Vec::new(),
             });
             continue;
         }
@@ -373,6 +399,19 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
                 return Err("Move to must follow an Update File header".to_string());
             }
             last.move_to = Some(destination.to_string());
+            continue;
+        }
+        if line.starts_with("@@") {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if let Some(last) = ops.last_mut() {
+                last.added.push(added.to_string());
+            }
+        } else if let Some(removed) = line.strip_prefix('-') {
+            if let Some(last) = ops.last_mut() {
+                last.removed.push(removed.to_string());
+            }
         }
     }
     if !saw_begin || !saw_end || ops.is_empty() {
@@ -541,6 +580,34 @@ fn parse_hook_input(input: &str) -> ParsedEvent {
                 "edit"
             }
             .to_string();
+            let verification = if norm_tool == "write" {
+                get_str(tool_input, &["content"]).map(|content| {
+                    Value::Object(
+                        [
+                            ("kind".to_string(), Value::String("write".to_string())),
+                            ("content".to_string(), Value::String(content.to_string())),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )
+                })
+            } else {
+                match (
+                    get_str(tool_input, &["old_string", "oldString"]),
+                    get_str(tool_input, &["new_string", "newString"]),
+                ) {
+                    (Some(old), Some(new)) => Some(Value::Object(
+                        [
+                            ("kind".to_string(), Value::String("edit".to_string())),
+                            ("old".to_string(), Value::String(old.to_string())),
+                            ("new".to_string(), Value::String(new.to_string())),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )),
+                    _ => None,
+                }
+            };
             ParsedEvent {
                 client,
                 event: event_name,
@@ -549,6 +616,7 @@ fn parse_hook_input(input: &str) -> ParsedEvent {
                     raw_path: path,
                     operation,
                     previous_raw: None,
+                    verification,
                 }],
                 skipped: Vec::new(),
                 fatal: None,
@@ -575,14 +643,25 @@ fn parse_hook_input(input: &str) -> ParsedEvent {
                                 raw_path: op.path,
                                 operation: "delete".to_string(),
                                 previous_raw: None,
+                                verification: None,
                             });
                             continue;
                         }
+                        let verification = if op.removed.is_empty() && op.added.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::json!({
+                                "kind": "patch",
+                                "removed": op.removed,
+                                "added": op.added,
+                            }))
+                        };
                         if let Some(move_to) = op.move_to {
                             targets.push(HookTarget {
                                 raw_path: move_to,
                                 operation: "move".to_string(),
                                 previous_raw: Some(op.path),
+                                verification: None,
                             });
                             continue;
                         }
@@ -590,6 +669,7 @@ fn parse_hook_input(input: &str) -> ParsedEvent {
                             raw_path: op.path,
                             operation: op.kind,
                             previous_raw: None,
+                            verification,
                         });
                     }
                     ParsedEvent {
@@ -881,12 +961,22 @@ async fn run_surface_sync(
     client: &dyn NeovimClientTrait,
     files: &[PathBuf],
 ) -> Result<Vec<SurfaceFileResult>, String> {
+    let entries: Vec<Value> = files
+        .iter()
+        .map(|path| Value::String(path.to_string_lossy().into_owned()))
+        .collect();
+    run_surface_sync_with(client, &entries, false).await
+}
+
+async fn run_surface_sync_with(
+    client: &dyn NeovimClientTrait,
+    files: &[Value],
+    marks: bool,
+) -> Result<Vec<SurfaceFileResult>, String> {
     let params = serde_json::json!({
         "op": "sync",
-        "files": files
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect::<Vec<_>>(),
+        "files": files,
+        "marks": marks,
     });
     let result = client
         .execute_lua_with_args(SURFACE_LUA, vec![RmpValue::from(params.to_string())])
@@ -951,6 +1041,7 @@ fn failed_pending(pending: Vec<PendingTarget>, code: &str, detail: &str) -> Vec<
                 path,
                 operation,
                 previous_raw,
+                ..
             } => SurfaceFileResult {
                 path: path.to_string_lossy().into_owned(),
                 status: "skipped".to_string(),
@@ -1001,7 +1092,7 @@ pub async fn handle_hook(options: &SurfaceOptions, input: &str) -> HookReport {
     };
     let mut pending = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut syncable: Vec<(usize, PathBuf)> = Vec::new();
+    let mut syncable: Vec<(usize, PathBuf, Option<Value>)> = Vec::new();
     for target in &parsed.targets {
         let operation = target.operation.clone();
         if operation == "delete" {
@@ -1055,7 +1146,7 @@ pub async fn handle_hook(options: &SurfaceOptions, input: &str) -> HookReport {
                     operation,
                     previous_raw: previous_canonical,
                 });
-                syncable.push((index, path));
+                syncable.push((index, path, target.verification.clone()));
             }
         }
     }
@@ -1069,10 +1160,39 @@ pub async fn handle_hook(options: &SurfaceOptions, input: &str) -> HookReport {
 
     let work = async {
         let (instance, client) = connect_unique_instance(options, &project_root).await?;
-        let files: Vec<PathBuf> = syncable.iter().map(|(_, path)| path.clone()).collect();
-        let synced = run_surface_sync(client.as_ref(), &files)
-            .await
-            .map_err(|error| InstanceFailure::Unavailable { reason: error })?;
+        if options.marks {
+            let define_params = serde_json::json!({ "op": "__define" });
+            let _ = client
+                .execute_lua_with_args(REVIEW_LUA, vec![RmpValue::from(define_params.to_string())])
+                .await
+                .map_err(|error| InstanceFailure::Unavailable {
+                    reason: format!("review mark setup failed: {error}"),
+                })?;
+        }
+        let files: Vec<PathBuf> = syncable.iter().map(|(_, path, _)| path.clone()).collect();
+        let synced = if options.marks {
+            let entries: Vec<Value> = syncable
+                .iter()
+                .map(|(_, path, verification)| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert(
+                        "path".to_string(),
+                        Value::String(path.to_string_lossy().into_owned()),
+                    );
+                    if let Some(verification) = verification {
+                        entry.insert("verification".to_string(), verification.clone());
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            run_surface_sync_with(client.as_ref(), &entries, true)
+                .await
+                .map_err(|error| InstanceFailure::Unavailable { reason: error })?
+        } else {
+            run_surface_sync(client.as_ref(), &files)
+                .await
+                .map_err(|error| InstanceFailure::Unavailable { reason: error })?
+        };
         let _ = client.disconnect().await;
         Ok::<(InstanceRef, Vec<SurfaceFileResult>), InstanceFailure>((instance, synced))
     };
@@ -1090,6 +1210,7 @@ pub async fn handle_hook(options: &SurfaceOptions, input: &str) -> HookReport {
                         path,
                         operation,
                         previous_raw,
+                        ..
                     } => {
                         let mut result = synced_iter.next().unwrap_or_else(|| SurfaceFileResult {
                             path: path.to_string_lossy().into_owned(),

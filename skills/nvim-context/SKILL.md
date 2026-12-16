@@ -166,6 +166,32 @@ refused before any visible change. Loading a file can run autocmds; the target
 revalidates the expectation and coordinates before committing the display and
 keeps unsaved windows untouched.
 
+## Review marks
+
+Review marks are off by default. Enable them only when the user asks: either
+add the `--marks` flag to a hook command or pass `review_marks: true` to
+`publish_findings` for loaded finding buffers. Use the `review_marks` tool to
+inspect them:
+
+- `list` returns actual current positions, so marks stay locatable after later
+  edits insert lines; entries carry `kind` (added, changed, deleted or
+  review), `batch_id`, `mark_id`, `line`, `character`, `end_line`,
+  `end_character`, `severity`, `message` and `attribution`.
+- `next`, `prev` and `jump` move the cursor through marks using the
+  focus-preserving navigation mode. `jump` needs `mark_id`; `next`/`prev` can
+  be filtered with `batch_id` and `buffer`.
+- `clear` takes `batch_id` to remove one batch, optionally scoped to one
+  `buffer`; use `all: true` only to clear every batch as an explicit cleanup.
+  Report how many marks and batches were removed and the remaining count.
+
+Attribution is conservative: hook diffs are marked as agent only when trusted
+old/new or patch content verifies against the before/after text; path-only
+events are external changes, and conflicts, missing baselines or over-budget
+diffs create no misleading marks. Clearly label external marks as external,
+never as agent edits. Saving a buffer removes that buffer's modification
+marks; a failed save keeps them. Review findings clear only by batch, and
+marks never write files or alter buffer text.
+
 ## Unsaved content
 
 - `read` with `buffer_id` returns the current buffer text, including unsaved

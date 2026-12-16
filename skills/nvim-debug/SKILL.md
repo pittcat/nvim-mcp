@@ -108,6 +108,20 @@ capacity, that no window is opened automatically, and that the list is shared
 by everyone using the same instance. Use `get_location_list` for a
 window-specific list instead of assuming independence from Quickfix.
 
+## Review marks
+
+When the user asks where edits or review findings are, or asks to clear
+markers, use `review_marks` with `list`, `next`, `prev`, `jump` or `clear`.
+Marks live in a dedicated namespace and never modify source files or buffer
+text. `publish_findings` creates review marks only when the user explicitly
+requests them by passing `review_marks: true`; hook marks require the opt-in
+`--marks` flag. Clearing accepts `batch_id` (optionally with `buffer`) or
+`all: true` for full cleanup. Report the affected batch, mark count and
+remaining batches. Distinguish agent attribution from external changes:
+path-only hook events, conflicting buffers, missing baselines and over-budget
+diffs must not be reported as agent modifications. Saving a buffer clears its
+modification marks while review marks stay until cleared by batch.
+
 ## Escalation
 
 - Language server attachment, jump, diagnostics or formatter faults: switch to

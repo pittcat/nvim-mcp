@@ -175,6 +175,15 @@ impl Nvim {
     fn current_state(&self) -> Value {
         self.remote("return vim.json.encode({win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf(), cursor = vim.api.nvim_win_get_cursor(0), wins = #vim.api.nvim_tabpage_list_wins(0), tabstop = vim.o.tabstop})")
     }
+
+    fn extmark_count(&self, path: &Path) -> u64 {
+        let path_json = serde_json::to_string(&path.to_string_lossy()).unwrap();
+        self.remote(&format!(
+            "local ns = vim.api.nvim_get_namespaces()['nvim-mcp-review']; if not ns then return vim.json.encode(0) end; local buf = vim.fn.bufnr({path_json}); if buf < 1 then return vim.json.encode(0) end; return vim.json.encode(#vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {{}}))"
+        ))
+        .as_u64()
+        .unwrap()
+    }
 }
 
 impl Drop for Nvim {
@@ -503,6 +512,75 @@ fn ambiguous_missing_and_guarded_events_do_not_touch_other_instances() {
         "timeout must not refresh the unrelated real instance"
     );
     assert_eq!(guarded_nvim.current_state()["tabstop"], 6);
+}
+
+#[test]
+fn hook_marks_are_opt_in_verified_deduplicated_and_budgeted() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project("marks");
+    let file = project.join("marks.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let nvim = sandbox.start_nvim("marks.sock", &project, &[&file]);
+
+    // Default hook run creates no review marks.
+    std::fs::write(&file, "new\n").unwrap();
+    let (_, plain) = sandbox.hook(&project, &[], &claude_event("Edit", &file));
+    assert_eq!(plain["status"], "completed", "{plain}");
+    assert!(plain["results"][0].get("mark_batch_id").is_none());
+    assert_eq!(nvim.extmark_count(&file), 0);
+
+    // Opt-in with matching old/new content attributes the diff to the agent.
+    std::fs::write(&file, "agent-new\n").unwrap();
+    let verified_event = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": file.to_string_lossy(),
+            "old_string": "new",
+            "new_string": "agent-new"
+        },
+        "tool_response": { "success": true }
+    });
+    let (_, verified) = sandbox.hook(&project, &["--marks"], &verified_event);
+    assert_eq!(verified["status"], "completed", "{verified}");
+    let result = &verified["results"][0];
+    assert_eq!(result["status"], "refreshed");
+    assert_eq!(result["attribution"], "agent");
+    assert_eq!(result["mark_attribution"], "agent");
+    assert_eq!(result["marks_created"], 1);
+    assert_eq!(result["mark_counts"]["changed"], 1);
+    assert!(result["mark_batch_id"].as_u64().is_some());
+    assert_eq!(nvim.extmark_count(&file), 1);
+
+    // Duplicate event is unchanged and creates no additional marks.
+    let (_, duplicate) = sandbox.hook(&project, &["--marks"], &verified_event);
+    assert_eq!(duplicate["results"][0]["status"], "unchanged");
+    assert_eq!(nvim.extmark_count(&file), 1);
+
+    // Path-only event (no verifiable old/new content) is external attribution.
+    std::fs::write(&file, "external-change\n").unwrap();
+    let (_, path_only) = sandbox.hook(&project, &["--review-marks"], &claude_event("Edit", &file));
+    let result = &path_only["results"][0];
+    assert_eq!(result["status"], "refreshed");
+    assert_eq!(result["attribution"], "external");
+    assert_eq!(result["mark_attribution"], "external");
+    assert_eq!(result["marks_created"], 1);
+    assert_eq!(nvim.extmark_count(&file), 2);
+
+    // Over-budget diff refreshes the buffer but skips marks.
+    let big = project.join("big.txt");
+    let old_lines: Vec<String> = (0..600).map(|index| format!("old-{index}")).collect();
+    std::fs::write(&big, old_lines.join("\n") + "\n").unwrap();
+    let big_json = serde_json::to_string(&big.to_string_lossy()).unwrap();
+    nvim.remote(&format!("vim.fn.bufload(vim.fn.bufadd({big_json}))"));
+    let new_lines: Vec<String> = (0..600).map(|index| format!("new-{index}")).collect();
+    std::fs::write(&big, new_lines.join("\n") + "\n").unwrap();
+    let (_, budget) = sandbox.hook(&project, &["--marks"], &claude_event("Edit", &big));
+    let result = &budget["results"][0];
+    assert_eq!(result["status"], "refreshed", "{budget}");
+    assert_eq!(result["marks_skipped_reason"], "diff_budget_exceeded");
+    assert_eq!(result["marks_created"], 0);
+    assert_eq!(nvim.extmark_count(&big), 0);
 }
 
 #[test]

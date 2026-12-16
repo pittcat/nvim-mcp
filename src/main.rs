@@ -195,6 +195,9 @@ struct HookArgs {
     /// Deadline in milliseconds; hook output reports timeout instead of blocking
     #[arg(long, default_value_t = 2000)]
     timeout_ms: u64,
+    /// Opt in to review marks for refreshed buffers
+    #[arg(long, alias = "review-marks")]
+    marks: bool,
 }
 
 #[derive(Subcommand)]
@@ -399,6 +402,7 @@ async fn run_open(args: OpenArgs) -> Result<(), Box<dyn std::error::Error>> {
         target: args.target,
         pid: args.pid,
         timeout: std::time::Duration::from_millis(args.timeout_ms.max(1)),
+        marks: false,
     };
     let report: OpenReport = open_files(&options, &args.files, args.line, args.column).await;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -415,6 +419,7 @@ async fn run_hook(args: HookArgs) -> Result<(), Box<dyn std::error::Error>> {
         target: args.target,
         pid: args.pid,
         timeout: std::time::Duration::from_millis(args.timeout_ms.max(1)),
+        marks: args.marks,
     };
     let mut input = String::new();
     let mut stdin = tokio::io::stdin().take(1024 * 1024 + 1);

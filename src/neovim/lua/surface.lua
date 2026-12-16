@@ -148,7 +148,8 @@ local function restore_cursors(buf, saved)
     end
 end
 
-local function sync_file(path)
+local function sync_file(path, options)
+    options = options or {}
     local abs = abspath(path)
     if abs == nil then
         return { path = path, status = "skipped", reason = "missing_path" }
@@ -246,6 +247,19 @@ local function sync_file(path)
     local modified_after = vim.bo[buf].modified
     local refreshed_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     local content_matches = lines_equal(refreshed_lines, disk_lines)
+    local spec = nil
+    if modified_after == false and options.marks == true then
+        local lib = rawget(_G, "__nvim_mcp_review_lib")
+        if lib ~= nil then
+            local attribution = lib.verify_attribution(options.verification, buffer_lines, disk_lines)
+            spec = {
+                buf = buf,
+                old_lines = buffer_lines,
+                new_lines = disk_lines,
+                attribution = attribution,
+            }
+        end
+    end
     return {
         path = abs,
         status = modified_after and "error" or "refreshed",
@@ -257,7 +271,7 @@ local function sync_file(path)
         previous_changedtick = tick_before,
         content_matches_disk = content_matches,
         attribution = "external",
-    }
+    }, spec
 end
 
 if params.op == "sync" then
@@ -269,11 +283,50 @@ if params.op == "sync" then
         return fail("invalid_params", "too many files in one sync request")
     end
     local results = {}
-    for _, path in ipairs(files) do
+    local specs = {}
+    local spec_indices = {}
+    local marks_enabled = params.marks == true
+    for _, item in ipairs(files) do
+        local path = item
+        local verification = nil
+        if type(item) == "table" then
+            path = item.path
+            verification = item.verification
+        end
         if type(path) ~= "string" then
             results[#results + 1] = { status = "skipped", reason = "invalid_path" }
         else
-            results[#results + 1] = sync_file(path)
+            local result, spec = sync_file(path, {
+                marks = marks_enabled,
+                verification = verification,
+            })
+            results[#results + 1] = result
+            if spec ~= nil then
+                specs[#specs + 1] = spec
+                spec_indices[#spec_indices + 1] = #results
+            end
+        end
+    end
+    if marks_enabled and #specs > 0 then
+        local lib = rawget(_G, "__nvim_mcp_review_lib")
+        if lib ~= nil then
+            local mark_results = lib.create_diff_marks_batch(specs, "hook")
+            for index, result_index in ipairs(spec_indices) do
+                local spec = specs[index]
+                local mark_result = mark_results[index]
+                results[result_index].attribution = spec.attribution or "external"
+                if mark_result ~= nil then
+                    results[result_index].mark_batch_id = mark_result.batch_id
+                    results[result_index].marks_created = mark_result.marks_created or 0
+                    results[result_index].mark_counts = mark_result.counts
+                    results[result_index].mark_attribution = mark_result.attribution
+                    results[result_index].marks_skipped_reason = mark_result.skipped_reason
+                end
+            end
+        else
+            for _, result_index in ipairs(spec_indices) do
+                results[result_index].marks_skipped_reason = "review_unavailable"
+            end
         end
     end
     return ok({ results = results })
