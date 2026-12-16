@@ -459,7 +459,7 @@ impl FrameStore {
         };
         let budget = max_bytes
             .unwrap_or(MAX_TEXT_BYTES)
-            .clamp(256, MAX_TEXT_BYTES);
+            .clamp(16, MAX_TEXT_BYTES);
         Ok(frame.page_json(cursor, limit, budget, limit))
     }
 }

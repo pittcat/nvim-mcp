@@ -36,7 +36,6 @@ impl KittyWindowIdentity {
             "pid": self.pid,
             "cols": self.cols,
             "rows": self.rows,
-            "title": self.title,
             "source": "observed",
             "basis": "kitty remote control ls JSON verified against owned instance",
         })
@@ -206,9 +205,22 @@ impl KittySession {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let reason = if stderr.is_empty() { stdout } else { stderr };
+            let socket_text = self.socket.display().to_string();
+            let reason = reason.replace(&socket_text, "<private>");
+            let redacted: Vec<String> = reason
+                .split_whitespace()
+                .map(|token| {
+                    if token.starts_with('/') || token.contains(":\\") {
+                        "<path>".to_string()
+                    } else {
+                        token.to_string()
+                    }
+                })
+                .collect();
             return Err(format!(
-                "kitty remote control {:?} failed: {reason}",
-                args.first().unwrap_or(&"")
+                "kitty remote control {:?} failed: {}",
+                args.first().unwrap_or(&""),
+                redacted.join(" ")
             ));
         }
         Ok(output.stdout)

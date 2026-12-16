@@ -1494,11 +1494,35 @@ impl NeovimMcpServer {
                             "rows": terminal.size().1,
                         }),
                     );
-                    if let Some(cursor) = cursor {
-                        map.insert("cursor".to_string(), json!(cursor));
-                    }
-                    if let Some(limit) = limit {
-                        map.insert("limit".to_string(), json!(limit));
+                    if cursor.is_some() || limit.is_some() {
+                        let all_lines: Vec<String> = map
+                            .get("lines")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let total = all_lines.len();
+                        let start = cursor.unwrap_or(0).min(total);
+                        let page_limit = page_size(limit);
+                        let end = (start + page_limit).min(total);
+                        let page_lines: Vec<String> = all_lines[start..end].to_vec();
+                        map.insert("lines".to_string(), json!(page_lines.clone()));
+                        map.insert("text".to_string(), json!(page_lines.join("\n")));
+                        map.insert(
+                            "page".to_string(),
+                            json!({
+                                "cursor": start,
+                                "limit": page_limit,
+                                "returned": end - start,
+                                "total": total,
+                                "next_cursor": (end < total).then_some(end),
+                            }),
+                        );
                     }
                 }
                 tool_result(envelope(
