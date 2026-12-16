@@ -100,8 +100,11 @@ is replaced while paging, the tool returns `list_changed`; restart from the
 first page and say that the earlier page is stale.
 
 Call `publish_findings` only when the user asks to publish findings to
-Neovim. Validate paths, expected versions and ranges in the batch first; one
-invalid finding rejects the whole batch with no change to the current list.
+Neovim and the tool schema advertises it. If it is missing on an older
+server, output the findings as copyable text instead; do not replace it with
+Lua writes through `exec_lua`. Validate paths, expected versions and ranges in
+the batch first; one invalid finding rejects the whole batch with no change to
+the current list.
 Tell the user that publishing replaces the current Quickfix or location list,
 that the previous list stays in native history subject to Neovim's history
 capacity, that no window is opened automatically, and that the list is shared

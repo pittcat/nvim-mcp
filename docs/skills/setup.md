@@ -263,6 +263,28 @@ nvim-mcp open --project "$PWD" src/main.rs
 It shows the file with the focus-preserving navigation mode and returns
 non-zero when no unique instance can be selected.
 
+## Context, navigation and subscriptions
+
+The bundled skills choose capabilities from the live tool schema and resource
+list:
+
+- `navigate` with `mode: "show"` reuses a code window or opens a split without
+  stealing input focus; older servers report the location as text instead.
+- `get_context` returns a versioned snapshot of buffer, cursor, active
+  selection, diagnostic counts and semantic scope in one call, with optional
+  bounded live text.
+- `get_quickfix`, `get_location_list` and `publish_findings` read and publish
+  review lists; publishing replaces the current list, keeps history and opens
+  no window. If `publish_findings` is unavailable, findings stay copyable
+  text rather than Lua writes.
+- `review_marks` lists, jumps and clears opt-in marks created by
+  `publish_findings` or `nvim-mcp hook --marks`. Saving clears modification
+  marks; review marks clear by batch.
+- `nvim-session://{connection_id}` and the other four per-connection
+  resources are readable on demand and subscribable when the host supports
+  MCP resource subscriptions. Notifications carry only the URI; clients
+  re-read the resource.
+
 ## 5. Two transport hops
 
 Keep the two hops apart:

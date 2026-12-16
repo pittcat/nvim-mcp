@@ -234,11 +234,11 @@ async fn run_subscription_task(
             event = receiver.recv() => {
                 match event {
                     Ok(event) => {
-                        if let Some(signature) = event_matches(&event, channel, kind) {
-                            if signature != latest {
-                                latest = signature;
-                                pending = true;
-                            }
+                        if let Some(signature) = event_matches(&event, channel, kind)
+                            && signature != latest
+                        {
+                            latest = signature;
+                            pending = true;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -251,11 +251,11 @@ async fn run_subscription_task(
                 }
             }
             _ = force.notified() => {
-                if let Some(signature) = poll_signature(&client, kind).await {
-                    if signature != latest {
-                        latest = signature;
-                        pending = true;
-                    }
+                if let Some(signature) = poll_signature(&client, kind).await
+                    && signature != latest
+                {
+                    latest = signature;
+                    pending = true;
                 }
             }
             _ = ticker.tick() => {

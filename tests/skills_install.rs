@@ -419,3 +419,44 @@ fn installed_lua_skills_run_their_preflight_standalone() {
         );
     }
 }
+
+#[test]
+fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
+    for skill in NEW_SKILLS {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("isolated skills");
+        let output = run(
+            &[
+                "skills",
+                "install",
+                skill,
+                "--dir",
+                target.to_str().unwrap(),
+            ],
+            temp.path(),
+        );
+        assert_ok(&output);
+        let skill_dir = target.join(skill);
+        let skill_md = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+        assert!(
+            skill_md.contains("references/connection-safety.md"),
+            "{skill}"
+        );
+        assert!(
+            skill_dir
+                .join("references")
+                .join("connection-safety.md")
+                .is_file(),
+            "{skill} lacks standalone safety reference"
+        );
+        if skill == "nvim-debug" {
+            assert!(skill_dir.join("references").join("symptoms.md").is_file());
+        }
+        let entries: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![skill.to_string()]);
+    }
+}

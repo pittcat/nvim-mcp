@@ -202,7 +202,7 @@ async fn stdio_subscriptions_notify_read_reread_and_cleanup()
             })
             .unwrap_or("");
         let value: Value = serde_json::from_str(text)?;
-        assert_eq!(value["resource_kind"].is_string(), true, "{value}");
+        assert!(value["resource_kind"].is_string(), "{value}");
     }
 
     let selection_uri = format!("nvim-selection://{connection_id}");
@@ -637,16 +637,13 @@ fn spawn_sse_collector(
     let captured = Arc::clone(&body);
     let handle = tokio::spawn(async move {
         let mut stream = response;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(10), stream.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    captured
-                        .lock()
-                        .unwrap()
-                        .push_str(&String::from_utf8_lossy(&chunk));
-                }
-                _ => break,
-            }
+        while let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_secs(10), stream.chunk()).await
+        {
+            captured
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&chunk));
         }
     });
     (body, handle)

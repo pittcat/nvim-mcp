@@ -299,10 +299,8 @@ fn claude_and_codex_events_sync_clean_buffers_and_skip_unsupported_inputs() {
     std::fs::write(&added, "added\n").unwrap();
     std::fs::remove_file(&old_name).unwrap();
     std::fs::remove_file(&deleted).unwrap();
-    let patch = format!(
-        "*** Begin Patch\n*** Update File: x.txt\n@@\n-x-old\n+x-new\n*** Update File: y.txt\n@@\n-y-old\n+y-new\n*** Update File: x.txt\n@@\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-old\n+moved\n*** Add File: added.txt\n+added\n*** Update File: dirty.txt\n@@\n-dirty-old\n+dirty-external\n*** Delete File: deleted.txt\n*** End Patch\n"
-    );
-    let (_, codex) = sandbox.hook(&project, &[], &codex_patch_event(&patch));
+    let patch = "*** Begin Patch\n*** Update File: x.txt\n@@\n-x-old\n+x-new\n*** Update File: y.txt\n@@\n-y-old\n+y-new\n*** Update File: x.txt\n@@\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-old\n+moved\n*** Add File: added.txt\n+added\n*** Update File: dirty.txt\n@@\n-dirty-old\n+dirty-external\n*** Delete File: deleted.txt\n*** End Patch\n";
+    let (_, codex) = sandbox.hook(&project, &[], &codex_patch_event(patch));
     assert_eq!(codex["status"], "completed", "{codex}");
     assert_eq!(codex["client"], "codex");
     assert_eq!(codex["tool"], "apply_patch");
@@ -439,17 +437,16 @@ fn ambiguous_missing_and_guarded_events_do_not_touch_other_instances() {
             .unwrap()
             .contains("outside_project")
     );
-    assert_eq!(
+    assert!(
         result_for(&escaped, &symlink)["detail"]
             .as_str()
             .unwrap()
-            .contains("symlink"),
-        true
+            .contains("symlink")
     );
     assert_eq!(guarded_nvim.buffer_lines(&outside), vec!["outside-old"]);
     assert!(!guarded_nvim.buffer_modified(&outside));
 
-    let traversal = format!("../outside-root/outside.txt");
+    let traversal = "../outside-root/outside.txt";
     let (_, traversal_report) =
         sandbox.hook(&guarded, &[], &claude_event("Edit", Path::new(&traversal)));
     assert_eq!(traversal_report["results"][0]["status"], "skipped");
@@ -592,9 +589,7 @@ fn open_shows_files_without_stealing_focus_and_reports_failures() {
     std::fs::write(&first, "first\n").unwrap();
     std::fs::write(&second, "second-a\nsecond-b\n").unwrap();
     let nvim = sandbox.start_nvim("open.sock", &project, &[&first]);
-    nvim.remote(&format!(
-        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {{'unsaved'}})"
-    ));
+    nvim.remote("vim.api.nvim_buf_set_lines(0, 0, -1, false, {'unsaved'})");
     let before = nvim.current_state();
 
     let output = sandbox.run(

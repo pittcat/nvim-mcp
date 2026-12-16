@@ -18,7 +18,7 @@ const CONNECTION_SAFETY_PATH: &str = "references/connection-safety.md";
 pub const SKILLS: &[Skill] = &[
     Skill {
         name: "nvim-mcp",
-        summary: "Connect to the project Neovim instance and recover stale or empty connections",
+        summary: "Connect to verified Neovim instances, read/subscribe to resources and configure opt-in edit hooks",
         files: &[
             SkillFile {
                 relative_path: "SKILL.md",
@@ -32,7 +32,7 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         name: "nvim-context",
-        summary: "Read the cursor, selection and unsaved buffer content from the editor",
+        summary: "Read live cursor, selection and unsaved context, show locations without stealing focus and manage review marks",
         files: &[
             SkillFile {
                 relative_path: "SKILL.md",
@@ -46,7 +46,7 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         name: "nvim-debug",
-        summary: "Diagnose keys, options, commands, events, plugins, Tree-sitter and highlights",
+        summary: "Diagnose editor behavior, Quickfix lists, review findings and review marks",
         files: &[
             SkillFile {
                 relative_path: "SKILL.md",
@@ -92,7 +92,7 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         name: "nvim-lsp-debug",
-        summary: "Explain LSP attachment, jump, diagnostics and formatter state",
+        summary: "Explain LSP attachment, jump, diagnostics, formatter state and review publication",
         files: &[
             SkillFile {
                 relative_path: "SKILL.md",

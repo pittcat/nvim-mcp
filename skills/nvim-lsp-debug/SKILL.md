@@ -93,6 +93,9 @@ zero-based lines and UTF-8 byte columns, passing `expected` from evidence you
 just read when the answer depends on a specific revision. A version drift
 returns `context_changed`; re-read instead of retrying stale values. An
 invalid item rejects the whole batch and leaves the current list unchanged.
+If an older server does not expose `publish_findings`, return the findings as
+copyable text and report the limitation; never write Lua through `exec_lua`
+to publish lists automatically.
 
 Read an existing list with `get_quickfix` or `get_location_list`, reporting
 native column caveats for virtual columns and text-only entries. Publishing

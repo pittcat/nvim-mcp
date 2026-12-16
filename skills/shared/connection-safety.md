@@ -110,6 +110,38 @@ with the old digest. The digest proves the inputs match the plan; it does not
 prove the user read the plan and does not freeze file contents at a path.
 `data_dirs` are added to the runtimepath in place, not read-only.
 
+## Branch on server and host capabilities
+
+Check the actual tool schema and resource list before using a newer capability.
+Never assume a binary or MCP host matches the skill version.
+
+- **Safe navigation:** call `navigate` with `mode: "show"` (or
+  `window: "reuse"`) only when the schema advertises that parameter. If an
+  older server lacks the safe-window/preserve-focus fields, return the
+  location as line and column text and explain that focus-preserving
+  navigation is unavailable. Do not silently fall back to legacy navigation
+  that steals input focus.
+- **Compact context:** use `get_context` when it is available; otherwise use
+  `debug_get_environment`, `list_buffers`, guarded `read` and the active
+  selection Lua snippet from `nvim-context`. Never use historical `'<`/`'>`
+  marks as an active selection.
+- **Review lists:** use `publish_findings` only when the schema advertises
+  it and the user asks to publish. If publishing is unavailable, output the
+  findings as copyable text in the conversation; do not write Lua through
+  `exec_lua` to modify Quickfix or location lists as an automatic fallback.
+- **Review marks:** use `review_marks` or `--marks` only when the user opts
+  in. If the capability is missing, report positions and diffs as text and do
+  not create substitute marks by modifying buffer text.
+- **Subscriptions:** subscribe only when the host supports MCP resource
+  subscriptions and the server lists the per-connection resources. Without
+  subscription support, read resources or call tools on demand; never claim
+  that a resident listener is active.
+- **External sync:** hooks and the `open` command are standalone CLI actions
+  the user configures explicitly. Skill installation never edits client
+  configuration, enables hooks, enables marks or starts subscriptions. If the
+  CLI or hook capability is absent, give the manual `open` workflow or report
+  the limitation.
+
 ## Separate observation from inference
 
 Regardless of the skill, label every conclusion:

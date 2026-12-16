@@ -289,3 +289,37 @@ included.
   `exec_lua` timeout, bisect cancellation and a forced sandbox timeout were
   not exercised and stay unverified rather than being replaced by a text
   snapshot.
+
+## Neovim and Agent collaboration plan verification (2026-12-16)
+
+This round adds focus-preserving navigation, compact context snapshots,
+Quickfix/review publication, opt-in review marks, opt-in external edit sync
+and per-connection MCP resource subscriptions. The evidence below is produced
+by automated commands; real Claude Code/Codex model-driven conversations and
+UI screenshots are **unverified** in this environment and are not replaced by
+simulated hook events.
+
+| Area | Evidence | Status |
+| --- | --- | --- |
+| U1 navigation | `cargo test --lib neovim::integration_tests::test_navigate` covers changedtick refusal, invalid line/multibyte column, unreadable target, terminal split, symbolic-link reuse, focus preservation, load callback drift and legacy compatibility | verified |
+| U1 MCP plumbing | `cargo test --lib server::integration_tests::test_navigate_tool_show_mode_and_validation_errors` checks show mode, focus preservation and parameter errors | verified |
+| U2 Quickfix | `cargo test --lib server::integration_tests::test_quickfix_tools_read_publish_and_validate_batches` covers empty lists, spaces/Chinese/tabs, pagination, list replacement, invalid batches leaving the list unchanged, virtual columns, text-only entries, location-list independence and closed windows; `test_quickfix_publish_keeps_source_and_focus_unchanged` proves no source or focus mutation | verified |
+| U3 context | `cargo test --lib server::integration_tests::test_get_context_snapshot_selection_scope_and_limits` and `neovim::integration_tests::test_context_snapshot_is_single_call_live_and_versioned` cover live unsaved text, version reuse, char/line/block selection, stale marks refusal, scope nesting, missing parser, bounded UTF-8 truncation and `context_changed`; `python3 tests/skills_lua.py` verifies the active-selection snippet live | verified |
+| U4 external sync | `cargo test --test surface_cli` covers Claude Edit/Write, Codex patch updates/add/move/delete, duplicates, unknown/failed/pre events, AE2 clean vs conflict behavior, ambiguous/missing instances, symlink/traversal/temp/directory guards, unauthorized sentinel address, timeout, option preservation, open focus behavior and failures; `neovim::integration_tests::test_surface_sync_refreshes_clean_and_preserves_conflicts` checks direct Lua sync | verified |
+| U5 review marks | `neovim::integration_tests::test_review_marks_diff_attribution_shift_budget_and_cleanup` covers changed/added/deletion-to-empty marks, line shifts, duplicate sync, agent vs external attribution, save failure/success cleanup, review marks surviving save, batch clear and diff budget; `server::integration_tests::test_review_marks_tool_publish_jump_clear_and_no_source_writes` and `surface_cli::hook_marks_are_opt_in_verified_deduplicated_and_budgeted` cover opt-in, list/jump/clear and no file/buffer writes | verified |
+| U6 subscriptions | `cargo test --test resource_subscriptions` covers stdio read/subscribe/unsubscribe/duplicate/idempotence, five resources, active Quickfix invalidation, burst coalescing, target cleanup after disconnect, HTTP two-session isolation, AE3 unsubscribe isolation and process replacement with no inherited events | verified (run with `NO_PROXY=127.0.0.1,localhost`) |
+| U7 skills | `cargo test --test skills_catalog --test skills_install --test skills_cli` verifies nine entries, standalone self-contained installs outside the source tree, reference resolution, conflict preservation and offline help; `python3 tests/skills_lua.py` verifies Lua skills; shared safety defines old-server fallbacks | verified |
+| Real clients F1-F3 | The environment has client executables but no isolated authenticated model session; natural-language routing, tool traces and UI screenshots for Claude Code and Codex were not recorded | unverified |
+
+The full suite passed with `NO_PROXY=127.0.0.1,localhost` and
+`no_proxy=127.0.0.1,localhost` (299 lib, 23 binary, 14 instances CLI,
+5 location-scope, 2 resource subscriptions, 6 server CLI, 5 skills catalog,
+12 skills CLI, 10 skills install, 4 surface CLI; 380 passed, 0 failed).
+`cargo clippy --all-targets --all-features -- -D warnings` passed.
+`python3 tests/skills_lua.py` reported 12 checks passed. The environment
+exports an HTTP proxy that otherwise intercepts loopback HTTP test traffic,
+which is why the proxy-exclusion variables are required. The package script
+passed for the Cargo artifact (offline list/install checks and 12 Lua checks);
+Nix was not installed, so the Nix artifact is recorded as unverified.
+`pre-commit` was not available in this environment, so the repository hook
+set was not run.

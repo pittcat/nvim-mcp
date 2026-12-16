@@ -23,7 +23,12 @@ scenarios.
   moved editor
 - **Universal Document Identifier**: Work with files by buffer ID, relative path,
   or absolute path
-- **MCP Resources**: Structured buffer and connection data via connection-aware URI schemes
+- **MCP Resources and Subscriptions**: Per-connection session, buffer, diagnostic,
+  Quickfix and selection resources with stdio/HTTP subscriptions, coalesced
+  updates and session/generation isolation
+- **Agent Collaboration**: Focus-preserving navigation, compact context
+  snapshots, Quickfix review publishing, opt-in review marks, and standalone
+  `open`/`hook` commands for external edit sync
 - **Multi-Transport Support**: Both stdio and HTTP server transport modes
 - **Dynamic Tool System** ⚠️ **(Experimental)**: User-extensible custom tools
 - **Plugin Integration**: Automatic setup through Neovim plugin

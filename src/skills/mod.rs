@@ -17,6 +17,11 @@ Install the bundled agent skills into a directory the client discovers:
   nvim-mcp skills install --dir \"$HOME/.agents/skills\"
   nvim-mcp skills install nvim-debug --dir \"$HOME/.claude/skills\" --dry-run
 
+Show files or run one opt-in client hook event:
+
+  nvim-mcp open --project . README.md
+  nvim-mcp hook --project .
+
 Register the server with a client (the program never runs these commands):
 
   codex mcp add nvim -- nvim-mcp --connect auto

@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)]
+
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -177,10 +179,10 @@ fn get_object<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Map<
 
 fn get_any<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     for key in keys {
-        if let Some(value) = obj.get(*key) {
-            if !value.is_null() {
-                return Some(value);
-            }
+        if let Some(value) = obj.get(*key)
+            && !value.is_null()
+        {
+            return Some(value);
         }
     }
     None
@@ -312,7 +314,7 @@ fn infer_client(raw: Option<&str>, tool: Option<&str>) -> String {
             return "codex".to_string();
         }
     }
-    match tool.map(|tool| normalized_name(tool)).as_deref() {
+    match tool.map(normalized_name).as_deref() {
         Some("edit") | Some("write") | Some("multiedit") => "claude".to_string(),
         Some("applypatch") | Some("applypatchtool") => "codex".to_string(),
         _ => "unknown".to_string(),
@@ -404,14 +406,14 @@ fn parse_apply_patch(command: &str) -> Result<Vec<PatchOp>, String> {
         if line.starts_with("@@") {
             continue;
         }
-        if let Some(added) = line.strip_prefix('+') {
-            if let Some(last) = ops.last_mut() {
-                last.added.push(added.to_string());
-            }
-        } else if let Some(removed) = line.strip_prefix('-') {
-            if let Some(last) = ops.last_mut() {
-                last.removed.push(removed.to_string());
-            }
+        if let Some(added) = line.strip_prefix('+')
+            && let Some(last) = ops.last_mut()
+        {
+            last.added.push(added.to_string());
+        } else if let Some(removed) = line.strip_prefix('-')
+            && let Some(last) = ops.last_mut()
+        {
+            last.removed.push(removed.to_string());
         }
     }
     if !saw_begin || !saw_end || ops.is_empty() {
@@ -907,9 +909,11 @@ async fn connect_unique_instance(
     ),
     InstanceFailure,
 > {
-    let mut criteria = selection::SelectionCriteria::default();
-    criteria.target = options.target.clone();
-    criteria.pid = options.pid;
+    let mut criteria = selection::SelectionCriteria {
+        target: options.target.clone(),
+        pid: options.pid,
+        ..Default::default()
+    };
     if options.target.is_none() && options.pid.is_none() || options.project.is_some() {
         criteria.project = Some(project_root.to_string_lossy().into_owned());
     }
@@ -937,8 +941,7 @@ async fn connect_unique_instance(
         crate::TargetKind::Tcp => IdentityScope::Remote,
         crate::TargetKind::Path => IdentityScope::Local,
     };
-    let probe_timeout =
-        Duration::from_millis(options.timeout.as_millis().min(2000).max(100) as u64);
+    let probe_timeout = Duration::from_millis(options.timeout.as_millis().clamp(100, 2000) as u64);
     let actual = probe_identity(client.as_ref(), scope, probe_timeout)
         .await
         .map_err(|error| InstanceFailure::Unavailable {
@@ -1010,6 +1013,7 @@ async fn run_surface_sync_with(
     Ok(parsed)
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PendingTarget {
     Skipped(SurfaceFileResult),
     Sync {
@@ -1237,13 +1241,13 @@ pub async fn handle_hook(options: &SurfaceOptions, input: &str) -> HookReport {
                 report.warnings.push(detail.clone());
             }
             let mut results = failed_pending(pending, code, &detail);
-            report.results.extend(results.drain(..));
+            report.results.append(&mut results);
         }
         Err(_) => {
             report.status = "timeout".to_string();
             let mut results =
                 failed_pending(pending, "timeout", "hook operation exceeded its deadline");
-            report.results.extend(results.drain(..));
+            report.results.append(&mut results);
         }
     }
     report

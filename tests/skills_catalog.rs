@@ -103,3 +103,51 @@ fn frontmatter_name(contents: &str) -> Option<String> {
     }
     None
 }
+
+#[test]
+fn standalone_skill_references_resolve_within_the_installed_skill() {
+    for name in source_skill_names() {
+        let skill_dir = source_root().join(&name);
+        let skill_md = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+        for line in skill_md.lines() {
+            let mut rest = line;
+            while let Some(start) = rest.find("references/") {
+                let after = &rest[start..];
+                let end = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, '`' | ')' | ',' | ';'))
+                    .unwrap_or(after.len());
+                let reference = &after[..end];
+                let relative = reference.trim_end_matches(['.', ':', '`']);
+                if relative.ends_with(".md") {
+                    let exists = if relative == "references/connection-safety.md" {
+                        source_root()
+                            .join("shared")
+                            .join("connection-safety.md")
+                            .is_file()
+                    } else {
+                        skill_dir.join(relative).is_file()
+                    };
+                    assert!(exists, "{name} references missing local file {relative}");
+                }
+                rest = &after[end.max(1)..];
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_safety_defines_old_server_fallbacks() {
+    let contents =
+        fs::read_to_string(source_root().join("shared").join("connection-safety.md")).unwrap();
+    for needle in [
+        "older server",
+        "mode: \"show\"",
+        "Do not silently fall back",
+        "copyable text",
+        "do not write Lua",
+        "resident listener",
+        "never edits client\n  configuration",
+    ] {
+        assert!(contents.contains(needle), "shared safety lacks: {needle}");
+    }
+}
