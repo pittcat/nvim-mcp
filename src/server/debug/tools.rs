@@ -1721,6 +1721,10 @@ impl NeovimMcpServer {
                         Some(json!({
                             "error_type": "input_outcome_unknown",
                             "experiment_id": id,
+                            "accepted_bytes": report.accepted_bytes,
+                            "total_bytes": report.total_bytes,
+                            "status": report.status,
+                            "uncertain": report.uncertain,
                             "write": report.to_json(),
                             "auto_retry": false,
                         })),

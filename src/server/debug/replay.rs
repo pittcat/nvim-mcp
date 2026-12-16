@@ -888,7 +888,7 @@ async fn capture_temporary_screen(
     width: u16,
     height: u16,
     timeout: Duration,
-) -> Result<std::sync::Arc<Frame>, (StepStatus, String, Option<Value>)> {
+) -> Result<(std::sync::Arc<Frame>, Value), (StepStatus, String, Option<Value>)> {
     validate_frame_dimensions(width, height).map_err(|message| {
         (
             StepStatus::Error,
@@ -1042,7 +1042,7 @@ async fn capture_temporary_screen(
     });
 
     if let Some(frame) = captured {
-        return Ok(frame);
+        return Ok((frame, cleanup));
     }
     if let Some(message) = stream_error {
         sandbox
@@ -2415,6 +2415,10 @@ async fn execute_step(
                             "mode": mode_str,
                             "keys": keys,
                             "write": report.to_json(),
+                            "accepted_bytes": report.accepted_bytes,
+                            "total_bytes": report.total_bytes,
+                            "status": report.status,
+                            "uncertain": report.uncertain,
                             "auto_retry": false,
                             "error_type": "input_outcome_unknown",
                         }));
@@ -2537,10 +2541,36 @@ async fn execute_step(
                 let defaults = (sandbox.spec.cols(), sandbox.spec.rows());
                 let (width, height) = screen_dimensions(*width, *height, defaults);
                 match capture_temporary_screen(sandbox, width, height, timeout).await {
-                    Ok(frame) => sandbox
-                        .ui
-                        .page(Some(&frame.frame_id), cursor, *limit, *max_bytes)
-                        .map_err(history_failure),
+                    Ok((frame, cleanup)) => {
+                        match sandbox
+                            .ui
+                            .page(Some(&frame.frame_id), cursor, *limit, *max_bytes)
+                        {
+                            Ok(mut page) => {
+                                if let Some(map) = page.as_object_mut() {
+                                    map.insert("cleanup".to_string(), cleanup.clone());
+                                    if let Some(detach_error) =
+                                        cleanup.get("detach_error").filter(|value| !value.is_null())
+                                    {
+                                        map.insert(
+                                            "detach_error".to_string(),
+                                            detach_error.clone(),
+                                        );
+                                    }
+                                    if let Some(redraw_error) =
+                                        cleanup.get("redraw_error").filter(|value| !value.is_null())
+                                    {
+                                        map.insert(
+                                            "redraw_error".to_string(),
+                                            redraw_error.clone(),
+                                        );
+                                    }
+                                }
+                                Ok(page)
+                            }
+                            Err(error) => Err(history_failure(error)),
+                        }
+                    }
                     Err((status, message, result)) => Err((status, message, result)),
                 }
             };
