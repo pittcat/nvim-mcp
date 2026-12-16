@@ -17,8 +17,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use crate::neovim::client::{Connection, NeovimClient, NeovimClientTrait};
-use crate::neovim::ui::history::{MAX_TEXT_BYTES, WaitCondition, WaitEvent, parse_condition};
 use crate::neovim::ui::UiRuntime;
+use crate::neovim::ui::history::{MAX_TEXT_BYTES, WaitCondition, WaitEvent, parse_condition};
 use crate::server::core::{
     NeovimMcpServer, SharedNeovimClient, TargetKind, classify_target, identity_scope_for,
 };
@@ -107,15 +107,6 @@ end
 return { error = { code = "invalid_keys", message = "unknown key mode: " .. tostring(mode) } }
 "#;
 
-const LIVE_ASSERT_PROBE_LUA: &str = r#"
-local params = vim.json.decode(...)
-local op = params.op
-if op == "window" then
-    return require("nvim-mcp.ui_probe").window(params)
-end
-return { error = { code = "invalid_params", message = "unknown live probe" } }
-"#;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LivePermission {
@@ -188,7 +179,12 @@ pub struct LiveUiRequest {
     /// Diff base frame (target defaults to the latest frame).
     #[serde(default, alias = "base_frame", alias = "base_frame_id")]
     pub base: Option<String>,
-    #[serde(default, alias = "target_frame", alias = "target_frame_id", alias = "other_frame_id")]
+    #[serde(
+        default,
+        alias = "target_frame",
+        alias = "target_frame_id",
+        alias = "other_frame_id"
+    )]
     pub target_frame: Option<String>,
     /// Assertion path/operator/expected value.
     pub path: Option<String>,
@@ -279,14 +275,12 @@ impl DedicatedClient {
 
     pub async fn ui_detach(&self) -> Result<(), String> {
         match self {
-            DedicatedClient::Path(client) => client
-                .ui_detach()
-                .await
-                .map_err(|error| error.to_string()),
-            DedicatedClient::Tcp(client) => client
-                .ui_detach()
-                .await
-                .map_err(|error| error.to_string()),
+            DedicatedClient::Path(client) => {
+                client.ui_detach().await.map_err(|error| error.to_string())
+            }
+            DedicatedClient::Tcp(client) => {
+                client.ui_detach().await.map_err(|error| error.to_string())
+            }
         }
     }
 
@@ -385,11 +379,7 @@ impl LiveGrant {
         self.mark_revoked_with_code(reason, "authorization_invalidated")
     }
 
-    pub fn mark_revoked_with_code(
-        &self,
-        reason: impl Into<String>,
-        code: &'static str,
-    ) -> bool {
+    pub fn mark_revoked_with_code(&self, reason: impl Into<String>, code: &'static str) -> bool {
         let first = !self.revoked.swap(true, Ordering::SeqCst);
         if first {
             *self
@@ -511,11 +501,7 @@ async fn plugin_call(
     let encoded = serde_json::to_string(&payload)
         .map_err(|error| LiveDenied::new("invalid_params", error.to_string()))?;
     let raw = client
-        .execute_lua_bounded(
-            PLUGIN_CALL_LUA,
-            vec![rmpv::Value::from(encoded)],
-            limit,
-        )
+        .execute_lua_bounded(PLUGIN_CALL_LUA, vec![rmpv::Value::from(encoded)], limit)
         .await
         .map_err(|error| LiveDenied::new("target_rpc_failed", error))?;
     let value = convert_nvim_value_to_json(raw)
@@ -551,10 +537,7 @@ async fn probe_identity_dedicated(client: &DedicatedClient) -> Result<Value, Str
     serde_json::from_str(text).map_err(|error| error.to_string())
 }
 
-fn identity_matches_original(
-    original: &crate::neovim::InstanceIdentity,
-    actual: &Value,
-) -> bool {
+fn identity_matches_original(original: &crate::neovim::InstanceIdentity, actual: &Value) -> bool {
     let pid = actual.get("pid").and_then(Value::as_u64);
     let servername = actual.get("servername").and_then(Value::as_str);
     let cwd = actual.get("cwd").and_then(Value::as_str);
@@ -595,7 +578,9 @@ async fn verify_active(
         ));
     }
     if grant.revoked.load(Ordering::SeqCst) {
-        let reason = grant.revoke_reason().unwrap_or_else(|| "revoked".to_string());
+        let reason = grant
+            .revoke_reason()
+            .unwrap_or_else(|| "revoked".to_string());
         let code = grant.revoked_code();
         return Err(LiveDenied::new(
             code,
@@ -636,9 +621,7 @@ async fn verify_active(
     if check_identity {
         let actual = probe_identity_dedicated(&grant.dedicated)
             .await
-            .map_err(|error| {
-                LiveDenied::new("target_rpc_failed", error)
-            })?;
+            .map_err(|error| LiveDenied::new("target_rpc_failed", error))?;
         if !identity_matches_original(&grant.identity, &actual) {
             revoke_and_spawn_release(grant, "target identity changed");
             return Err(LiveDenied::new(
@@ -732,7 +715,6 @@ struct ResolvedTarget {
     connection_id: String,
     generation: u64,
     target: String,
-    identity: Option<crate::neovim::InstanceIdentity>,
     client: SharedNeovimClient,
 }
 
@@ -741,10 +723,12 @@ fn resolve_target(
     connection_id: Option<&str>,
     target: Option<&str>,
 ) -> Result<ResolvedTarget, LiveDenied> {
-    let mut matches: Vec<(String, u64, String, Option<crate::neovim::InstanceIdentity>, SharedNeovimClient)> =
-        Vec::new();
+    let mut matches: Vec<(String, u64, String, SharedNeovimClient)> = Vec::new();
     if let Some(connection_id) = connection_id {
-        let Some(record) = server.nvim_clients.get(connection_id).map(|entry| entry.value().clone())
+        let Some(record) = server
+            .nvim_clients
+            .get(connection_id)
+            .map(|entry| entry.value().clone())
         else {
             return Err(LiveDenied::new(
                 "unknown_connection",
@@ -762,7 +746,10 @@ fn resolve_target(
             .clone()
             .or_else(|| record.client.target())
             .ok_or_else(|| {
-                LiveDenied::new("target_unknown", "connection has no target address".to_string())
+                LiveDenied::new(
+                    "target_unknown",
+                    "connection has no target address".to_string(),
+                )
             })?;
         if let Some(requested) = target
             && requested != address
@@ -776,7 +763,6 @@ fn resolve_target(
             connection_id.to_string(),
             record.generation,
             address,
-            record.identity,
             record.client,
         ));
     } else if let Some(target) = target {
@@ -791,7 +777,6 @@ fn resolve_target(
                     entry.key().clone(),
                     record.generation,
                     target.to_string(),
-                    record.identity.clone(),
                     record.client.clone(),
                 ));
             }
@@ -819,7 +804,6 @@ fn resolve_target(
                     entry.key().clone(),
                     record.generation,
                     address,
-                    record.identity.clone(),
                     record.client.clone(),
                 ));
             }
@@ -840,12 +824,11 @@ fn resolve_target(
             ));
         }
     }
-    let (connection_id, generation, target, identity, client) = matches.remove(0);
+    let (connection_id, generation, target, client) = matches.remove(0);
     Ok(ResolvedTarget {
         connection_id,
         generation,
         target,
-        identity,
         client,
     })
 }
@@ -902,14 +885,8 @@ async fn existing_ui_size(client: &SharedNeovimClient) -> Result<(u16, u16), Liv
         .ok_or_else(|| LiveDenied::new("target_rpc_failed", "UI size probe was not JSON"))?;
     let value: Value = serde_json::from_str(text)
         .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
-    let cols = value
-        .get("cols")
-        .and_then(Value::as_u64)
-        .unwrap_or(80) as u16;
-    let rows = value
-        .get("rows")
-        .and_then(Value::as_u64)
-        .unwrap_or(24) as u16;
+    let cols = value.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+    let rows = value.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
     Ok((cols.max(1), rows.max(1)))
 }
 
@@ -930,22 +907,16 @@ pub async fn handle_debug_ui(
             ))?)
         }
         action => {
-            let handle_id = req
-                .handle_id
-                .clone()
-                .ok_or_else(|| {
-                    LiveDenied::new("invalid_params", "handle_id is required").into_mcp()
-                })?;
-            let grant = server
-                .debug_session
-                .live_grant(&handle_id)
-                .ok_or_else(|| {
-                    LiveDenied::new(
-                        "unknown_authorization_handle",
-                        format!("unknown or expired authorization handle: {handle_id}"),
-                    )
-                    .into_mcp()
-                })?;
+            let handle_id = req.handle_id.clone().ok_or_else(|| {
+                LiveDenied::new("invalid_params", "handle_id is required").into_mcp()
+            })?;
+            let grant = server.debug_session.live_grant(&handle_id).ok_or_else(|| {
+                LiveDenied::new(
+                    "unknown_authorization_handle",
+                    format!("unknown or expired authorization handle: {handle_id}"),
+                )
+                .into_mcp()
+            })?;
             if grant.session_id != server.debug_session.id() {
                 return Err(LiveDenied::new(
                     "cross_session_handle",
@@ -997,13 +968,11 @@ pub async fn handle_debug_ui(
                 }
                 LiveUiAction::Request | LiveUiAction::List => unreachable!("handled above"),
             };
-            if final_check {
-                if let Err(denied) = verify_active(server, &grant, true, false).await {
-                    if denied.code == "authorization_revoked" {
-                        let _ = grant.release_own_ui().await;
-                    }
-                    return Err(denied.into_mcp());
+            if final_check && let Err(denied) = verify_active(server, &grant, true, false).await {
+                if denied.code == "authorization_revoked" {
+                    let _ = grant.release_own_ui().await;
                 }
+                return Err(denied.into_mcp());
             }
             let target = json!({
                 "session_id": server.debug_session.id(),
@@ -1020,12 +989,8 @@ async fn request_grant(
     server: &NeovimMcpServer,
     req: &LiveUiRequest,
 ) -> Result<CallToolResult, McpError> {
-    let resolved = resolve_target(
-        server,
-        req.connection_id.as_deref(),
-        req.target.as_deref(),
-    )
-    .map_err(LiveDenied::into_mcp)?;
+    let resolved = resolve_target(server, req.connection_id.as_deref(), req.target.as_deref())
+        .map_err(LiveDenied::into_mcp)?;
     let permissions = normalize_permissions(req).map_err(LiveDenied::into_mcp)?;
     let ttl_ms = req
         .ttl_ms
@@ -1044,12 +1009,18 @@ async fn request_grant(
     )
     .await
     .map_err(|error| {
-        LiveDenied::new("target_rpc_failed", format!("identity probe failed: {error}")).into_mcp()
+        LiveDenied::new(
+            "target_rpc_failed",
+            format!("identity probe failed: {error}"),
+        )
+        .into_mcp()
     })?;
 
-    let dedicated = Arc::new(DedicatedClient::connect(&resolved.target).await.map_err(|message| {
-        LiveDenied::new("dedicated_channel_failed", message).into_mcp()
-    })?);
+    let dedicated = Arc::new(
+        DedicatedClient::connect(&resolved.target)
+            .await
+            .map_err(|message| LiveDenied::new("dedicated_channel_failed", message).into_mcp())?,
+    );
     let dedicated_identity = match probe_identity_dedicated(&dedicated).await {
         Ok(identity) => identity,
         Err(error) => {
@@ -1068,13 +1039,8 @@ async fn request_grant(
 
     // The local plugin must already be installed on the target; it is never
     // injected or emulated by the server.
-    if let Err(denied) = plugin_call(
-        &dedicated,
-        "available",
-        Vec::new(),
-        Duration::from_secs(2),
-    )
-    .await
+    if let Err(denied) =
+        plugin_call(&dedicated, "available", Vec::new(), Duration::from_secs(2)).await
     {
         let _ = dedicated.disconnect().await;
         return Err(denied.into_mcp());
@@ -1298,13 +1264,15 @@ async fn request_grant(
     debug_assert_eq!(decision, "allow");
 
     // Recheck the pinned connection after approval.
-    let pinned = server.get_connection_pinned(&resolved.connection_id).map_err(|_| {
-        LiveDenied::new(
-            "authorization_invalidated",
-            "the target connection disappeared after approval",
-        )
-        .into_mcp()
-    })?;
+    let pinned = server
+        .get_connection_pinned(&resolved.connection_id)
+        .map_err(|_| {
+            LiveDenied::new(
+                "authorization_invalidated",
+                "the target connection disappeared after approval",
+            )
+            .into_mcp()
+        })?;
     if pinned.generation != resolved.generation {
         let _ = dedicated.disconnect().await;
         return Err(LiveDenied::new(
@@ -1358,9 +1326,10 @@ async fn request_grant(
             "input permission allows arbitrary editor operations on the target instance; it can change or discard unsaved buffers".to_string(),
         );
     }
-    warnings.push("the grant is not renewed implicitly; request a new grant after expiry".to_string());
+    warnings
+        .push("the grant is not renewed implicitly; request a new grant after expiry".to_string());
     let data = grant.describe();
-    Ok(tool_result(envelope(
+    tool_result(envelope(
         json!({
             "session_id": session_id,
             "handle_id": handle_id,
@@ -1370,13 +1339,13 @@ async fn request_grant(
         data,
         warnings,
         None,
-    ))?)
+    ))
 }
 
 async fn attach_grant(
     server: &NeovimMcpServer,
     grant: &Arc<LiveGrant>,
-    req: &LiveUiRequest,
+    _req: &LiveUiRequest,
 ) -> Result<(Value, Vec<String>, bool), McpError> {
     verify_active(server, grant, true, true)
         .await
@@ -1389,7 +1358,10 @@ async fn attach_grant(
                 "frame_id".to_string(),
                 json!(frame.as_ref().map(|frame| frame.frame_id.clone())),
             );
-            map.insert("seq".to_string(), json!(frame.as_ref().map(|frame| frame.seq)));
+            map.insert(
+                "seq".to_string(),
+                json!(frame.as_ref().map(|frame| frame.seq)),
+            );
             map.insert(
                 "size".to_string(),
                 json!({
@@ -1434,7 +1406,9 @@ async fn attach_grant(
     grant.runtime.set_persistent(true);
     grant.runtime.spawn_redraw_consumer(receiver);
     let (_generation, before_seq) =
-        grant.runtime.prepare_attach(cols, rows, false, "live grant attach");
+        grant
+            .runtime
+            .prepare_attach(cols, rows, false, "live grant attach");
     let attach_result = timeout(
         Duration::from_secs(3),
         grant.dedicated.ui_attach(cols, rows),
@@ -1446,7 +1420,11 @@ async fn attach_grant(
         Err(_) => Some("nvim_ui_attach timed out".to_string()),
     };
     if let Some(error) = attach_error {
-        grant.revoke_reason.lock().unwrap_or_else(|p| p.into_inner()).replace(format!("ui attach failed: {error}"));
+        grant
+            .revoke_reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(format!("ui attach failed: {error}"));
         grant.revoked.store(true, Ordering::SeqCst);
         grant.runtime.cancel_waits();
         grant.runtime.close();
@@ -1475,12 +1453,18 @@ async fn attach_grant(
                 map.insert("seq".to_string(), json!(frame.seq));
                 map.insert("source".to_string(), json!("independent grid"));
                 map.insert("mode".to_string(), json!(frame.mode));
-                map.insert("cursor".to_string(), json!({
-                    "row": frame.cursor.row,
-                    "col": frame.cursor.col,
-                }));
+                map.insert(
+                    "cursor".to_string(),
+                    json!({
+                        "row": frame.cursor.row,
+                        "col": frame.cursor.col,
+                    }),
+                );
                 map.insert("lines".to_string(), json!(frame.lines));
-                map.insert("capabilities".to_string(), live_capabilities(&grant.permissions, true));
+                map.insert(
+                    "capabilities".to_string(),
+                    live_capabilities(&grant.permissions, true),
+                );
             }
             Ok((data, Vec::new(), false))
         }
@@ -1518,11 +1502,10 @@ async fn observe_grant(
         .into_mcp());
     }
     if !grant.attached.load(Ordering::SeqCst) {
-        return Err(LiveDenied::new(
-            "not_attached",
-            "call action=attach before observing frames",
-        )
-        .into_mcp());
+        return Err(
+            LiveDenied::new("not_attached", "call action=attach before observing frames")
+                .into_mcp(),
+        );
     }
     let cursor = req.cursor.unwrap_or(0);
     let frame_id = req.frame_id.clone();
@@ -1575,8 +1558,10 @@ async fn wait_grant(
         )
         .into_mcp()
     })?;
-    if matches!(condition, WaitCondition::TextPresent | WaitCondition::TextAbsent)
-        && req.text.as_deref().is_none_or(str::is_empty)
+    if matches!(
+        condition,
+        WaitCondition::TextPresent | WaitCondition::TextAbsent
+    ) && req.text.as_deref().is_none_or(str::is_empty)
     {
         return Err(LiveDenied::new("empty_text", "text condition must not be empty").into_mcp());
     }
@@ -1589,11 +1574,7 @@ async fn wait_grant(
         })?),
         None => None,
     };
-    let wait_ms = req
-        .timeout_ms
-        .unwrap_or(5_000)
-        .min(120_000)
-        .max(1);
+    let wait_ms = req.timeout_ms.unwrap_or(5_000).clamp(1, 120_000);
     let idle_ms = req.idle_ms.unwrap_or(if condition == WaitCondition::Idle {
         wait_ms.min(250)
     } else {
@@ -1622,13 +1603,7 @@ async fn wait_grant(
     };
     let event = grant
         .runtime
-        .wait_for_condition(
-            condition,
-            req.text.clone(),
-            since_frame,
-            wait_ms,
-            idle_ms,
-        )
+        .wait_for_condition(condition, req.text.clone(), since_frame, wait_ms, idle_ms)
         .await;
     watcher.1.store(true, Ordering::SeqCst);
     watcher.0.abort();
@@ -1737,11 +1712,9 @@ async fn diff_grant(
         .into_mcp());
     }
     if !grant.attached.load(Ordering::SeqCst) {
-        return Err(LiveDenied::new(
-            "not_attached",
-            "call action=attach before diffing frames",
-        )
-        .into_mcp());
+        return Err(
+            LiveDenied::new("not_attached", "call action=attach before diffing frames").into_mcp(),
+        );
     }
     let base = req
         .base
@@ -1779,9 +1752,7 @@ async fn live_floats_probe(
             timeout_limit,
         )
         .await
-        .map_err(|error| {
-            LiveDenied::new("target_rpc_failed", error).into_mcp()
-        })?;
+        .map_err(|error| LiveDenied::new("target_rpc_failed", error).into_mcp())?;
     let value = convert_nvim_value_to_json(raw)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
     if let Some(error) = value.get("error") {
@@ -1802,6 +1773,7 @@ async fn assert_grant(
     grant: &Arc<LiveGrant>,
     req: &LiveUiRequest,
 ) -> Result<(Value, Vec<String>, bool), McpError> {
+    let _ = req.action;
     verify_active(server, grant, true, false)
         .await
         .map_err(LiveDenied::into_mcp)?;
@@ -1839,13 +1811,18 @@ async fn assert_grant(
         || req.width.is_some()
         || req.height.is_some()
         || req.border.is_some()
-        || req
-            .path
-            .as_deref()
-            .is_some_and(|path| {
-                let first = path.replace('[', ".").split('.').next().unwrap_or("").to_string();
-                matches!(first.as_str(), "floats" | "windows" | "count" | "visible_count")
-            });
+        || req.path.as_deref().is_some_and(|path| {
+            let first = path
+                .replace('[', ".")
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            matches!(
+                first.as_str(),
+                "floats" | "windows" | "count" | "visible_count"
+            )
+        });
     let mut evidence = frame
         .as_ref()
         .map(|frame| frame.page_json(0, None, MAX_TEXT_BYTES, None))
@@ -1874,9 +1851,7 @@ async fn assert_grant(
                 Duration::from_secs(2),
             )
             .await
-            .map_err(|message| {
-                LiveDenied::new("target_rpc_failed", message).into_mcp()
-            })?;
+            .map_err(|message| LiveDenied::new("target_rpc_failed", message).into_mcp())?;
         let value = convert_nvim_value_to_json(raw)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         if let Some(error) = value.get("error") {
@@ -1908,8 +1883,7 @@ async fn assert_grant(
             let after = grant.runtime.latest().ok();
             seq_after = after.as_ref().map(|frame| frame.seq);
             if before.as_ref().map(|f| f.seq) == after.as_ref().map(|f| f.seq)
-                && before.as_ref().map(|f| f.generation)
-                    == after.as_ref().map(|f| f.generation)
+                && before.as_ref().map(|f| f.generation) == after.as_ref().map(|f| f.generation)
             {
                 probe = Some(value);
                 break;
@@ -1933,12 +1907,15 @@ async fn assert_grant(
             for (key, value) in probe {
                 map.insert(key, value);
             }
-            map.insert("observation".to_string(), json!({
-                "frame_seq_before": seq_before,
-                "frame_seq_after": seq_after,
-                "retries": 0,
-                "stable": true,
-            }));
+            map.insert(
+                "observation".to_string(),
+                json!({
+                    "frame_seq_before": seq_before,
+                    "frame_seq_after": seq_after,
+                    "retries": 0,
+                    "stable": true,
+                }),
+            );
         }
     }
 
@@ -1947,18 +1924,21 @@ async fn assert_grant(
             .value
             .clone()
             .or_else(|| req.text.clone().map(Value::String))
-            .ok_or_else(|| LiveDenied::new("invalid_params", "path assertion needs value or text").into_mcp())?;
+            .ok_or_else(|| {
+                LiveDenied::new("invalid_params", "path assertion needs value or text").into_mcp()
+            })?;
         let actual = if (req.float_path.is_some() || req.window.is_some())
             && !path.starts_with("floats")
             && !path.starts_with("windows")
         {
             let target = live_select_float(&evidence, req);
-            target
-                .and_then(|target| super::replay::extract_path(&target, path))
+            target.and_then(|target| super::replay::extract_path(&target, path))
         } else {
             super::replay::extract_path(&evidence, path)
         };
-        check_live_compare(grant, op, actual, expected, &evidence, seq_before, seq_after)?
+        check_live_compare(
+            grant, op, actual, expected, &evidence, seq_before, seq_after,
+        )?
     } else if let Some(text) = &req.text {
         if req.float_path.is_some() || req.window.is_some() {
             let target = live_select_float(&evidence, req).ok_or_else(|| {
@@ -1984,7 +1964,15 @@ async fn assert_grant(
                 .unwrap_or("");
             let actual = Value::Bool(visible && visible_text.contains(text.as_str()));
             let expected = Value::Bool(req.value.as_ref().and_then(Value::as_bool).unwrap_or(true));
-            check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+            check_live_compare(
+                grant,
+                op,
+                Some(actual),
+                expected,
+                &evidence,
+                seq_before,
+                seq_after,
+            )?
         } else if let Some(condition) = &req.condition {
             let Some(condition) = parse_condition(condition) else {
                 return Err(LiveDenied::new(
@@ -2000,11 +1988,31 @@ async fn assert_grant(
             });
             let actual = Value::Bool(holds);
             let expected = Value::Bool(req.value.as_ref().and_then(Value::as_bool).unwrap_or(true));
-            check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+            check_live_compare(
+                grant,
+                op,
+                Some(actual),
+                expected,
+                &evidence,
+                seq_before,
+                seq_after,
+            )?
         } else {
-            let actual = Value::Bool(frame.as_ref().is_some_and(|frame| frame.contains_text(text)));
+            let actual = Value::Bool(
+                frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.contains_text(text)),
+            );
             let expected = Value::Bool(req.value.as_ref().and_then(Value::as_bool).unwrap_or(true));
-            check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+            check_live_compare(
+                grant,
+                op,
+                Some(actual),
+                expected,
+                &evidence,
+                seq_before,
+                seq_after,
+            )?
         }
     } else if let Some(line) = req.line {
         let Some(frame) = &frame else {
@@ -2014,7 +2022,9 @@ async fn assert_grant(
             .value
             .clone()
             .or_else(|| req.text.clone().map(Value::String))
-            .ok_or_else(|| LiveDenied::new("invalid_params", "line assertion needs value or text").into_mcp())?;
+            .ok_or_else(|| {
+                LiveDenied::new("invalid_params", "line assertion needs value or text").into_mcp()
+            })?;
         let actual = if let Some(col) = req.col {
             frame
                 .cell_at(line, col)
@@ -2027,7 +2037,15 @@ async fn assert_grant(
                 .map(|line| Value::String(line.clone()))
                 .unwrap_or(Value::Null)
         };
-        check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+        check_live_compare(
+            grant,
+            op,
+            Some(actual),
+            expected,
+            &evidence,
+            seq_before,
+            seq_after,
+        )?
     } else if let Some(mode) = &req.mode {
         let actual = frame
             .as_ref()
@@ -2069,7 +2087,9 @@ async fn assert_grant(
             }
             other => other,
         };
-        check_live_compare(grant, op, actual, expected, &evidence, seq_before, seq_after)?
+        check_live_compare(
+            grant, op, actual, expected, &evidence, seq_before, seq_after,
+        )?
     } else if let Some(condition_raw) = &req.condition {
         let Some(condition) = parse_condition(condition_raw) else {
             return Err(LiveDenied::new(
@@ -2086,7 +2106,15 @@ async fn assert_grant(
         };
         let actual = Value::Bool(holds);
         let expected = Value::Bool(req.value.as_ref().and_then(Value::as_bool).unwrap_or(true));
-        check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+        check_live_compare(
+            grant,
+            op,
+            Some(actual),
+            expected,
+            &evidence,
+            seq_before,
+            seq_after,
+        )?
     } else if req.float_path.is_some() || req.window.is_some() {
         let Some(target) = live_select_float(&evidence, req) else {
             return Err(McpError::invalid_request(
@@ -2102,7 +2130,10 @@ async fn assert_grant(
         };
         if req.float_visible.is_some() {
             let actual = Value::Bool(
-                target.get("visible").and_then(Value::as_bool).unwrap_or(false)
+                target
+                    .get("visible")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
                     && !target
                         .get("fully_occluded")
                         .and_then(Value::as_bool)
@@ -2115,10 +2146,26 @@ async fn assert_grant(
                     .or(req.float_visible)
                     .unwrap_or(true),
             );
-            check_live_compare(grant, op, Some(actual), expected, &evidence, seq_before, seq_after)?
+            check_live_compare(
+                grant,
+                op,
+                Some(actual),
+                expected,
+                &evidence,
+                seq_before,
+                seq_after,
+            )?
         } else {
             let expected = req.value.clone().unwrap_or(Value::Null);
-            check_live_compare(grant, op, Some(target), expected, &evidence, seq_before, seq_after)?
+            check_live_compare(
+                grant,
+                op,
+                Some(target),
+                expected,
+                &evidence,
+                seq_before,
+                seq_after,
+            )?
         }
     } else {
         return Err(LiveDenied::new(
@@ -2165,7 +2212,9 @@ fn live_select_float(evidence: &Value, req: &LiveUiRequest) -> Option<Value> {
         }
         let first = super::replay::extract_path(evidence, trimmed);
         match first {
-            Some(Value::Object(ref map)) if map.contains_key("win") => Some(Value::Object(map.clone())),
+            Some(Value::Object(ref map)) if map.contains_key("win") => {
+                Some(Value::Object(map.clone()))
+            }
             Some(other) => Some(other),
             None => {
                 if floats.len() == 1 {
@@ -2229,10 +2278,9 @@ async fn input_grant(
         )
         .into_mcp());
     }
-    let keys = req
-        .keys
-        .clone()
-        .ok_or_else(|| LiveDenied::new("invalid_params", "keys is required for input").into_mcp())?;
+    let keys = req.keys.clone().ok_or_else(|| {
+        LiveDenied::new("invalid_params", "keys is required for input").into_mcp()
+    })?;
     let mode = req.mode.unwrap_or(KeyInputMode::Input);
     if !matches!(mode, KeyInputMode::Insert)
         && let Err(message) = super::replay::validate_keys(&keys)

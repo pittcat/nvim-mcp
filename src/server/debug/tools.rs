@@ -21,8 +21,8 @@ use tracing::instrument;
 
 use crate::server::core::NeovimMcpServer;
 
-use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
 use super::artifacts::base64_encode;
+use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
 use super::health::{ComponentInput, HealthBudget, summarize_components};
 use super::live::{LiveUiRequest, handle_debug_ui};
 use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
@@ -1368,20 +1368,20 @@ impl NeovimMcpServer {
                     &LaunchOptions::default(),
                     self.debug_session.id(),
                 )
-                        .await
-                        .map_err(|e| {
-                            McpError::internal_error(
-                                format!("{e}"),
-                                Some(json!({
-                                    "error_type": "sandbox_start_failed",
-                                    "stage": e.stage,
-                                    "log_tail": e.log_tail,
-                                    "pid": e.pid,
-                                    "residual_pid": e.residual_pid,
-                                    "cleanup": e.cleanup,
-                                })),
-                            )
-                        })?;
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(
+                        format!("{e}"),
+                        Some(json!({
+                            "error_type": "sandbox_start_failed",
+                            "stage": e.stage,
+                            "log_tail": e.log_tail,
+                            "pid": e.pid,
+                            "residual_pid": e.residual_pid,
+                            "cleanup": e.cleanup,
+                        })),
+                    )
+                })?;
                 let target = sandbox.target_value();
                 let pid = sandbox.pid;
                 let ui_backend_name = spec.ui_backend().as_str();
@@ -1446,8 +1446,9 @@ impl NeovimMcpServer {
                 ))
             }
             SandboxAction::ObserveTerminal => {
-                let id = experiment_id
-                    .ok_or_else(|| invalid_params("experiment_id is required for observe_terminal"))?;
+                let id = experiment_id.ok_or_else(|| {
+                    invalid_params("experiment_id is required for observe_terminal")
+                })?;
                 let handle = self
                     .debug_session
                     .sandbox(&id)
@@ -1486,10 +1487,13 @@ impl NeovimMcpServer {
                 if let Some(map) = data.as_object_mut() {
                     map.insert("experiment_id".to_string(), json!(id));
                     map.insert("terminal_kind".to_string(), json!(terminal.kind.as_str()));
-                    map.insert("size".to_string(), json!({
-                        "cols": terminal.size().0,
-                        "rows": terminal.size().1,
-                    }));
+                    map.insert(
+                        "size".to_string(),
+                        json!({
+                            "cols": terminal.size().0,
+                            "rows": terminal.size().1,
+                        }),
+                    );
                     if let Some(cursor) = cursor {
                         map.insert("cursor".to_string(), json!(cursor));
                     }
@@ -1524,10 +1528,7 @@ impl NeovimMcpServer {
                 let outcome = terminal
                     .capture_pty(&self.debug_session.artifacts, &id, None)
                     .map_err(|error| {
-                        McpError::internal_error(
-                            error.message(),
-                            Some(error.to_json()),
-                        )
+                        McpError::internal_error(error.message(), Some(error.to_json()))
                     })?;
                 let source = outcome.artifact.source.clone();
                 let mut data = outcome.artifact.describe();
@@ -1566,10 +1567,9 @@ impl NeovimMcpServer {
                     .debug_session
                     .artifacts
                     .get(&image_id)
-                    .map_err(|error| McpError::invalid_request(
-                        error.message(),
-                        Some(error.to_json()),
-                    ))?;
+                    .map_err(|error| {
+                        McpError::invalid_request(error.message(), Some(error.to_json()))
+                    })?;
                 let meta = envelope(
                     json!({ "session_id": self.debug_session.id() }),
                     artifact.describe(),
@@ -2120,10 +2120,11 @@ impl NeovimMcpServer {
                     "summary mode requires experiment_id so checks run in a confirmed copy",
                 ));
             }
-            if components
-                .iter()
-                .any(|item| !item.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            {
+            if components.iter().any(|item| {
+                !item
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            }) {
                 return Err(invalid_params(
                     "component names may contain only letters, digits, '_', '-' and '.'",
                 ));
@@ -2134,7 +2135,10 @@ impl NeovimMcpServer {
                     "components requires summary=true; it cannot be mixed with the legacy single-component form",
                 ));
             }
-            if component.as_deref().is_none_or(|item| item.trim().is_empty()) {
+            if component
+                .as_deref()
+                .is_none_or(|item| item.trim().is_empty())
+            {
                 return Err(invalid_params(
                     "component is required unless summary=true is requested",
                 ));
@@ -2177,8 +2181,8 @@ impl NeovimMcpServer {
         let timeout = step_timeout(timeout_ms);
         if summary_mode {
             let started = std::time::Instant::now();
-            let inputs: Vec<ComponentInput> = futures::future::join_all(
-                components.iter().map(|component| {
+            let inputs: Vec<ComponentInput> =
+                futures::future::join_all(components.iter().map(|component| {
                     let spec = &spec;
                     let resolved = &resolved;
                     async move {
@@ -2188,10 +2192,7 @@ impl NeovimMcpServer {
                             .map_err(|error| {
                                 (
                                     "collection_error",
-                                    format!(
-                                        "sandbox {} failed: {}",
-                                        error.stage, error.message
-                                    ),
+                                    format!("sandbox {} failed: {}", error.stage, error.message),
                                 )
                             });
                         ComponentInput {
@@ -2200,9 +2201,8 @@ impl NeovimMcpServer {
                             duration_ms: component_started.elapsed().as_millis() as u64,
                         }
                     }
-                }),
-            )
-            .await;
+                }))
+                .await;
             let plugin_info = inputs
                 .iter()
                 .find_map(|input| input.result.as_ref().ok())

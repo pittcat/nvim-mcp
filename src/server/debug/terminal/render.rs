@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, PxScale, point};
 use fontdb::{Database, FaceInfo, ID};
 use serde_json::{Value, json};
 
@@ -92,7 +92,8 @@ impl TerminalSnapshot {
         if row >= self.rows || col >= self.cols {
             return None;
         }
-        self.cells.get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+        self.cells
+            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
     }
 
     pub fn cell_mut(&mut self, row: u16, col: u16) -> Option<&mut RenderCell> {
@@ -147,6 +148,7 @@ impl Default for RenderOptions {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct RenderReceipt {
     pub width: u32,
@@ -164,6 +166,7 @@ pub struct RenderReceipt {
 }
 
 impl RenderReceipt {
+    #[allow(dead_code)]
     pub fn missing_glyph_error(&self) -> Option<ArtifactError> {
         if self.missing_glyphs.is_empty() {
             None
@@ -177,7 +180,6 @@ impl RenderReceipt {
 struct Candidate {
     id: ID,
     family: String,
-    monospaced: bool,
     score: i32,
 }
 
@@ -192,7 +194,6 @@ struct FontSet {
     candidates: Vec<Candidate>,
     loaded: HashMap<ID, Option<LoadedFace>>,
     primary: Option<(ID, String, String)>,
-    empty: bool,
 }
 
 fn candidate_score(face: &FaceInfo) -> i32 {
@@ -237,7 +238,6 @@ impl FontSet {
                     .first()
                     .map(|(name, _)| name.clone())
                     .unwrap_or_else(|| "unknown".to_string()),
-                monospaced: face.monospaced,
                 score: candidate_score(face),
             })
             .collect();
@@ -252,14 +252,13 @@ impl FontSet {
             candidates,
             loaded: HashMap::new(),
             primary: None,
-            empty: false,
         };
         // Pick the primary face as the highest scoring face containing ASCII.
         if let Some(candidate) = set.candidates.first().cloned()
             && let Some(loaded) = set.load_face(&candidate.id)
         {
-            let supports_ascii = loaded.font.glyph_id('A').0 != 0
-                && loaded.font.glyph_id(' ').0 != 0;
+            let supports_ascii =
+                loaded.font.glyph_id('A').0 != 0 && loaded.font.glyph_id(' ').0 != 0;
             if supports_ascii {
                 set.primary = Some((candidate.id, loaded.family.clone(), loaded.sha256.clone()));
             }
@@ -269,7 +268,8 @@ impl FontSet {
                 if let Some(loaded) = set.load_face(&candidate.id)
                     && loaded.font.glyph_id('A').0 != 0
                 {
-                    set.primary = Some((candidate.id, loaded.family.clone(), loaded.sha256.clone()));
+                    set.primary =
+                        Some((candidate.id, loaded.family.clone(), loaded.sha256.clone()));
                     break;
                 }
             }
@@ -277,13 +277,13 @@ impl FontSet {
         set
     }
 
+    #[cfg(test)]
     fn without_fonts() -> Self {
         Self {
             database: Database::new(),
             candidates: Vec::new(),
             loaded: HashMap::new(),
             primary: None,
-            empty: true,
         }
     }
 
@@ -321,8 +321,7 @@ impl FontSet {
             let supports = self
                 .load_face(&primary_id)
                 .is_some_and(|loaded| loaded.font.glyph_id(ch).0 != 0);
-            if supports
-                && let Some(loaded) = self.loaded.get(&primary_id).and_then(Option::as_ref)
+            if supports && let Some(loaded) = self.loaded.get(&primary_id).and_then(Option::as_ref)
             {
                 return Some((primary_id, loaded.family.clone(), loaded.sha256.clone()));
             }
@@ -339,8 +338,6 @@ impl FontSet {
         None
     }
 }
-
-static SYSTEM_FONTS: OnceLock<FontSet> = OnceLock::new();
 
 pub struct Renderer {
     options: RenderOptions,
@@ -360,6 +357,7 @@ impl Renderer {
 
     /// Renderer without any font files. Used to verify that missing CJK fonts
     /// are reported rather than silently drawn as boxes.
+    #[cfg(test)]
     pub fn without_fonts(options: RenderOptions) -> Self {
         Self {
             options,
@@ -371,7 +369,15 @@ impl Renderer {
         color.unwrap_or(fallback)
     }
 
-    fn blend_pixel(buffer: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: Rgb, alpha: f32) {
+    fn blend_pixel(
+        buffer: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        color: Rgb,
+        alpha: f32,
+    ) {
         if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
             return;
         }
@@ -384,6 +390,7 @@ impl Renderer {
         dst[3] = 255;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect(
         buffer: &mut [u8],
         width: u32,
@@ -423,12 +430,14 @@ impl Renderer {
             .ok_or_else(|| ArtifactError::InvalidDimensions("render width overflow".to_string()))?;
         let height = u32::from(snapshot.rows)
             .checked_mul(cell_height)
-            .ok_or_else(|| ArtifactError::InvalidDimensions("render height overflow".to_string()))?;
+            .ok_or_else(|| {
+                ArtifactError::InvalidDimensions("render height overflow".to_string())
+            })?;
         let pixels = checked_pixel_count(width, height, MAX_IMAGE_PIXELS)?;
         let mut buffer = vec![0u8; pixels * 4];
         {
             let bg = DEFAULT_BG;
-            for pixel in buffer.chunks_exact_mut(4) {
+            for pixel in buffer.as_chunks_mut::<4>().0 {
                 pixel[0] = bg.r;
                 pixel[1] = bg.g;
                 pixel[2] = bg.b;
@@ -460,16 +469,7 @@ impl Renderer {
                     Self::fill_rect(&mut buffer, width, height, x0, y0, x1, y1, bg);
                 }
                 if cell.underline {
-                    Self::fill_rect(
-                        &mut buffer,
-                        width,
-                        height,
-                        x0,
-                        y1 - 2,
-                        x1,
-                        y1,
-                        fg,
-                    );
+                    Self::fill_rect(&mut buffer, width, height, x0, y1 - 2, x1, y1, fg);
                 }
                 if cell.text.is_empty() || cell.text.chars().all(|c| c == ' ') {
                     continue;
@@ -477,10 +477,10 @@ impl Renderer {
                 // Determine the clipping width for wide characters. A wide
                 // glyph at the right edge is clipped to its own cell instead
                 // of intruding into the next column or canvas edge.
-                let mut chars = cell.text.chars().peekable();
+                let chars = cell.text.chars();
                 let mut draw_x = x0 + 1;
                 let mut combine_x = draw_x;
-                while let Some(ch) = chars.next() {
+                for ch in chars {
                     if ch == '\u{200d}' || ch == '\u{fe0f}' {
                         continue;
                     }
@@ -508,7 +508,11 @@ impl Renderer {
                     } else {
                         x1.min(width as i32)
                     };
-                    let draw_x_pos = if char_width == 0 { combine_x - 1 } else { combine_x };
+                    let draw_x_pos = if char_width == 0 {
+                        combine_x - 1
+                    } else {
+                        combine_x
+                    };
                     let baseline = y0 + (cell_height as f32 * 0.78) as i32;
                     {
                         let Some(loaded) = self.fonts.loaded.get(&face_id).and_then(Option::as_ref)
@@ -646,6 +650,7 @@ pub fn render_snapshot(snapshot: &TerminalSnapshot) -> Result<RenderReceipt, Art
 }
 
 /// Render with explicit options.
+#[allow(dead_code)]
 pub fn render_snapshot_with_options(
     snapshot: &TerminalSnapshot,
     options: RenderOptions,
@@ -661,6 +666,7 @@ pub fn render_snapshot_with_options(
 
 /// Accept/reject a render receipt as visual evidence: valid PNG, expected
 /// dimensions and no missing glyphs.
+#[cfg(test)]
 pub fn validate_render_evidence(
     receipt: &RenderReceipt,
     expected_size: Option<(u32, u32)>,
@@ -681,7 +687,9 @@ mod tests {
         let mut snapshot = TerminalSnapshot::blank(24, 3);
         let text = "中文ABC 浮窗OK";
         for (col, ch) in text.chars().enumerate() {
-            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            let width = unicode_width::UnicodeWidthChar::width(ch)
+                .unwrap_or(1)
+                .max(1);
             snapshot.set_cell(
                 0,
                 col as u16,
@@ -714,8 +722,8 @@ mod tests {
             receipt.missing_glyphs
         );
         assert!(receipt.glyphs_covered >= 8);
-        let decoded = decode_and_validate_png(&receipt.png, Some((receipt.width, receipt.height)))
-            .unwrap();
+        let decoded =
+            decode_and_validate_png(&receipt.png, Some((receipt.width, receipt.height))).unwrap();
         assert!(decoded.distinct_colors >= 3);
         // Reference glyph regions for the first two wide characters are not
         // identical copies of one tofu bitmap.
@@ -732,7 +740,10 @@ mod tests {
         };
         let first = glyph_signature(0);
         let second = glyph_signature(2);
-        assert_ne!(first, second, "CJK glyphs must not be identical box replacements");
+        assert_ne!(
+            first, second,
+            "CJK glyphs must not be identical box replacements"
+        );
     }
 
     #[test]
@@ -778,7 +789,10 @@ mod tests {
         // Cell 0 background corner is the fixed blue block.
         assert_eq!(pixel(0, 0), [0, 0, 255, 255]);
         // Cell 2 is inverse: its background becomes the yellow foreground.
-        assert_eq!(pixel(2 * receipt.cell_width as usize, 0), [255, 255, 0, 255]);
+        assert_eq!(
+            pixel(2 * receipt.cell_width as usize, 0),
+            [255, 255, 0, 255]
+        );
         // Underline occupies the fixed bottom row of cell 2 in green.
         let underline_y = receipt.cell_height as usize - 1;
         assert_eq!(

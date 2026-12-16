@@ -54,6 +54,7 @@ pub struct TerminalModel {
     saw_osc8: bool,
 }
 
+#[allow(dead_code)]
 impl TerminalModel {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
@@ -328,7 +329,13 @@ pub fn xterm_color(index: u8) -> Rgb {
         let r = value / 36;
         let g = (value % 36) / 6;
         let b = value % 6;
-        let scale = |component: u8| if component == 0 { 0 } else { 55 + component * 40 };
+        let scale = |component: u8| {
+            if component == 0 {
+                0
+            } else {
+                55 + component * 40
+            }
+        };
         return Rgb::new(scale(r), scale(g), scale(b));
     }
     let level = 8 + (index - 232) * 10;
@@ -428,7 +435,10 @@ fn append_key_token(out: &mut Vec<u8>, token: &str) -> Result<(), String> {
             out.push(0x1b);
         }
         if control {
-            let ch = rest.chars().next().ok_or_else(|| format!("invalid key '<{token}>'"))?;
+            let ch = rest
+                .chars()
+                .next()
+                .ok_or_else(|| format!("invalid key '<{token}>'"))?;
             match ch {
                 ' ' => out.push(0),
                 '@' | '2' => out.push(0),
@@ -637,8 +647,7 @@ impl PtySession {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let responses = model.process(bytes);
-            self.output_seq
-                .store(model.output_seq(), Ordering::SeqCst);
+            self.output_seq.store(model.output_seq(), Ordering::SeqCst);
             responses
         };
         for response in responses {
@@ -784,10 +793,10 @@ impl PtySession {
             .child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(child) = child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Some(format!("{status:?}"));
-            }
+        if let Some(child) = child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            return Some(format!("{status:?}"));
         }
         None
     }
@@ -827,10 +836,8 @@ impl PtySession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(mut owned) = child.take() {
                 let already_exited = matches!(owned.try_wait(), Ok(Some(_)));
-                if !already_exited {
-                    if let Err(error) = owned.kill() {
-                        shutdown.notes.push(format!("kill failed: {error}"));
-                    }
+                if !already_exited && let Err(error) = owned.kill() {
+                    shutdown.notes.push(format!("kill failed: {error}"));
                 }
                 match owned.wait() {
                     Ok(_) => shutdown.process_reaped = true,
@@ -972,11 +979,18 @@ mod tests {
     #[test]
     fn t067_osc_clipboard_and_link_sequences_are_ignored_without_side_effects() {
         let mut model = TerminalModel::new(3, 20);
-        let payload = b"hello\x1b]52;c;aGVsbG8=\x07\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\";
+        let payload =
+            b"hello\x1b]52;c;aGVsbG8=\x07\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\";
         model.process(payload);
         let observation = model.observation();
-        assert_eq!(observation["side_effect_sequences_ignored"]["osc52_clipboard"], json!(true));
-        assert_eq!(observation["side_effect_sequences_ignored"]["osc8_link"], json!(true));
+        assert_eq!(
+            observation["side_effect_sequences_ignored"]["osc52_clipboard"],
+            json!(true)
+        );
+        assert_eq!(
+            observation["side_effect_sequences_ignored"]["osc8_link"],
+            json!(true)
+        );
         // Text remains printable and no command was launched or host state changed.
         assert!(observation["text"].as_str().unwrap().contains("hello"));
         assert!(observation["text"].as_str().unwrap().contains("link"));
@@ -984,8 +998,14 @@ mod tests {
 
     #[test]
     fn t062_keys_conversion_and_control_keys_are_conservative() {
-        assert_eq!(keys_to_bytes("i中文<Esc>").unwrap(), b"i\xe4\xb8\xad\xe6\x96\x87\x1b".to_vec());
-        assert_eq!(keys_to_bytes("<CR><C-c><Up>").unwrap(), b"\r\x03\x1b[A".to_vec());
+        assert_eq!(
+            keys_to_bytes("i中文<Esc>").unwrap(),
+            b"i\xe4\xb8\xad\xe6\x96\x87\x1b".to_vec()
+        );
+        assert_eq!(
+            keys_to_bytes("<CR><C-c><Up>").unwrap(),
+            b"\r\x03\x1b[A".to_vec()
+        );
         assert!(keys_to_bytes("<Nope>").is_err());
         assert_eq!(recovery_key_bytes("enter").unwrap(), b"\r");
         assert!(recovery_key_bytes("arbitrary text").is_err());

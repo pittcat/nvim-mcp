@@ -8,22 +8,23 @@
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::super::artifacts::{
     ArtifactError, ArtifactStore, ImageArtifact, decode_and_validate_png, validate_image_evidence,
 };
-use super::kitty::KittySession;
 use super::CaptureOutcome;
+use super::kitty::KittySession;
 use std::sync::Arc;
 
 fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let mut line = text
+    let line = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .last()
+        .rev()
+        .find(|_| true)
         .unwrap_or("");
     let mut owned = line.to_string();
     for path in forbidden {
@@ -55,12 +56,19 @@ fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {
     }
 }
 
-fn run_capture_command(program: &str, args: &[String], forbidden: &[&Path]) -> Result<Vec<u8>, ArtifactError> {
+#[cfg(target_os = "linux")]
+fn run_capture_command(
+    program: &str,
+    args: &[String],
+    forbidden: &[&Path],
+) -> Result<Vec<u8>, ArtifactError> {
     let output = Command::new(program).args(args).output().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             ArtifactError::Unavailable(format!("native capture tool '{program}' is not installed"))
         } else {
-            ArtifactError::Unavailable(format!("cannot run native capture tool '{program}': {error}"))
+            ArtifactError::Unavailable(format!(
+                "cannot run native capture tool '{program}': {error}"
+            ))
         }
     })?;
     if !output.status.success() {
@@ -95,7 +103,9 @@ fn capture_platform(
     let dir = tempfile::Builder::new()
         .prefix("nvim-mcp-native-capture-")
         .tempdir()
-        .map_err(|error| ArtifactError::Unavailable(format!("cannot prepare capture buffer: {error}")))?;
+        .map_err(|error| {
+            ArtifactError::Unavailable(format!("cannot prepare capture buffer: {error}"))
+        })?;
     let path = dir.path().join("window.png");
     let args = vec![
         "-l".to_string(),
@@ -130,7 +140,9 @@ fn capture_platform(
         )));
     }
     let bytes = std::fs::read(&path).map_err(|error| {
-        ArtifactError::Unavailable(format!("window capture produced no readable image: {error}"))
+        ArtifactError::Unavailable(format!(
+            "window capture produced no readable image: {error}"
+        ))
     })?;
     if bytes.is_empty() {
         return Err(ArtifactError::Corrupt(
@@ -142,10 +154,8 @@ fn capture_platform(
 
 /// Whether a Wayland-only environment requires an explicit user-selected
 /// ScreenCast portal source before capture can be trusted.
-pub fn wayland_requires_portal(
-    wayland_display: Option<&str>,
-    x11_display: Option<&str>,
-) -> bool {
+#[cfg(any(target_os = "linux", test))]
+pub fn wayland_requires_portal(wayland_display: Option<&str>, x11_display: Option<&str>) -> bool {
     wayland_display.is_some_and(|value| !value.is_empty())
         && x11_display.is_none_or(|value| value.is_empty())
 }
@@ -339,7 +349,8 @@ pub fn capture_kitty_window(
 }
 
 /// Describe the capture capabilities available on this host without capturing.
-pub fn capture_platform_status() -> Value {
+#[cfg(test)]
+pub fn capture_platform_status() -> serde_json::Value {
     json!({
         "platform": platform_label(),
         "mechanism": capture_mechanism(),
@@ -347,7 +358,6 @@ pub fn capture_platform_status() -> Value {
         "wayland_note": "Wayland requires a user-selected ScreenCast portal source; unverifiable sources are refused",
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -378,8 +388,15 @@ mod tests {
         );
         let error = capture_kitty_window(&session, &store, "exp-kitty").unwrap_err();
         assert_eq!(error.code(), "image_unavailable");
-        assert!(store.is_empty(), "no artifact or simulated fallback may be stored");
-        assert!(error.message().contains("Kitty") || error.message().contains("identity") || error.message().contains("window"));
+        assert!(
+            store.is_empty(),
+            "no artifact or simulated fallback may be stored"
+        );
+        assert!(
+            error.message().contains("Kitty")
+                || error.message().contains("identity")
+                || error.message().contains("window")
+        );
     }
 
     #[test]

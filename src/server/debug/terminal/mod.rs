@@ -126,14 +126,19 @@ impl TerminalHandle {
                 if session.is_closed() {
                     return Err("terminal is closed".to_string());
                 }
-                session.observe_text().map_err(|message| {
-                    format!("kitty terminal observation failed: {message}")
-                })
+                session
+                    .observe_text()
+                    .map_err(|message| format!("kitty terminal observation failed: {message}"))
             }
         }
     }
 
-    pub async fn resize(&self, cols: u16, rows: u16, timeout: std::time::Duration) -> Result<Value, String> {
+    pub async fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
         match &self.inner {
             TerminalInner::Pty(session) => {
                 let session = Arc::clone(session);

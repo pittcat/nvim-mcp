@@ -54,8 +54,6 @@ pub struct KittySession {
     output_seq: AtomicU64,
     generation: AtomicU64,
     closed: AtomicBool,
-    initial_cols: AtomicU16,
-    initial_rows: AtomicU16,
     /// PID of the Neovim process discovered over RPC (used for window binding).
     nvim_pid: AtomicU32,
 }
@@ -122,8 +120,7 @@ pub fn parse_ls_json(value: &Value) -> Vec<KittyWindowIdentity> {
                 let pid = parse_id(window.get("pid")).unwrap_or(0) as u32;
                 let columns = window.get("columns").and_then(Value::as_u64).unwrap_or(0) as u16;
                 let lines = window.get("lines").and_then(Value::as_u64).unwrap_or(0) as u16;
-                let platform = extract_platform_window_id(os_window, window)
-                    .or(platform_window_id);
+                let platform = extract_platform_window_id(os_window, window).or(platform_window_id);
                 out.push(KittyWindowIdentity {
                     os_window_id,
                     window_id,
@@ -162,8 +159,6 @@ impl KittySession {
             output_seq: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             closed: AtomicBool::new(false),
-            initial_cols: AtomicU16::new(cols),
-            initial_rows: AtomicU16::new(rows),
             nvim_pid: AtomicU32::new(0),
         })
     }
@@ -241,7 +236,8 @@ impl KittySession {
             self.nvim_pid.store(pid, Ordering::SeqCst);
         }
         let deadline = Instant::now() + timeout;
-        let mut last_error = String::new();
+        #[allow(unused_assignments)]
+        let mut last_error: Option<String> = None;
         loop {
             match self.all_windows() {
                 Ok(windows) => {
@@ -276,7 +272,7 @@ impl KittySession {
                     }
                     if let Some(identity) = matching.first().copied() {
                         if identity.cols == 0 || identity.rows == 0 {
-                            last_error = "kitty window reported zero dimensions".to_string();
+                            last_error = Some("kitty window reported zero dimensions".to_string());
                         } else {
                             let identity = identity.clone();
                             self.cols.store(identity.cols, Ordering::SeqCst);
@@ -289,18 +285,20 @@ impl KittySession {
                             return Ok(identity);
                         }
                     } else {
-                        last_error = format!(
+                        last_error = Some(format!(
                             "no kitty window matched pid {expected_pid} (found {} windows)",
                             windows.len()
-                        );
+                        ));
                     }
                 }
-                Err(error) => last_error = error,
+                Err(error) => last_error = Some(error),
             }
+            let _ = last_error.as_deref();
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "kitty window was not discovered within {} ms: {last_error}",
-                    timeout.as_millis()
+                    "kitty window was not discovered within {} ms: {}",
+                    timeout.as_millis(),
+                    last_error.unwrap_or_else(|| "no response".to_string())
                 ));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -358,7 +356,10 @@ impl KittySession {
         ])?;
         let text = String::from_utf8_lossy(&bytes);
         let text = text.trim_end_matches(['\r', '\n']);
-        let lines: Vec<String> = text.lines().map(|line| line.trim_end().to_string()).collect();
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect();
         let seq = self.output_seq.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(json!({
             "rows": identity.rows,
@@ -417,9 +418,10 @@ impl KittySession {
             "pageup" => "page_up".to_string(),
             "pagedown" => "page_down".to_string(),
             "insert" => "insert".to_string(),
-            other if other.starts_with('f')
-                && other.len() >= 2
-                && other[1..].chars().all(|c| c.is_ascii_digit()) =>
+            other
+                if other.starts_with('f')
+                    && other.len() >= 2
+                    && other[1..].chars().all(|c| c.is_ascii_digit()) =>
             {
                 other.to_string()
             }
@@ -471,12 +473,7 @@ impl KittySession {
                 Ok(())
             }
             KittyKeyAction::Key(name, _) => {
-                let _ = self.run_rc(&[
-                    "send-key",
-                    "--match",
-                    &format!("id:{window_id}"),
-                    name,
-                ])?;
+                let _ = self.run_rc(&["send-key", "--match", &format!("id:{window_id}"), name])?;
                 Ok(())
             }
         }
@@ -515,7 +512,7 @@ impl KittySession {
             _ => {
                 let inner = normalized.trim_start_matches('<').trim_end_matches('>');
                 return self
-                    .recover(&inner.to_string())
+                    .recover(inner)
                     .map_err(|_| format!("unsupported recovery control key: {key}"));
             }
         };

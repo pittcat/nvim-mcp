@@ -24,14 +24,23 @@ pub const MAX_IMAGE_PIXELS: u64 = 16_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactError {
     InvalidDimensions(String),
-    TooLarge { bytes: usize, limit: usize },
-    BudgetExceeded { requested: usize, available: usize },
+    TooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    BudgetExceeded {
+        requested: usize,
+        available: usize,
+    },
     NotFound(String),
     Evicted(String),
     CrossSession(String),
     Corrupt(String),
     Truncated(String),
-    WrongSize { expected: (u32, u32), actual: (u32, u32) },
+    WrongSize {
+        expected: (u32, u32),
+        actual: (u32, u32),
+    },
     Blank,
     MissingGlyphs(Vec<String>),
     Unavailable(String),
@@ -81,10 +90,9 @@ impl ArtifactError {
                 actual.0, actual.1, expected.0, expected.1
             ),
             ArtifactError::Blank => "image is blank (all pixels share one color)".to_string(),
-            ArtifactError::MissingGlyphs(chars) => format!(
-                "missing glyph coverage for characters: {}",
-                chars.join(" ")
-            ),
+            ArtifactError::MissingGlyphs(chars) => {
+                format!("missing glyph coverage for characters: {}", chars.join(" "))
+            }
             ArtifactError::Unavailable(message) => message.clone(),
         }
     }
@@ -444,9 +452,7 @@ pub fn decode_and_validate_png(
         0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
     ];
     if bytes.len() < 8 || bytes[..8] != PNG_SIGNATURE {
-        return Err(ArtifactError::Corrupt(
-            "missing PNG signature".to_string(),
-        ));
+        return Err(ArtifactError::Corrupt("missing PNG signature".to_string()));
     }
     if bytes.len() < 12 || !bytes.ends_with(&IEND) {
         return Err(ArtifactError::Truncated(
@@ -486,9 +492,7 @@ pub fn decode_and_validate_png(
     let frame = reader.next_frame(&mut buffer).map_err(|error| {
         let text = error.to_string();
         match error {
-            png::DecodingError::IoError(io)
-                if io.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
+            png::DecodingError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                 ArtifactError::Truncated(text)
             }
             _ => ArtifactError::Corrupt(text),
@@ -515,7 +519,7 @@ pub fn decode_and_validate_png(
                 return Err(ArtifactError::Corrupt("unsupported RGB depth".to_string()));
             }
             let mut out = Vec::with_capacity(raw.len() / 3 * 4);
-            for pixel in raw.chunks_exact(3) {
+            for pixel in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(pixel);
                 out.push(255);
             }
@@ -547,7 +551,7 @@ pub fn decode_and_validate_png(
     let mut colors = std::collections::HashSet::new();
     let mut background = None;
     let mut non_background = 0usize;
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         let color = (pixel[0], pixel[1], pixel[2], pixel[3]);
         colors.insert(color);
         match background {
@@ -594,8 +598,7 @@ pub fn validate_image_evidence(
 
 /// Small standard base64 encoder for explicit MCP image content responses.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -656,9 +659,14 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
 mod tests {
     use super::*;
 
-    fn tiny_png(width: u32, height: u32, fill: [u8; 4], dot: Option<(u32, u32, [u8; 4])>) -> Vec<u8> {
+    fn tiny_png(
+        width: u32,
+        height: u32,
+        fill: [u8; 4],
+        dot: Option<(u32, u32, [u8; 4])>,
+    ) -> Vec<u8> {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&fill);
         }
         if let Some((x, y, color)) = dot {
@@ -679,7 +687,9 @@ mod tests {
         let valid = tiny_png(4, 4, [10, 20, 30, 255], Some((1, 1, [255, 255, 255, 255])));
         assert!(decode_and_validate_png(&valid, Some((4, 4))).is_ok());
         assert_eq!(
-            decode_and_validate_png(&valid, Some((5, 4))).unwrap_err().code(),
+            decode_and_validate_png(&valid, Some((5, 4)))
+                .unwrap_err()
+                .code(),
             "image_wrong_size"
         );
         assert_eq!(
@@ -693,9 +703,7 @@ mod tests {
         assert!(decode_and_validate_png(&random, None).is_err());
         let truncated = &valid[..valid.len() - 8];
         assert_eq!(
-            decode_and_validate_png(truncated, None)
-                .unwrap_err()
-                .code(),
+            decode_and_validate_png(truncated, None).unwrap_err().code(),
             "image_truncated"
         );
     }
@@ -712,7 +720,9 @@ mod tests {
     #[test]
     fn t073_pixel_budget_is_checked_before_allocation() {
         assert_eq!(
-            checked_pixel_count(0, 10, MAX_IMAGE_PIXELS).unwrap_err().code(),
+            checked_pixel_count(0, 10, MAX_IMAGE_PIXELS)
+                .unwrap_err()
+                .code(),
             "invalid_image_dimensions"
         );
         assert!(checked_pixel_count(5000, 4000, MAX_IMAGE_PIXELS).is_err());

@@ -16,9 +16,7 @@ use tokio::task::JoinHandle;
 use crate::neovim::client::Notification;
 
 use super::grid::{Frame, GridError, UiProcessor};
-use super::history::{
-    FrameStore, HistoryError, UiState, WaitCondition, WaitEvent, WaitTracker,
-};
+use super::history::{FrameStore, HistoryError, UiState, WaitCondition, WaitEvent, WaitTracker};
 
 pub struct UiRuntime {
     pub store: StdMutex<FrameStore>,
@@ -161,7 +159,10 @@ impl UiRuntime {
 
     /// Apply one `redraw` notification to the shared processor and publish
     /// every complete frame it produced. Returns the published frames.
-    pub fn apply_notification(&self, args: &[rmpv::Value]) -> Result<Vec<std::sync::Arc<Frame>>, GridError> {
+    pub fn apply_notification(
+        &self,
+        args: &[rmpv::Value],
+    ) -> Result<Vec<std::sync::Arc<Frame>>, GridError> {
         let frames = {
             let mut processor = self.processor_lock();
             processor.apply_notification(args)?
@@ -477,7 +478,7 @@ impl UiRuntime {
                 other => return other,
             }
             let tick_sleep = if condition == WaitCondition::Idle && idle_ms > 0 {
-                Duration::from_millis(idle_ms.min(10).max(1))
+                Duration::from_millis(idle_ms.clamp(1, 10))
             } else {
                 Duration::from_millis(5)
             };
@@ -648,7 +649,12 @@ mod tests {
             .apply_notification(&redraw(vec![grid_line(0, 0, vec![cell("old")]), flush()]))
             .unwrap();
         let old = runtime
-            .wait_for_frame(before, Some(20), Some(2), Instant::now() + Duration::from_millis(50))
+            .wait_for_frame(
+                before,
+                Some(20),
+                Some(2),
+                Instant::now() + Duration::from_millis(50),
+            )
             .await
             .unwrap();
         let old_id = old.frame_id.clone();

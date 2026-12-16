@@ -368,18 +368,6 @@ impl UiProcessor {
         processor
     }
 
-    /// Replace the grid with a blank baseline for a new attachment. Sequence
-    /// numbers continue unless the caller starts a new generation.
-    pub fn reset_baseline(&mut self, width: u16, height: u16) {
-        self.width = width.max(1);
-        self.height = height.max(1);
-        self.cells = vec![Cell::default(); usize::from(self.width) * usize::from(self.height)];
-        self.cursor = Cursor::default();
-        self.mode.clear();
-        self.invalid = false;
-        self.error = None;
-    }
-
     pub fn mark_invalid(&mut self, error: GridError) {
         self.invalid = true;
         self.error = Some(error);
@@ -395,10 +383,7 @@ impl UiProcessor {
     /// Apply one redraw notification, returning every complete frame produced
     /// by `flush` events in order. A malformed primary-grid event marks the
     /// processor invalid and returns an error without publishing a frame.
-    pub fn apply_notification(
-        &mut self,
-        args: &[rmpv::Value],
-    ) -> Result<Vec<Frame>, GridError> {
+    pub fn apply_notification(&mut self, args: &[rmpv::Value]) -> Result<Vec<Frame>, GridError> {
         if self.invalid {
             let error = self
                 .error
@@ -423,7 +408,10 @@ impl UiProcessor {
                         self.flushes += 1;
                         if !event[1..].is_empty() {
                             // Some protocol versions carry extra module arrays.
-                            if !event[1..].iter().all(|value| value.is_array() || value.is_nil()) {
+                            if !event[1..]
+                                .iter()
+                                .all(|value| value.is_array() || value.is_nil())
+                            {
                                 return Err(GridError::MalformedEvent(
                                     "flush has an invalid trailing payload".to_string(),
                                 ));
@@ -484,8 +472,7 @@ impl UiProcessor {
                             }
                             if payload.len() < 7 {
                                 return Err(GridError::MalformedEvent(
-                                    "grid_scroll requires top, bot, left, right, rows, cols"
-                                        .into(),
+                                    "grid_scroll requires top, bot, left, right, rows, cols".into(),
                                 ));
                             }
                             let top = payload[1].as_u64_or_err("grid_scroll top")? as usize;
@@ -493,10 +480,14 @@ impl UiProcessor {
                             let left = payload[3].as_u64_or_err("grid_scroll left")? as usize;
                             let right = payload[4].as_u64_or_err("grid_scroll right")? as usize;
                             let rows = signed(&payload[5]).ok_or_else(|| {
-                                GridError::MalformedEvent("grid_scroll rows is not an integer".into())
+                                GridError::MalformedEvent(
+                                    "grid_scroll rows is not an integer".into(),
+                                )
                             })?;
                             let cols = signed(&payload[6]).ok_or_else(|| {
-                                GridError::MalformedEvent("grid_scroll cols is not an integer".into())
+                                GridError::MalformedEvent(
+                                    "grid_scroll cols is not an integer".into(),
+                                )
                             })?;
                             self.scroll(top, bottom, left, right, rows, cols)?;
                         }
@@ -505,16 +496,14 @@ impl UiProcessor {
                         self.grid_line_events += 1;
                         let payloads = event_payloads(rest, "grid_line")?;
                         for payload in payloads {
-                            self.apply_grid_line(&payload)?;
+                            self.apply_grid_line(payload)?;
                         }
                     }
                     "grid_cursor_goto" => {
                         let payloads = event_payloads(rest, "grid_cursor_goto")?;
                         for payload in payloads {
                             let grid = payload.first().and_then(unsigned).ok_or_else(|| {
-                                GridError::MalformedEvent(
-                                    "grid_cursor_goto lacks grid id".into(),
-                                )
+                                GridError::MalformedEvent("grid_cursor_goto lacks grid id".into())
                             })?;
                             if grid != PRIMARY_GRID as u64 {
                                 continue;
@@ -565,15 +554,40 @@ impl UiProcessor {
                     }
                     // Events for other grids (floats, message, popupmenu) and
                     // informational events do not alter the primary text grid.
-                    "default_colors_set" | "hl_attr_define" | "hl_group_set"
-                    | "option_set" | "mode_info_set" | "busy_start" | "busy_stop"
-                    | "mouse_on" | "mouse_off" | "bell" | "visual_bell" | "suspend"
-                    | "set_title" | "set_icon" | "win_viewport" | "win_extmark"
-                    | "msg_show" | "msg_clear" | "msg_history_show" | "msg_ruler"
-                    | "popupmenu_show" | "popupmenu_select" | "popupmenu_hide"
-                    | "cmdline_show" | "cmdline_pos" | "cmdline_hide" | "cmdline_block_show"
-                    | "cmdline_block_append" | "cmdline_block_hide" | "wildmenu_show"
-                    | "wildmenu_select" | "wildmenu_hide" | "tabline" | "ui_enter"
+                    "default_colors_set"
+                    | "hl_attr_define"
+                    | "hl_group_set"
+                    | "option_set"
+                    | "mode_info_set"
+                    | "busy_start"
+                    | "busy_stop"
+                    | "mouse_on"
+                    | "mouse_off"
+                    | "bell"
+                    | "visual_bell"
+                    | "suspend"
+                    | "set_title"
+                    | "set_icon"
+                    | "win_viewport"
+                    | "win_extmark"
+                    | "msg_show"
+                    | "msg_clear"
+                    | "msg_history_show"
+                    | "msg_ruler"
+                    | "popupmenu_show"
+                    | "popupmenu_select"
+                    | "popupmenu_hide"
+                    | "cmdline_show"
+                    | "cmdline_pos"
+                    | "cmdline_hide"
+                    | "cmdline_block_show"
+                    | "cmdline_block_append"
+                    | "cmdline_block_hide"
+                    | "wildmenu_show"
+                    | "wildmenu_select"
+                    | "wildmenu_hide"
+                    | "tabline"
+                    | "ui_enter"
                     | "ui_leave" => {}
                     other => {
                         // Unknown secondary grid events are ignored unless they
@@ -599,7 +613,9 @@ impl UiProcessor {
             let src = row * usize::from(self.width);
             let dst = row * usize::from(cols);
             for col in 0..copy_cols {
-                if let (Some(cell), Some(target)) = (self.cells.get(src + col), cells.get_mut(dst + col)) {
+                if let (Some(cell), Some(target)) =
+                    (self.cells.get(src + col), cells.get_mut(dst + col))
+                {
                     *target = cell.clone();
                 }
             }
@@ -704,9 +720,7 @@ impl UiProcessor {
                 ));
             };
             let Some(first) = tuple.first() else {
-                return Err(GridError::MalformedEvent(
-                    "grid_line cell is empty".into(),
-                ));
+                return Err(GridError::MalformedEvent("grid_line cell is empty".into()));
             };
             let text = rmpv_string(first).ok_or_else(|| {
                 GridError::InvalidEncoding("grid_line cell text is not a string".into())
@@ -782,12 +796,6 @@ impl UiProcessor {
             basis: "nvim_ui_attach ext_linegrid grid_line notifications".to_string(),
         }
     }
-
-    /// Advance the frame sequence and publish a frame. Used by callers that
-    /// submit complete frames outside `flush` (for example a PTY snapshot).
-    pub fn set_next_seq(&mut self, seq: u64) {
-        self.seq = seq;
-    }
 }
 
 trait UnsignedExt {
@@ -796,9 +804,8 @@ trait UnsignedExt {
 
 impl UnsignedExt for rmpv::Value {
     fn as_u64_or_err(&self, field: &str) -> Result<u64, GridError> {
-        unsigned(self).ok_or_else(|| {
-            GridError::MalformedEvent(format!("{field} is not an unsigned integer"))
-        })
+        unsigned(self)
+            .ok_or_else(|| GridError::MalformedEvent(format!("{field} is not an unsigned integer")))
     }
 }
 
@@ -815,7 +822,10 @@ fn event_payloads<'a>(
             "{event} has no arguments"
         )));
     }
-    if rest.iter().all(|value| matches!(value, rmpv::Value::Array(_))) {
+    if rest
+        .iter()
+        .all(|value| matches!(value, rmpv::Value::Array(_)))
+    {
         let mut payloads = Vec::with_capacity(rest.len());
         for value in rest {
             if let rmpv::Value::Array(items) = value {
@@ -831,6 +841,7 @@ fn event_payloads<'a>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::needless_range_loop, clippy::chunks_exact_to_as_chunks)]
     use super::*;
 
     fn s(text: &str) -> rmpv::Value {
@@ -880,13 +891,6 @@ mod tests {
 
     fn resize(cols: usize, rows: usize) -> rmpv::Value {
         ev("grid_resize", &[vec![i(1), i(cols as i64), i(rows as i64)]])
-    }
-
-    fn cursor(row: usize, col: usize) -> rmpv::Value {
-        ev(
-            "grid_cursor_goto",
-            &[vec![i(1), i(row as i64), i(col as i64)]],
-        )
     }
 
     fn flush() -> rmpv::Value {
@@ -996,7 +1000,11 @@ mod tests {
             grid_line(
                 0,
                 0,
-                vec![cell_hl("X", 2), cell_repeat(" ", 2, 49), cell_repeat(" ", 0, 0)],
+                vec![
+                    cell_hl("X", 2),
+                    cell_repeat(" ", 2, 49),
+                    cell_repeat(" ", 0, 0),
+                ],
             ),
             grid_line(1, 0, vec![cell("NEXT")]),
             grid_line(0, 2, vec![cell("Y")]),
@@ -1014,10 +1022,7 @@ mod tests {
             .map(|row| (0..w).map(|col| format!("{row}{col}")).collect())
             .collect();
         let mut processor = UiProcessor::new(w as u16, h as u16, 1);
-        let initial_cells: Vec<rmpv::Value> = expected[0]
-            .iter()
-            .map(|text| cell(text))
-            .collect();
+        let initial_cells: Vec<rmpv::Value> = expected[0].iter().map(|text| cell(text)).collect();
         // Fill each row with unique two-char labels using repeat=1 tuples.
         let mut events = Vec::new();
         for row in 0..h {
@@ -1130,7 +1135,9 @@ mod tests {
         let h = 6usize;
         let mut seed = 0x1234_5678u64;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
         let mut model: Vec<Vec<String>> = vec![vec![" ".to_string(); w]; h];
@@ -1145,9 +1152,11 @@ mod tests {
             for c in col..col + count {
                 model[row][c] = ch.clone();
             }
-            let mut events = vec![
-                grid_line(row, col, vec![cell_repeat(&ch, 0, repeat as i64)]),
-            ];
+            let mut events = vec![grid_line(
+                row,
+                col,
+                vec![cell_repeat(&ch, 0, repeat as i64)],
+            )];
             if bias % 7 == 0 {
                 // Scroll a small region using the same protocol semantics.
                 let rows = if next() % 2 == 0 { 1i64 } else { -1i64 };
@@ -1162,7 +1171,15 @@ mod tests {
                 }
                 events.push(ev(
                     "grid_scroll",
-                    &[vec![i(1), i(0), i(h as i64), i(0), i(w as i64), i(rows), i(0)]],
+                    &[vec![
+                        i(1),
+                        i(0),
+                        i(h as i64),
+                        i(0),
+                        i(w as i64),
+                        i(rows),
+                        i(0),
+                    ]],
                 ));
             }
             events.push(flush());
@@ -1186,7 +1203,13 @@ mod tests {
                 flush(),
             ]),
             redraw(vec![ev("grid_line", &[vec![i(1), i(0)]]), flush()]),
-            redraw(vec![ev("grid_scroll", &[vec![i(1), i(0), i(99), i(0), i(0), i(1), i(0)]]), flush()]),
+            redraw(vec![
+                ev(
+                    "grid_scroll",
+                    &[vec![i(1), i(0), i(99), i(0), i(0), i(1), i(0)]],
+                ),
+                flush(),
+            ]),
             vec![rmpv::Value::Array(vec![i(1)])],
         ];
         for (case_index, args) in cases.into_iter().enumerate() {
@@ -1195,7 +1218,10 @@ mod tests {
             assert!(result.is_err(), "case {case_index}");
             assert!(processor.invalid, "case {case_index}");
             let second = processor.apply_notification(&redraw(vec![flush()]));
-            assert!(second.is_err(), "case {case_index} must not recover without baseline");
+            assert!(
+                second.is_err(),
+                "case {case_index} must not recover without baseline"
+            );
         }
     }
 }

@@ -62,7 +62,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
         return (text.to_string(), false);
     }
     let mut shortened: String = text.chars().take(max_chars.saturating_sub(24)).collect();
-    let omitted = text.chars().count().saturating_sub(shortened.chars().count());
+    let omitted = text
+        .chars()
+        .count()
+        .saturating_sub(shortened.chars().count());
     shortened.push_str(&format!("…[truncated {omitted} chars]"));
     (shortened, true)
 }
@@ -72,9 +75,7 @@ fn sanitize_message(text: &str) -> String {
     // could alter terminal output or logs.
     text.chars()
         .map(|character| {
-            if character == '\t' {
-                ' '
-            } else if character.is_control() {
+            if character == '\t' || character.is_control() {
                 ' '
             } else {
                 character
@@ -174,10 +175,7 @@ pub fn parse_report_lines(
 
 /// Parse startup messages into diagnostics. Duplicate messages keep count and
 /// maintain their original severity where recognizable.
-pub fn parse_startup_messages(
-    lines: &[String],
-    max_message_chars: usize,
-) -> Vec<HealthDiagnostic> {
+pub fn parse_startup_messages(lines: &[String], max_message_chars: usize) -> Vec<HealthDiagnostic> {
     let mut diagnostics: Vec<HealthDiagnostic> = Vec::new();
     for raw in lines {
         let trimmed = raw.trim();
@@ -187,7 +185,10 @@ pub fn parse_startup_messages(
         let (original_level, message) = if let Some(parsed) = parse_level_line(trimmed) {
             parsed
         } else if let Some(rest) = trimmed.strip_prefix("Error detected while processing") {
-            ("ERROR".to_string(), format!("Error detected while processing{rest}"))
+            (
+                "ERROR".to_string(),
+                format!("Error detected while processing{rest}"),
+            )
         } else if trimmed.starts_with('E') && trimmed.contains(':') {
             ("ERROR".to_string(), trimmed.to_string())
         } else if trimmed.to_ascii_uppercase().starts_with("WARNING") {
@@ -265,13 +266,9 @@ fn normalize_lazy(plugin_info: Option<&Value>) -> Value {
         .get("installed")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| {
-            as_status(lazy, "status")
-                .is_some_and(|status| status != "not_installed")
+            as_status(lazy, "status").is_some_and(|status| status != "not_installed")
         });
-    let loaded = lazy
-        .get("loaded")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let loaded = lazy.get("loaded").and_then(Value::as_bool).unwrap_or(false);
     let status = if let Some(status) = as_status(lazy, "status") {
         status
     } else if !installed {
@@ -354,28 +351,18 @@ pub fn summarize_components(
                     })
                     .unwrap_or_default();
                 let original_line_count = report_lines.len();
-                let truncated_lines = original_line_count
-                    .saturating_sub(budget.max_lines_per_component);
+                let truncated_lines =
+                    original_line_count.saturating_sub(budget.max_lines_per_component);
                 let kept_lines: Vec<String> = report_lines
                     .into_iter()
                     .take(budget.max_lines_per_component)
                     .collect();
-                let original_errors = report
-                    .get("errors")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let original_warnings = report
-                    .get("warnings")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let original_errors = report.get("errors").and_then(Value::as_u64).unwrap_or(0);
+                let original_warnings = report.get("warnings").and_then(Value::as_u64).unwrap_or(0);
                 let base_source = format!("component:{}", input.component);
-                let diagnostics = parse_report_lines(
-                    &kept_lines,
-                    &base_source,
-                    budget.max_message_chars,
-                );
-                let (diagnostics, _) =
-                    merge_diagnostics(vec![diagnostics], usize::MAX);
+                let diagnostics =
+                    parse_report_lines(&kept_lines, &base_source, budget.max_message_chars);
+                let (diagnostics, _) = merge_diagnostics(vec![diagnostics], usize::MAX);
                 let per_item_truncated = diagnostics.len().saturating_sub(budget.max_diagnostics);
                 let displayed_diagnostics: Vec<HealthDiagnostic> = diagnostics
                     .iter()
@@ -392,7 +379,7 @@ pub fn summarize_components(
                         }
                     }
                     "component_missing" => "not_installed",
-                    other if other == "timeout" => "timeout",
+                    "timeout" => "timeout",
                     _ => "not_collected",
                 };
                 let healthy = status == "ok";
@@ -448,7 +435,8 @@ pub fn summarize_components(
                 let bucket = status;
                 counts[bucket] = json!(counts[bucket].as_u64().unwrap_or(0) + 1);
                 complete = false;
-                let truncated_note = truncate_chars(&sanitize_message(&message), budget.max_message_chars);
+                let truncated_note =
+                    truncate_chars(&sanitize_message(&message), budget.max_message_chars);
                 item["status"] = json!(status);
                 item["healthy"] = json!(false);
                 item["original_status"] = json!(code);
@@ -468,8 +456,7 @@ pub fn summarize_components(
         items.push(item);
     }
 
-    let startup_diagnostics =
-        parse_startup_messages(&startup_lines, budget.max_message_chars);
+    let startup_diagnostics = parse_startup_messages(&startup_lines, budget.max_message_chars);
     let startup_errors: u64 = startup_diagnostics
         .iter()
         .filter(|entry| entry.level == "error")
@@ -482,7 +469,10 @@ pub fn summarize_components(
         .sum();
 
     let lazy = normalize_lazy(plugin_info);
-    let lazy_status = lazy.get("status").and_then(Value::as_str).unwrap_or("unknown");
+    let lazy_status = lazy
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     if lazy_status == "not_installed" {
         warnings.push("lazy.nvim is not installed; other checks were still collected".to_string());
     }
@@ -515,8 +505,7 @@ pub fn summarize_components(
                 _ => None,
             })
             .collect();
-        plugin_load_diagnostics =
-            parse_startup_messages(&source_lines, budget.max_message_chars);
+        plugin_load_diagnostics = parse_startup_messages(&source_lines, budget.max_message_chars);
         for entry in &mut plugin_load_diagnostics {
             entry.source = "plugin_load_errors".to_string();
         }
@@ -534,9 +523,9 @@ pub fn summarize_components(
         ));
     }
 
-    let all_ok = items.iter().all(|item| {
-        item.get("status").and_then(Value::as_str) == Some("ok")
-    });
+    let all_ok = items
+        .iter()
+        .all(|item| item.get("status").and_then(Value::as_str) == Some("ok"));
     let any_failed = items
         .iter()
         .any(|item| item.get("status").and_then(Value::as_str) != Some("ok"));
@@ -615,6 +604,7 @@ pub fn summarize_components(
 /// Convert a raw check report into the summary component result shape without
 /// spawning anything. Used by tests and callers aggregating already-collected
 /// reports.
+#[cfg(test)]
 pub fn component_from_report(component: &str, report: Value) -> ComponentInput {
     ComponentInput {
         component: component.to_string(),
@@ -673,7 +663,10 @@ mod tests {
             5,
             &HealthBudget::default(),
         );
-        assert_eq!(summary["plugins"]["lazy_nvim"]["status"], json!("not_installed"));
+        assert_eq!(
+            summary["plugins"]["lazy_nvim"]["status"],
+            json!("not_installed")
+        );
         assert_eq!(summary["components"][0]["status"], json!("ok"));
         assert_eq!(summary["healthy"], json!(true));
         assert!(
@@ -681,7 +674,10 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|warning| warning.as_str().unwrap().contains("lazy.nvim is not installed"))
+                .any(|warning| warning
+                    .as_str()
+                    .unwrap()
+                    .contains("lazy.nvim is not installed"))
         );
     }
 
@@ -750,20 +746,15 @@ mod tests {
         assert_eq!(startup_error.source, "messages");
 
         // Merging preserves distinct sources while combining identical ones.
-        let a = parse_report_lines(
-            &["WARNING: same".to_string()],
-            "component:a",
-            512,
-        );
-        let b = parse_report_lines(
-            &["WARNING: same".to_string()],
-            "component:b",
-            512,
-        );
+        let a = parse_report_lines(&["WARNING: same".to_string()], "component:a", 512);
+        let b = parse_report_lines(&["WARNING: same".to_string()], "component:b", 512);
         let (merged, dropped) = merge_diagnostics(vec![a.clone(), a, b], 100);
         assert_eq!(dropped, 0);
         assert_eq!(merged.len(), 2);
-        let combined_a = merged.iter().find(|entry| entry.source == "component:a").unwrap();
+        let combined_a = merged
+            .iter()
+            .find(|entry| entry.source == "component:a")
+            .unwrap();
         assert_eq!(combined_a.count, 2);
         assert!(merged.iter().any(|entry| entry.source == "component:b"));
     }
@@ -797,7 +788,10 @@ mod tests {
         assert_eq!(report_error["components"][0]["status"], json!("error"));
         assert_eq!(report_error["components"][0]["errors"], json!(1));
         assert_eq!(report_error["status"], json!("error"));
-        assert_ne!(missing["components"][0]["status"], report_error["components"][0]["status"]);
+        assert_ne!(
+            missing["components"][0]["status"],
+            report_error["components"][0]["status"]
+        );
     }
 
     #[test]
@@ -841,7 +835,10 @@ mod tests {
         assert_eq!(item["truncated"], json!(true));
         assert_eq!(item["truncated_lines"], json!(9));
         assert_eq!(summary["truncated"], json!(true));
-        assert_eq!(summary["components"][0]["report"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            summary["components"][0]["report"].as_array().unwrap().len(),
+            2
+        );
     }
 
     #[test]

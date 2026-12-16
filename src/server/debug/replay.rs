@@ -10,15 +10,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::sandbox::{ResolvedInput, Sandbox, SandboxError, SandboxSpec, UiBackend, resolve};
-use crate::neovim::client::NeovimClientTrait;
-use crate::neovim::ui::grid::{MAX_GRID_COLS, MAX_GRID_ROWS};
-use crate::neovim::ui::history::{MAX_TEXT_BYTES, parse_condition, WaitCondition, WaitEvent};
-use crate::neovim::ui::{Frame, HistoryError};
 use super::tests::{TestRunner, run_tests};
 use super::{
     LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_OBSERVE, LUA_RELOAD,
     LUA_RUNTIME, bound_records, now_rfc3339, page_size,
 };
+use crate::neovim::client::NeovimClientTrait;
+use crate::neovim::ui::grid::{MAX_GRID_COLS, MAX_GRID_ROWS};
+use crate::neovim::ui::history::{MAX_TEXT_BYTES, WaitCondition, WaitEvent, parse_condition};
+use crate::neovim::ui::{Frame, HistoryError};
 
 /// Default deadline for one step.
 pub const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,6 +71,7 @@ impl KeyInputMode {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Step {
@@ -867,7 +868,11 @@ fn history_failure(error: HistoryError) -> (StepStatus, String, Option<Value>) {
         "message": error.message(),
         "resync_required": matches!(error, HistoryError::DesyncRequired(_) | HistoryError::StaleGeneration(_)),
     });
-    (status, format!("{}: {}", error.code(), error.message()), Some(evidence))
+    (
+        status,
+        format!("{}: {}", error.code(), error.message()),
+        Some(evidence),
+    )
 }
 
 /// Capture one complete frame from a temporary UI attachment. Notifications are
@@ -921,7 +926,10 @@ async fn capture_temporary_screen(
             sandbox.ui.invalidate_frame_store("ui attach timed out");
             return Err((
                 StepStatus::Timeout,
-                format!("nvim_ui_attach did not return within {} ms", timeout.as_millis()),
+                format!(
+                    "nvim_ui_attach did not return within {} ms",
+                    timeout.as_millis()
+                ),
                 Some(json!({
                     "error_type": "ui_attach_timeout",
                     "cleanup": { "attached": false },
@@ -1099,29 +1107,37 @@ async fn resize_persistent_screen(
     {
         return Ok(std::sync::Arc::clone(frame));
     }
-    client.ui_try_resize(i64::from(width), i64::from(height)).await.map_err(|error| {
-        (
-            StepStatus::Error,
-            format!("ui resize failed: {error}"),
-            Some(json!({
-                "error_type": "ui_resize_failed",
-                "message": error.to_string(),
-                "actual": { "width": before_seq, "height": 0 },
-            })),
-        )
-    })?;
+    client
+        .ui_try_resize(i64::from(width), i64::from(height))
+        .await
+        .map_err(|error| {
+            (
+                StepStatus::Error,
+                format!("ui resize failed: {error}"),
+                Some(json!({
+                    "error_type": "ui_resize_failed",
+                    "message": error.to_string(),
+                    "actual": { "width": before_seq, "height": 0 },
+                })),
+            )
+        })?;
     sandbox.ui.set_attached_size(width, height);
     let timeout = timeout.clamp(Duration::from_millis(100), MAX_STEP_TIMEOUT);
     match sandbox
         .ui
-        .wait_for_frame(before_seq, Some(width), Some(height), Instant::now() + timeout)
+        .wait_for_frame(
+            before_seq,
+            Some(width),
+            Some(height),
+            Instant::now() + timeout,
+        )
         .await
     {
         Ok(frame) => Ok(frame),
         Err(error) => {
-            let actual = sandbox.ui.latest().ok().map(|frame| {
-                json!({ "width": frame.width, "height": frame.height, "seq": frame.seq })
-            });
+            let actual = sandbox.ui.latest().ok().map(
+                |frame| json!({ "width": frame.width, "height": frame.height, "seq": frame.seq }),
+            );
             Err((
                 StepStatus::Timeout,
                 format!(
@@ -1155,15 +1171,17 @@ async fn ensure_persistent_readable(
         .lock()
         .map(|store| store.state())
         .unwrap_or(crate::neovim::ui::history::UiState::Desynced);
-    if state == crate::neovim::ui::history::UiState::Readable {
-        if let Ok(frame) = sandbox.ui.latest() {
-            return Ok(frame);
-        }
+    if state == crate::neovim::ui::history::UiState::Readable
+        && let Ok(frame) = sandbox.ui.latest()
+    {
+        return Ok(frame);
     }
     let client = sandbox.client();
     let _ = client.ui_detach().await;
     let (_generation, before_seq) =
-        sandbox.ui.prepare_attach(width, height, true, "reattach after desync");
+        sandbox
+            .ui
+            .prepare_attach(width, height, true, "reattach after desync");
     client
         .ui_attach(i64::from(width), i64::from(height))
         .await
@@ -1180,12 +1198,20 @@ async fn ensure_persistent_readable(
     let timeout = timeout.clamp(Duration::from_millis(100), MAX_STEP_TIMEOUT);
     sandbox
         .ui
-        .wait_for_frame(before_seq, Some(width), Some(height), Instant::now() + timeout)
+        .wait_for_frame(
+            before_seq,
+            Some(width),
+            Some(height),
+            Instant::now() + timeout,
+        )
         .await
         .map_err(|error| {
             (
                 StepStatus::Error,
-                format!("persistent UI did not publish a new baseline frame ({})", error.code()),
+                format!(
+                    "persistent UI did not publish a new baseline frame ({})",
+                    error.code()
+                ),
                 Some(json!({
                     "error_type": "ui_resync_failed",
                     "message": error.code(),
@@ -1230,7 +1256,11 @@ async fn refresh_persistent_screen(
         Ok(Err(error)) => Some(error.to_string()),
         Err(_) => Some("redraw request timed out".to_string()),
     };
-    match sandbox.ui.wait_for_frame(before_seq, None, None, deadline).await {
+    match sandbox
+        .ui
+        .wait_for_frame(before_seq, None, None, deadline)
+        .await
+    {
         Ok(frame) => Ok(frame),
         Err(error) => {
             let status = if redraw_error.is_none() {
@@ -1261,6 +1291,7 @@ async fn refresh_persistent_screen(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persistent_screen_page(
     sandbox: &Sandbox,
     frame_id: Option<&str>,
@@ -1311,10 +1342,16 @@ async fn screen_wait_step(
             "message": format!("unknown screen wait condition: {condition_raw}"),
             "condition": condition_raw,
         });
-        return Err((StepStatus::Error, evidence["message"].as_str().unwrap().to_string(), Some(evidence)));
+        return Err((
+            StepStatus::Error,
+            evidence["message"].as_str().unwrap().to_string(),
+            Some(evidence),
+        ));
     };
-    if matches!(condition, WaitCondition::TextPresent | WaitCondition::TextAbsent)
-        && text.is_none_or(str::is_empty)
+    if matches!(
+        condition,
+        WaitCondition::TextPresent | WaitCondition::TextAbsent
+    ) && text.is_none_or(str::is_empty)
     {
         let error = HistoryError::EmptyText;
         return Err((StepStatus::Error, error.message(), Some(error.to_json())));
@@ -1334,7 +1371,13 @@ async fn screen_wait_step(
     });
     let event = sandbox
         .ui
-        .wait_for_condition(condition, text.map(str::to_string), since_frame, wait_ms, idle)
+        .wait_for_condition(
+            condition,
+            text.map(str::to_string),
+            since_frame,
+            wait_ms,
+            idle,
+        )
         .await;
     let wait_evidence = |data: Value| {
         let mut object = data;
@@ -1437,7 +1480,7 @@ async fn screen_wait_step(
 }
 
 fn normalize_path_segments(path: &str) -> Vec<String> {
-    let mut normalized = path.replace('[', ".").replace(']', ".");
+    let mut normalized = path.replace(['[', ']'], ".");
     if let Some(rest) = normalized.strip_prefix('.') {
         normalized = rest.to_string();
     }
@@ -1506,8 +1549,16 @@ fn select_float(
             return Ok((find_win(win), None));
         }
         let root_keys = [
-            "floats", "windows", "tabpage", "frame", "lines", "cursor", "mode", "size",
-            "source", "observation",
+            "floats",
+            "windows",
+            "tabpage",
+            "frame",
+            "lines",
+            "cursor",
+            "mode",
+            "size",
+            "source",
+            "observation",
         ];
         let first = normalize_path_segments(trimmed)
             .into_iter()
@@ -1581,7 +1632,13 @@ async fn screen_assert_step(
         let first = normalized.split('.').next().unwrap_or("");
         matches!(
             first,
-            "floats" | "windows" | "visible" | "occluded" | "float_count" | "count" | "visible_count"
+            "floats"
+                | "windows"
+                | "visible"
+                | "occluded"
+                | "float_count"
+                | "count"
+                | "visible_count"
         )
     });
     let needs_floats = args.float_path.is_some()
@@ -1603,6 +1660,7 @@ async fn screen_assert_step(
         None => sandbox.ui.latest().ok(),
     };
 
+    #[allow(clippy::needless_late_init)]
     let evidence;
     let mut frame_seq_before = None;
     let mut frame_seq_after = None;
@@ -1651,8 +1709,8 @@ async fn screen_assert_step(
             let after = sandbox.ui.latest().ok();
             frame_seq_after = after.as_ref().map(|frame| frame.seq);
             let after_generation = after.as_ref().map(|frame| frame.generation);
-            let changed = before_generation != after_generation
-                || frame_seq_before != frame_seq_after;
+            let changed =
+                before_generation != after_generation || frame_seq_before != frame_seq_after;
             if !changed {
                 stable_froats = probe;
                 stable_query = query_result;
@@ -1678,7 +1736,10 @@ async fn screen_assert_step(
             let mut failure = inconsistent;
             if let Some(map) = failure.as_object_mut() {
                 map.insert("step".to_string(), json!(index));
-                map.insert("frame_id".to_string(), json!(frame.as_ref().map(|f| f.frame_id.clone())));
+                map.insert(
+                    "frame_id".to_string(),
+                    json!(frame.as_ref().map(|f| f.frame_id.clone())),
+                );
                 map.insert("window".to_string(), json!(args.window));
                 map.insert("actual".to_string(), Value::Null);
                 map.insert("expected".to_string(), Value::Null);
@@ -1739,29 +1800,41 @@ async fn screen_assert_step(
                 .clone()
                 .or_else(|| args.text.clone().map(Value::String))
                 .ok_or_else(|| "path assertion requires value or text".to_string())?;
-            let normalized_first = normalize_path_segments(path).into_iter().next().unwrap_or_default();
+            let normalized_first = normalize_path_segments(path)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let root_key = matches!(
                 normalized_first.as_str(),
-                "floats" | "windows" | "tabpage" | "frame" | "lines" | "cursor" | "mode" | "size" | "observation"
+                "floats"
+                    | "windows"
+                    | "tabpage"
+                    | "frame"
+                    | "lines"
+                    | "cursor"
+                    | "mode"
+                    | "size"
+                    | "observation"
             );
-            let (actual, source_kind, win) = if (args.float_path.is_some() || args.window.is_some()) && !root_key {
-                let (target, direct) = select_float(&evidence, &args)?;
-                if let Some(direct) = direct {
-                    let value = if direct.is_object() || direct.is_array() {
-                        extract_path(&direct, path)
+            let (actual, source_kind, win) =
+                if (args.float_path.is_some() || args.window.is_some()) && !root_key {
+                    let (target, direct) = select_float(&evidence, &args)?;
+                    if let Some(direct) = direct {
+                        let value = if direct.is_object() || direct.is_array() {
+                            extract_path(&direct, path)
+                        } else {
+                            Some(direct)
+                        };
+                        (value, "float", args.window)
+                    } else if let Some(target) = target {
+                        let win = target.get("win").and_then(Value::as_i64);
+                        (extract_path(&target, path), "float", win.or(args.window))
                     } else {
-                        Some(direct)
-                    };
-                    (value, "float", args.window)
-                } else if let Some(target) = target {
-                    let win = target.get("win").and_then(Value::as_i64);
-                    (extract_path(&target, path), "float", win.or(args.window))
+                        (None, "float", args.window)
+                    }
                 } else {
-                    (None, "float", args.window)
-                }
-            } else {
-                (extract_path(&evidence, path), "frame", args.window)
-            };
+                    (extract_path(&evidence, path), "frame", args.window)
+                };
             let actual_value = compare_expected(&observed_actual, actual, expected.clone(), op)?;
             return Ok((actual_value, expected, win, source_kind.to_string()));
         }
@@ -1785,14 +1858,17 @@ async fn screen_assert_step(
                     .clone()
                     .or_else(|| args.text.clone().map(Value::String))
                     .ok_or_else(|| "float path assertion requires value or text".to_string())?;
-                let actual = compare_expected(&observed_actual, Some(direct), expected.clone(), op)?;
+                let actual =
+                    compare_expected(&observed_actual, Some(direct), expected.clone(), op)?;
                 return Ok((actual, expected, args.window, "float".to_string()));
             }
             let Some(target) = target else {
-                let expected = args.value.clone().unwrap_or(Value::String("float".to_string()));
+                let expected = args
+                    .value
+                    .clone()
+                    .unwrap_or(Value::String("float".to_string()));
                 return Ok((Value::Null, expected, args.window, "float".to_string()));
             };
-            let target = target;
             let win = target.get("win").and_then(Value::as_i64);
             if let Some(text) = &args.text {
                 let visible_text = target
@@ -1809,11 +1885,13 @@ async fn screen_assert_step(
                     .value
                     .as_ref()
                     .and_then(Value::as_bool)
-                    .unwrap_or(match condition_lower.as_deref() {
-                        Some("text_absent") | Some("text_disappears") | Some("absent")
-                        | Some("disappears") => false,
-                        _ => true,
-                    });
+                    .unwrap_or(!matches!(
+                        condition_lower.as_deref(),
+                        Some("text_absent")
+                            | Some("text_disappears")
+                            | Some("absent")
+                            | Some("disappears")
+                    ));
                 let actual = Value::Bool(contains);
                 *observed_actual.borrow_mut() = actual.clone();
                 compare(op, Some(&actual), Some(&Value::Bool(expected))).map_err(|reason| {
@@ -1825,7 +1903,8 @@ async fn screen_assert_step(
                 })?;
                 return Ok((actual, Value::Bool(expected), win, "float".to_string()));
             }
-            if args.float_visible.is_some() || condition_lower.as_deref() == Some("visible")
+            if args.float_visible.is_some()
+                || condition_lower.as_deref() == Some("visible")
                 || condition_lower.as_deref() == Some("float_visible")
             {
                 let visible = target
@@ -1844,9 +1923,8 @@ async fn screen_assert_step(
                     .unwrap_or(true);
                 let actual = Value::Bool(visible);
                 *observed_actual.borrow_mut() = actual.clone();
-                compare(op, Some(&actual), Some(&Value::Bool(expected))).map_err(|reason| {
-                    format!("{reason}; actual {actual} expected {expected}")
-                })?;
+                compare(op, Some(&actual), Some(&Value::Bool(expected)))
+                    .map_err(|reason| format!("{reason}; actual {actual} expected {expected}"))?;
                 return Ok((actual, Value::Bool(expected), win, "float".to_string()));
             }
             let geometry_fields = args.relative.is_some()
@@ -1861,10 +1939,7 @@ async fn screen_assert_step(
                 let mut expected_summary = serde_json::Map::new();
                 let mut actual_summary = serde_json::Map::new();
                 if let Some(count) = args.count {
-                    let actual_count = evidence
-                        .get("count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let actual_count = evidence.get("count").and_then(Value::as_u64).unwrap_or(0);
                     let holds = actual_count == count as u64;
                     checks.push(json!({
                         "field": "count",
@@ -1953,10 +2028,7 @@ async fn screen_assert_step(
                 ));
             }
             if args.count.is_some() {
-                let actual_count = evidence
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let actual_count = evidence.get("count").and_then(Value::as_u64).unwrap_or(0);
                 let expected = args
                     .value
                     .clone()
@@ -1969,10 +2041,8 @@ async fn screen_assert_step(
             }
             let expected = args.value.clone().unwrap_or(Value::Null);
             *observed_actual.borrow_mut() = target.clone();
-            let actual = compare(op, Some(&target), Some(&expected)).map_err(|reason| {
-                format!("{reason}; actual {target} expected {expected}")
-            })?;
-            let _ = actual;
+            compare(op, Some(&target), Some(&expected))
+                .map_err(|reason| format!("{reason}; actual {target} expected {expected}"))?;
             return Ok((target, expected, win, "float".to_string()));
         }
 
@@ -1991,9 +2061,9 @@ async fn screen_assert_step(
             return Ok((value, expected, args.window, "frame".to_string()));
         }
         if args.cursor.is_some() || args.cursor_row.is_some() || args.cursor_col.is_some() {
-            let actual_cursor = frame.as_ref().map(|frame| {
-                json!({ "row": frame.cursor.row, "col": frame.cursor.col })
-            });
+            let actual_cursor = frame
+                .as_ref()
+                .map(|frame| json!({ "row": frame.cursor.row, "col": frame.cursor.col }));
             if let Some(expected_cursor) = &args.cursor {
                 let expected = match expected_cursor {
                     Value::Array(items) if items.len() >= 2 => {
@@ -2086,16 +2156,17 @@ async fn screen_assert_step(
                     ));
                 }
             };
-            let expected = args
-                .value
-                .as_ref()
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let expected = args.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
             let actual = Value::Bool(holds);
             *observed_actual.borrow_mut() = actual.clone();
             compare(op, Some(&actual), Some(&Value::Bool(expected)))
                 .map_err(|reason| format!("{reason}; actual {actual} expected {expected}"))?;
-            return Ok((actual, Value::Bool(expected), args.window, "frame".to_string()));
+            return Ok((
+                actual,
+                Value::Bool(expected),
+                args.window,
+                "frame".to_string(),
+            ));
         }
 
         // 6. Text appearance by default when only `text` is given.
@@ -2105,14 +2176,15 @@ async fn screen_assert_step(
             };
             let actual = Value::Bool(frame.contains_text(text));
             *observed_actual.borrow_mut() = actual.clone();
-            let expected = args
-                .value
-                .as_ref()
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let expected = args.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
             compare(op, Some(&actual), Some(&Value::Bool(expected)))
                 .map_err(|reason| format!("{reason}; actual {actual} expected {expected}"))?;
-            return Ok((actual, Value::Bool(expected), args.window, "frame".to_string()));
+            return Ok((
+                actual,
+                Value::Bool(expected),
+                args.window,
+                "frame".to_string(),
+            ));
         }
 
         // 7. Frame count / plain value comparison against the evidence.
@@ -2122,7 +2194,10 @@ async fn screen_assert_step(
             let value = compare_expected(&observed_actual, Some(actual), expected.clone(), op)?;
             return Ok((value, expected, args.window, "float".to_string()));
         }
-        Err("screen_assert needs path, condition, text, line/col, float path or a value".to_string())
+        Err(
+            "screen_assert needs path, condition, text, line/col, float path or a value"
+                .to_string(),
+        )
     })();
 
     match expected_and_actual {
@@ -2573,7 +2648,8 @@ async fn execute_step(
             let requested_height = height.or(*rows);
             if backend == UiBackend::Persistent {
                 let (current_w, current_h) = sandbox.ui.attached_size();
-                let (w, h) = screen_dimensions(requested_width, requested_height, (current_w, current_h));
+                let (w, h) =
+                    screen_dimensions(requested_width, requested_height, (current_w, current_h));
                 match resize_persistent_screen(sandbox, w, h, timeout).await {
                     Ok(frame) => sandbox
                         .ui
@@ -2627,7 +2703,10 @@ async fn execute_step(
                 outcome.result = Some(evidence);
                 Err((
                     StepStatus::Error,
-                    format!("resize is not supported by the {} backend", backend.as_str()),
+                    format!(
+                        "resize is not supported by the {} backend",
+                        backend.as_str()
+                    ),
                 ))
             }
         }

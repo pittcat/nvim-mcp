@@ -375,6 +375,7 @@ impl NotificationTracker {
     }
 
     /// Remove and return recorded notifications with this name.
+    #[allow(dead_code)]
     pub async fn take_notifications_named(&self, name: &str) -> Vec<Notification> {
         let mut notifications = self.notifications.lock().await;
         let all = std::mem::take(&mut *notifications);

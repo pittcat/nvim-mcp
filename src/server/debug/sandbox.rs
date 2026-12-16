@@ -8,16 +8,20 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
+use super::terminal::{
+    TerminalHandle,
+    kitty::{self, KittySession},
+    pty::PtySession,
+};
 use crate::neovim::client::{Connection, NeovimClient, NeovimClientTrait};
 use crate::neovim::ui::UiRuntime;
-use super::terminal::{TerminalHandle, kitty::{self, KittySession}, pty::PtySession};
 use crate::server::lua_tools::convert_nvim_value_to_json;
 
 /// The Neovim executable used for experiments. Fixed on purpose: it is not
@@ -203,7 +207,9 @@ impl PluginSpec {
 }
 
 /// UI backend selected for an experiment (capability matrix in the plan).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum UiBackend {
     /// Legacy temporary one-shot grid sampling (default).
@@ -236,7 +242,9 @@ impl UiBackend {
 }
 
 /// Explicit terminal selection for the `terminal` plan/create field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalSelection {
     #[default]
@@ -1405,7 +1413,9 @@ impl Pending {
             report.process_reaped = shutdown.process_reaped;
             report.notes.extend(shutdown.notes);
             if !shutdown.reader_stopped {
-                report.notes.push("terminal reader did not stop".to_string());
+                report
+                    .notes
+                    .push("terminal reader did not stop".to_string());
             }
         }
         if let Some(mut child) = self.child.take() {
@@ -1600,7 +1610,11 @@ impl Sandbox {
                 {
                     let cleanup = sandbox.destroy().await;
                     let _ = pending.abort();
-                    let residual_pid = if cleanup.ok() { None } else { Some(sandbox.pid) };
+                    let residual_pid = if cleanup.ok() {
+                        None
+                    } else {
+                        Some(sandbox.pid)
+                    };
                     return Err(SandboxError {
                         stage,
                         message,
@@ -1989,15 +2003,8 @@ async fn launch(
     let pid;
     let mut kitty_session: Option<Arc<KittySession>> = None;
     if backend == UiBackend::Pty {
-        let session = PtySession::spawn(
-            NVIM_BIN,
-            &args,
-            &envs,
-            &work,
-            spec.cols(),
-            spec.rows(),
-        )
-        .map_err(|message| ("spawn", message))?;
+        let session = PtySession::spawn(NVIM_BIN, &args, &envs, &work, spec.cols(), spec.rows())
+            .map_err(|message| ("spawn", message))?;
         pid = session.pid();
         pending.terminal = Some(Arc::new(TerminalHandle::pty(session)));
         pending.pid = Some(pid);
@@ -2006,7 +2013,10 @@ async fn launch(
         let config_path = root_path.join("kitty.conf");
         let config = kitty::kitty_config(spec.cols(), spec.rows(), &control_socket);
         std::fs::write(&config_path, config).map_err(|error| {
-            ("prepare", format!("cannot write kitty configuration: {error}"))
+            (
+                "prepare",
+                format!("cannot write kitty configuration: {error}"),
+            )
         })?;
         let mut kitty_args: Vec<String> = vec![
             "--config".into(),
@@ -2310,8 +2320,13 @@ impl Sandbox {
         self.ui.set_persistent(true);
         self.ui.spawn_redraw_consumer(receiver);
         let (_generation, before_seq) =
-            self.ui.prepare_attach(cols, rows, false, "initial persistent attach");
-        if let Err(error) = self.client.ui_attach(i64::from(cols), i64::from(rows)).await {
+            self.ui
+                .prepare_attach(cols, rows, false, "initial persistent attach");
+        if let Err(error) = self
+            .client
+            .ui_attach(i64::from(cols), i64::from(rows))
+            .await
+        {
             self.ui.invalidate("persistent UI attach failed");
             return Err(("ui_attach", error.to_string()));
         }
@@ -2490,7 +2505,9 @@ impl Sandbox {
             };
             report.notes.extend(shutdown.notes);
             if !shutdown.reader_stopped {
-                report.notes.push("terminal reader did not stop".to_string());
+                report
+                    .notes
+                    .push("terminal reader did not stop".to_string());
             }
         } else if self.child.is_some() {
             let remaining = deadline.saturating_duration_since(Instant::now());

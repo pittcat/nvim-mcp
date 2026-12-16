@@ -3952,7 +3952,8 @@ end)
 
 #[tokio::test]
 #[traced_test]
-async fn test_t020_t021_t097_persistent_ui_attaches_once_and_resizes_on_complete_frame() -> TestResult {
+async fn test_t020_t021_t097_persistent_ui_attaches_once_and_resizes_on_complete_frame()
+-> TestResult {
     let _serial = serial();
     let service = mcp_service().await;
     let config_dir = token_dir("ui-enter");
@@ -3979,8 +3980,14 @@ vim.api.nvim_create_autocmd("UIEnter", {
     .await?;
     assert_eq!(created["data"]["status"], json!("ready"), "{created}");
     assert_eq!(created["data"]["ui_backend"], json!("persistent"));
-    assert_eq!(created["data"]["capabilities"]["supports"]["persistent_screen"], json!(true));
-    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["data"]["capabilities"]["supports"]["persistent_screen"],
+        json!(true)
+    );
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Two runs read the same persistent attachment: UIEnter fires only once.
     let first = run(
@@ -3997,7 +4004,11 @@ vim.api.nvim_create_autocmd("UIEnter", {
     assert_eq!(screen1["width"], json!(80));
     assert_eq!(screen1["height"], json!(24));
     assert!(
-        screen1["lines"].as_array().unwrap().iter().any(|line| line == "中文ABC"),
+        screen1["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "中文ABC"),
         "{screen1}"
     );
     let frame1 = screen1["frame_id"].as_str().unwrap().to_string();
@@ -4013,7 +4024,10 @@ vim.api.nvim_create_autocmd("UIEnter", {
     )
     .await?;
     assert_eq!(second["data"]["run"]["completed"], json!(true), "{second}");
-    assert_eq!(second["data"]["run"]["steps"][1]["result"]["returned"], json!(1));
+    assert_eq!(
+        second["data"]["run"]["steps"][1]["result"]["returned"],
+        json!(1)
+    );
     let screen2 = &second["data"]["run"]["steps"][2]["result"];
     assert_ne!(screen2["frame_id"], json!(frame1));
     assert!(screen2["seq"].as_u64().unwrap() > screen1["seq"].as_u64().unwrap());
@@ -4028,7 +4042,11 @@ vim.api.nvim_create_autocmd("UIEnter", {
         ]),
     )
     .await?;
-    assert_eq!(resized["data"]["run"]["completed"], json!(true), "{resized}");
+    assert_eq!(
+        resized["data"]["run"]["completed"],
+        json!(true),
+        "{resized}"
+    );
     let screen3 = &resized["data"]["run"]["steps"][0]["result"];
     assert_eq!(screen3["width"], json!(100));
     assert_eq!(screen3["height"], json!(30));
@@ -4082,11 +4100,21 @@ async fn test_t001_t044_t046_ae1_chinese_float_geometry_and_visibility() -> Test
         ]),
     )
     .await?;
-    assert_eq!(run_report["data"]["run"]["completed"], json!(true), "{run_report}");
+    assert_eq!(
+        run_report["data"]["run"]["completed"],
+        json!(true),
+        "{run_report}"
+    );
     let screen = &run_report["data"]["run"]["steps"][1]["result"];
     assert_eq!(screen["width"], json!(50));
     assert_eq!(screen["height"], json!(10));
-    assert!(screen["lines"].as_array().unwrap().iter().any(|line| line == "中文ABC"));
+    assert!(
+        screen["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "中文ABC")
+    );
 
     // A wrong coordinate fails with actual/expected evidence and stops later steps.
     let failed = run(
@@ -4104,7 +4132,10 @@ async fn test_t001_t044_t046_ae1_chinese_float_geometry_and_visibility() -> Test
     assert_eq!(report["failed_index"], json!(1));
     let failure = &report["steps"][1]["result"];
     assert_eq!(failure["step"], json!(1));
-    assert!(failure["expected"].is_string() || failure["reason"].is_string(), "{failure}");
+    assert!(
+        failure["expected"].is_string() || failure["reason"].is_string(),
+        "{failure}"
+    );
     assert_eq!(report["steps"].as_array().unwrap().len(), 2);
 
     destroy(&service, &id).await?;
@@ -4251,7 +4282,10 @@ async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> Test
     )
     .await?;
     assert_eq!(detached["data"]["detached"], json!(true));
-    assert!(process_exists(work.child.id())?, "work target must stay alive");
+    assert!(
+        process_exists(work.child.id())?,
+        "work target must stay alive"
+    );
     let still_live = call(
         &service,
         "exec_lua",
@@ -4288,7 +4322,10 @@ async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> Test
         }),
     )
     .await?;
-    let input_handle = input_grant["data"]["handle_id"].as_str().unwrap().to_string();
+    let input_handle = input_grant["data"]["handle_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     call(
         &service,
         "debug_ui",
@@ -4395,7 +4432,10 @@ async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> Test
     .await
     .unwrap_err();
     assert_eq!(
-        after_reconnect.data.as_ref().and_then(|d| d.get("error_type")),
+        after_reconnect
+            .data
+            .as_ref()
+            .and_then(|d| d.get("error_type")),
         Some(&json!("authorization_invalidated")),
         "{after_reconnect}"
     );
@@ -4410,7 +4450,8 @@ async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> Test
 
 #[tokio::test]
 #[traced_test]
-async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evidence() -> TestResult {
+async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evidence() -> TestResult
+{
     let _serial = serial();
     let service = mcp_service().await;
     let created = create(
@@ -4425,8 +4466,14 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
     .await?;
     assert_eq!(created["data"]["status"], json!("ready"), "{created}");
     assert_eq!(created["data"]["plan"]["ui_backend"], json!("pty"));
-    assert_eq!(created["data"]["capabilities"]["supports"]["pty_png"], json!(true));
-    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["data"]["capabilities"]["supports"]["pty_png"],
+        json!(true)
+    );
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Initial observation comes from the VT screen independently of RPC.
     let initial = call(
@@ -4459,7 +4506,10 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
             json!({ "action": "observe_terminal", "experiment_id": id }),
         )
         .await?;
-        observed_text = observation["data"]["text"].as_str().unwrap_or("").to_string();
+        observed_text = observation["data"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         if observed_text.contains("中文ABC") {
             break;
         }
@@ -4517,7 +4567,10 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
     )
     .await
     .unwrap_err();
-    assert!(bad_resize.contains("positive") || bad_resize.contains("dimensions"), "{bad_resize}");
+    assert!(
+        bad_resize.contains("positive") || bad_resize.contains("dimensions"),
+        "{bad_resize}"
+    );
     let too_big = call(
         &service,
         "debug_sandbox",
@@ -4542,7 +4595,10 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
     )
     .await?;
     assert_eq!(recovered["data"]["recovered"]["recovered"], json!(true));
-    assert_eq!(recovered["data"]["recovered"]["input_replayed"], json!(false));
+    assert_eq!(
+        recovered["data"]["recovered"]["input_replayed"],
+        json!(false)
+    );
     let bad_recover = call(
         &service,
         "debug_sandbox",
@@ -4580,9 +4636,9 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
         ))
         .await?;
     assert!(
-        read.content
-            .iter()
-            .any(|content| content.as_image().is_some_and(|image| image.mime_type == "image/png")),
+        read.content.iter().any(|content| content
+            .as_image()
+            .is_some_and(|image| image.mime_type == "image/png")),
         "read_image must include MCP image content"
     );
     let other_service = mcp_service().await;
@@ -4620,7 +4676,8 @@ async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evide
 
 #[tokio::test]
 #[traced_test]
-async fn test_t026_t027_t028_t030_t033_t097_screen_wait_and_diff_on_persistent_frames() -> TestResult {
+async fn test_t026_t027_t028_t030_t033_t097_screen_wait_and_diff_on_persistent_frames() -> TestResult
+{
     let _serial = serial();
     let service = mcp_service().await;
     let created = create(
@@ -4636,7 +4693,10 @@ async fn test_t026_t027_t028_t030_t033_t097_screen_wait_and_diff_on_persistent_f
         }),
     )
     .await?;
-    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let first_run = run(
         &service,
@@ -4696,17 +4756,26 @@ async fn test_t026_t027_t028_t030_t033_t097_screen_wait_and_diff_on_persistent_f
     assert_eq!(report2["completed"], json!(false), "{second_run}");
     assert_eq!(report2["failed_index"], json!(6));
     let empty_error = &report2["steps"][6]["result"];
-    assert_eq!(empty_error["error_type"], json!("empty_text"), "{second_run}");
+    assert_eq!(
+        empty_error["error_type"],
+        json!("empty_text"),
+        "{second_run}"
+    );
     assert_eq!(report2["steps"][1]["result"]["matched"], json!(true));
     assert_eq!(report2["steps"][3]["result"]["matched"], json!(true));
-    let frame2 = report2["steps"][4]["result"]["frame_id"].as_str().unwrap().to_string();
+    let frame2 = report2["steps"][4]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let diff = &report2["steps"][5]["result"];
     assert_eq!(diff["base"], json!(frame1));
     assert_eq!(diff["target"], json!(frame2));
     assert_eq!(diff["text_changed"], json!(true));
     let changed = diff["changed_lines"].as_array().unwrap();
     assert!(
-        changed.iter().any(|line| line["row"] == json!(1) && line["after"] == json!("second")),
+        changed
+            .iter()
+            .any(|line| line["row"] == json!(1) && line["after"] == json!("second")),
         "{diff}"
     );
 
@@ -4724,7 +4793,10 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
     let legacy_missing = call(&service, "debug_check_health", json!({ "mode": "clean" }))
         .await
         .unwrap_err();
-    assert!(legacy_missing.contains("component is required"), "{legacy_missing}");
+    assert!(
+        legacy_missing.contains("component is required"),
+        "{legacy_missing}"
+    );
     let empty_summary = call(
         &service,
         "debug_check_health",
@@ -4732,7 +4804,10 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
     )
     .await
     .unwrap_err();
-    assert!(empty_summary.contains("non-empty components"), "{empty_summary}");
+    assert!(
+        empty_summary.contains("non-empty components"),
+        "{empty_summary}"
+    );
     let mixed = call(
         &service,
         "debug_check_health",
@@ -4748,7 +4823,10 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
     )
     .await
     .unwrap_err();
-    assert!(missing_experiment.contains("experiment_id"), "{missing_experiment}");
+    assert!(
+        missing_experiment.contains("experiment_id"),
+        "{missing_experiment}"
+    );
 
     let created = create(
         &service,
@@ -4759,7 +4837,10 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
         }),
     )
     .await?;
-    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let summary = call(
         &service,
@@ -4772,7 +4853,11 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
     )
     .await?;
     assert_eq!(summary["data"]["healthy"], json!(false), "{summary}");
-    assert_eq!(summary["data"]["summary"]["status"], json!("partial_failure"), "{summary}");
+    assert_eq!(
+        summary["data"]["summary"]["status"],
+        json!("partial_failure"),
+        "{summary}"
+    );
     let components = summary["data"]["components"].as_array().unwrap();
     assert_eq!(components.len(), 2);
     assert_eq!(components[0]["component"], json!("vim.lsp"));
@@ -4800,7 +4885,11 @@ async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult
         json!("not_installed"),
         "{clean_summary}"
     );
-    assert_eq!(clean_summary["data"]["components"][0]["status"], json!("ok"), "{clean_summary}");
+    assert_eq!(
+        clean_summary["data"]["components"][0]["status"],
+        json!("ok"),
+        "{clean_summary}"
+    );
 
     destroy(&service, &clean_id).await?;
     destroy(&service, &id).await?;

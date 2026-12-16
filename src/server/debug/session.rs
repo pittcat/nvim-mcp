@@ -21,9 +21,9 @@ use super::artifacts::ArtifactStore;
 use super::bisect::BisectJob;
 use super::live::LiveGrant;
 use super::sandbox::{CleanupReport, Sandbox, SandboxSpec};
+use super::snapshot::Snapshot;
 use super::terminal::TerminalHandle;
 use crate::neovim::ui::UiRuntime;
-use super::snapshot::Snapshot;
 
 /// Idle time after which a record is released.
 pub const IDLE_EXPIRY: Duration = Duration::from_secs(15 * 60);
@@ -525,9 +525,7 @@ impl DebugSession {
     }
 
     pub fn remove_live_grant(&self, handle_id: &str) -> Option<Arc<LiveGrant>> {
-        self.live_grants
-            .remove(handle_id)
-            .map(|(_, grant)| grant)
+        self.live_grants.remove(handle_id).map(|(_, grant)| grant)
     }
 
     pub fn list_live_grants(&self) -> Vec<serde_json::Value> {
@@ -692,7 +690,9 @@ impl DebugSession {
             }
         }
 
-        let _ = self.artifacts.remove_expired(Duration::from_millis(idle_ms));
+        let _ = self
+            .artifacts
+            .remove_expired(Duration::from_millis(idle_ms));
         let stale_jobs: Vec<String> = self
             .jobs
             .iter()
