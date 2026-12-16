@@ -98,8 +98,10 @@ jobs:
     runs-on: [self-hosted, macos, desktop]
     steps:
       - uses: actions/checkout@v6
-      - name: Run desktop capture acceptance on a real macOS session
-        run: ./scripts/run-test.sh -- --show-output desktop_capture
+      - name: Run real desktop Kitty and native capture acceptance on macOS
+        run: |
+          cargo build --bin nvim-mcp
+          cargo test --test desktop_terminal --test desktop_capture -- --ignored --test-threads=1 --show-output
 
   desktop-linux-wayland:
     # Wayland requires a portal selection by a real user; run on a controlled
@@ -110,4 +112,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Run Wayland/portal window selection acceptance
-        run: ./scripts/run-test.sh -- --show-output desktop_capture
+        run: |
+          cargo build --bin nvim-mcp
+          cargo test --test desktop_terminal --test desktop_capture -- --ignored --test-threads=1 --show-output
