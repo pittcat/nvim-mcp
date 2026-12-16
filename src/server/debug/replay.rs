@@ -155,7 +155,12 @@ pub enum Step {
         #[serde(default)]
         text: Option<String>,
         /// Baseline frame for `changed`
-        #[serde(default, alias = "base", alias = "base_frame_id")]
+        #[serde(
+            default,
+            alias = "base",
+            alias = "base_frame_id",
+            alias = "since_frame"
+        )]
         since: Option<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
@@ -172,7 +177,7 @@ pub enum Step {
     /// Compose assertions over screen frames and current-page float geometry
     /// (R8, KTD6).
     ScreenAssert {
-        #[serde(default)]
+        #[serde(default, alias = "frame")]
         frame_id: Option<String>,
         #[serde(default)]
         path: Option<String>,
@@ -196,7 +201,7 @@ pub enum Step {
         cursor_col: Option<u16>,
         #[serde(default)]
         cursor: Option<Value>,
-        #[serde(default)]
+        #[serde(default, alias = "float", alias = "float_selector")]
         float_path: Option<String>,
         #[serde(default)]
         float_visible: Option<bool>,
@@ -1966,6 +1971,20 @@ async fn screen_assert_step(
                     expected_summary.insert("anchor".to_string(), expected);
                     actual_summary.insert("anchor".to_string(), actual);
                 }
+                if args.line.is_none()
+                    && let Some(col) = args.col
+                {
+                    let actual = target
+                        .get("config_col")
+                        .or_else(|| target.get("col"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let expected = json!(col);
+                    let holds = values_equal(&actual, &expected);
+                    checks.push(json!({ "field": "col", "actual": actual, "expected": expected, "holds": holds }));
+                    expected_summary.insert("col".to_string(), expected);
+                    actual_summary.insert("col".to_string(), actual);
+                }
                 if let Some(row) = &args.row {
                     let actual = target
                         .get("config_row")
@@ -2654,6 +2673,16 @@ async fn execute_step(
                     Ok(frame) => sandbox
                         .ui
                         .page(Some(&frame.frame_id), 0, None, None)
+                        .map(|mut page| {
+                            if let Some(map) = page.as_object_mut() {
+                                map.insert("resized".to_string(), json!(true));
+                                map.insert(
+                                    "requested".to_string(),
+                                    json!({ "width": w, "height": h }),
+                                );
+                            }
+                            page
+                        })
                         .map_err(|error| {
                             let (status, message, result) = history_failure(error);
                             outcome.result = result;
@@ -2673,7 +2702,13 @@ async fn execute_step(
                         (current_w, current_h),
                     );
                     match terminal.resize(w, h, timeout).await {
-                        Ok(data) => Ok(data),
+                        Ok(data) => {
+                            let mut data = data;
+                            if let Some(map) = data.as_object_mut() {
+                                map.insert("resized".to_string(), json!(true));
+                            }
+                            Ok(data)
+                        }
                         Err(message) => {
                             outcome.result = Some(json!({
                                 "error_type": "terminal_resize_failed",

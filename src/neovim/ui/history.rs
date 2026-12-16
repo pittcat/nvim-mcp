@@ -858,3 +858,296 @@ impl WaitTracker {
         self.last_frame.as_ref()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(seq: u64, lines: &[&str], width: u16, height: u16) -> Frame {
+        let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let mut raw_lines = lines.clone();
+        while raw_lines.len() < usize::from(height) {
+            raw_lines.push(String::new());
+        }
+        Frame {
+            frame_id: String::new(),
+            seq,
+            generation: 1,
+            width,
+            height,
+            lines,
+            raw_lines,
+            cursor: Default::default(),
+            mode: "normal".to_string(),
+            cells: Vec::new(),
+            source: "observed".to_string(),
+            basis: "test".to_string(),
+        }
+    }
+
+    fn store_with(frames: Vec<Frame>) -> (FrameStore, Vec<String>) {
+        let mut store = FrameStore::new("sess", "exp");
+        let mut ids = Vec::new();
+        for frame in frames {
+            let published = store.publish(frame).unwrap();
+            ids.push(published.frame_id.clone());
+        }
+        (store, ids)
+    }
+
+    #[test]
+    fn t025_ae2_readers_share_refs_without_advancing_each_other_and_stale_refs_fail() {
+        let (store, ids) = store_with(vec![
+            frame(1, &["one"], 10, 2),
+            frame(2, &["one", "two"], 12, 3),
+            frame(3, &["one", "three"], 10, 2),
+        ]);
+        let first = store.diff(&ids[0], Some(&ids[1])).unwrap().to_json();
+        let second = store.diff(&ids[0], Some(&ids[2])).unwrap().to_json();
+        let repeated = store.diff(&ids[0], Some(&ids[1])).unwrap().to_json();
+        assert_eq!(first, repeated);
+        assert_ne!(first, second);
+        assert!(first["size"]["changed"].as_bool().unwrap());
+        assert!(matches!(
+            store.get("sess:exp:g1:f99"),
+            Err(HistoryError::FutureStep(_))
+        ));
+        assert!(matches!(
+            store.diff("sess:exp:g1:f99", None),
+            Err(HistoryError::FutureStep(_))
+        ));
+    }
+
+    #[test]
+    fn t026_target_text_before_wait_matches_immediately_and_absent_checks_current() {
+        let present = Arc::new(frame(1, &["ready"], 10, 2));
+        let mut tracker = WaitTracker::new(
+            WaitCondition::TextPresent,
+            Some("ready".into()),
+            1000,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
+        let event = tracker.arm(Some(present), None, 0).unwrap();
+        assert!(matches!(event, WaitEvent::Matched { .. }));
+
+        let absent = Arc::new(frame(2, &["ready"], 10, 2));
+        let mut tracker = WaitTracker::new(
+            WaitCondition::TextAbsent,
+            Some("missing".into()),
+            1000,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
+        let event = tracker.arm(Some(absent), None, 0).unwrap();
+        assert!(matches!(event, WaitEvent::Matched { .. }));
+
+        let target = Arc::new(frame(3, &["ready"], 10, 2));
+        let mut tracker = WaitTracker::new(
+            WaitCondition::TextAbsent,
+            Some("ready".into()),
+            1000,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(tracker.arm(Some(target), None, 0).is_none());
+    }
+
+    #[test]
+    fn t027_waits_check_every_frame_and_return_middle_match_evidence() {
+        let current = Arc::new(frame(1, &["idle"], 20, 2));
+        let mut tracker = WaitTracker::new(
+            WaitCondition::TextPresent,
+            Some("hit".into()),
+            1000,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(tracker.arm(Some(current), None, 0).is_none());
+        let middle = Arc::new(frame(2, &["hit"], 20, 2));
+        let after = Arc::new(frame(3, &["idle"], 20, 2));
+        let event = tracker.on_frame(middle, 10);
+        match event {
+            WaitEvent::Matched { frame, .. } => assert_eq!(frame.seq, 2),
+            other => panic!("expected match, got {other:?}"),
+        }
+        let event = tracker.on_frame(after, 20);
+        assert!(matches!(event, WaitEvent::Continue));
+    }
+
+    #[test]
+    fn t028_next_refresh_allows_same_content_and_changed_waits_for_difference() {
+        let content = Arc::new(frame(1, &["same"], 10, 2));
+        let mut next = WaitTracker::new(WaitCondition::NextRefresh, None, 1000, 0, 0, 1).unwrap();
+        assert!(next.arm(Some(content.clone()), None, 0).is_none());
+        let same_new = Arc::new(frame(2, &["same"], 10, 2));
+        assert!(matches!(
+            next.on_frame(same_new.clone(), 5),
+            WaitEvent::Matched { frame, .. } if frame.seq == 2
+        ));
+
+        let mut changed = WaitTracker::new(WaitCondition::Changed, None, 1000, 0, 0, 1).unwrap();
+        assert!(changed.arm(Some(content), None, 0).is_none());
+        assert!(matches!(changed.on_frame(same_new, 5), WaitEvent::Continue));
+        let different = Arc::new(frame(3, &["different"], 10, 2));
+        assert!(matches!(
+            changed.on_frame(different, 10),
+            WaitEvent::Matched { frame, .. } if frame.seq == 3
+        ));
+    }
+
+    #[test]
+    fn t029_idle_timer_resets_on_each_refresh_and_continuous_refresh_times_out() {
+        let mut tracker = WaitTracker::new(WaitCondition::Idle, None, 100, 50, 0, 1).unwrap();
+        let first = Arc::new(frame(1, &["a"], 10, 2));
+        assert!(tracker.arm(Some(first), None, 0).is_none());
+        let second = Arc::new(frame(2, &["b"], 10, 2));
+        let event = tracker.on_frame(second, 40);
+        assert!(matches!(event, WaitEvent::Continue));
+        let event = tracker.on_tick(60);
+        assert!(matches!(event, WaitEvent::Continue));
+        let event = tracker.on_tick(89);
+        assert!(matches!(event, WaitEvent::Continue));
+        let third = Arc::new(frame(3, &["c"], 10, 2));
+        let event = tracker.on_frame(third, 95);
+        assert!(matches!(event, WaitEvent::Continue));
+        let event = tracker.on_tick(100);
+        assert!(matches!(event, WaitEvent::Timeout { .. }));
+        let mut quiet = WaitTracker::new(WaitCondition::Idle, None, 1000, 50, 0, 1).unwrap();
+        let one = Arc::new(frame(4, &["q"], 10, 2));
+        quiet.arm(Some(one), None, 0);
+        let event = quiet.on_tick(55);
+        assert!(matches!(event, WaitEvent::Matched { .. }));
+    }
+
+    #[test]
+    fn t030_cursor_or_mode_only_diff_has_empty_lines_and_changed_fields() {
+        let base = Arc::new(frame(1, &["same"], 10, 2));
+        let mut target = frame(2, &["same"], 10, 2);
+        target.cursor = super::super::grid::Cursor { row: 3, col: 4 };
+        target.mode = "insert".to_string();
+        let diff = ScreenDiff::between(&base, &Arc::new(target));
+        assert!(diff.changes.is_empty());
+        assert!(!diff.text_changed);
+        assert!(diff.cursor_changed());
+        assert!(diff.mode_changed());
+        let json = diff.to_json();
+        assert_eq!(json["changed_lines"], json!([]));
+        assert_eq!(json["cursor"]["changed"], json!(true));
+        assert_eq!(json["mode"]["changed"], json!(true));
+    }
+
+    #[test]
+    fn t031_grow_shrink_and_delete_rows_distinguish_missing_side_from_empty_rows() {
+        let base = Arc::new(frame(1, &["abcd", "row2"], 4, 2));
+        let target = Arc::new(frame(2, &["ab", "", "new"], 2, 3));
+        let diff = ScreenDiff::between(&base, &target);
+        let json = diff.to_json();
+        let changes = json["changed_lines"].as_array().unwrap();
+        let row0 = changes.iter().find(|c| c["row"] == json!(0)).unwrap();
+        assert_eq!(row0["before"], json!("abcd"));
+        assert_eq!(row0["after"], json!("ab"));
+        let row1 = changes.iter().find(|c| c["row"] == json!(1)).unwrap();
+        assert_eq!(row1["before"], json!("row2"));
+        assert_eq!(row1["after"], json!(""));
+        let row2 = changes.iter().find(|c| c["row"] == json!(2)).unwrap();
+        assert_eq!(row2["before"], Value::Null);
+        assert_eq!(row2["after"], json!("new"));
+        let deleted = ScreenDiff::between(
+            &Arc::new(frame(3, &["keep", "gone"], 4, 2)),
+            &Arc::new(frame(4, &["keep"], 4, 1)),
+        );
+        let json = deleted.to_json();
+        let row1 = json["changed_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["row"] == json!(1))
+            .unwrap();
+        assert_eq!(row1["before"], json!("gone"));
+        assert_eq!(row1["after"], Value::Null);
+    }
+
+    #[test]
+    fn t032_evicted_cross_experiment_future_and_empty_text_errors_are_distinct() {
+        let mut store = FrameStore::new("sess", "exp").with_limits(2, MAX_HISTORY_BYTES);
+        let old = store.publish(frame(1, &["one"], 10, 2)).unwrap();
+        let _ = store.publish(frame(2, &["two"], 10, 2)).unwrap();
+        let _ = store.publish(frame(3, &["three"], 10, 2)).unwrap();
+        let evicted = store.get(&old.frame_id).unwrap_err();
+        assert_eq!(evicted.code(), "frame_evicted");
+        let cross_exp = store.get("sess:other:g1:f1").unwrap_err();
+        assert_eq!(cross_exp.code(), "cross_experiment_frame");
+        let cross_session = store.get("other:exp:g1:f1").unwrap_err();
+        assert_eq!(cross_session.code(), "cross_session_frame");
+        let future = store.get("sess:exp:g1:f99").unwrap_err();
+        assert_eq!(future.code(), "future_frame");
+        let empty = WaitTracker::new(
+            WaitCondition::TextPresent,
+            Some(String::new()),
+            100,
+            0,
+            0,
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(empty.code(), "empty_text");
+    }
+
+    #[test]
+    fn t033_applying_line_diff_reconstructs_target_frame() {
+        let base = Arc::new(frame(1, &["alpha", "beta", "gamma"], 8, 3));
+        let target = Arc::new(frame(2, &["alpha", "BETA", "gamma", "delta"], 8, 4));
+        let diff = ScreenDiff::between(&base, &target);
+        let mut rebuilt: Vec<Option<String>> = base.lines.iter().cloned().map(Some).collect();
+        if diff.after_size.1 as usize > rebuilt.len() {
+            rebuilt.resize(diff.after_size.1 as usize, None);
+        }
+        for change in &diff.changes {
+            if change.row < rebuilt.len() {
+                rebuilt[change.row] = change.after.clone();
+            }
+        }
+        let reconstructed: Vec<String> = rebuilt
+            .into_iter()
+            .take(diff.after_size.1 as usize)
+            .map(|line| line.unwrap_or_default())
+            .collect();
+        assert_eq!(reconstructed, target.lines);
+    }
+
+    #[test]
+    fn t034_paging_stays_on_original_frame_and_eviction_invalidates_it() {
+        let mut store = FrameStore::new("sess", "exp").with_limits(2, MAX_HISTORY_BYTES);
+        let lines: Vec<String> = (0..8).map(|index| format!("line-{index} ")).collect();
+        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let original = store.publish(frame(1, &line_refs, 40, 8)).unwrap();
+        let original_id = original.frame_id.clone();
+        let small_budget = 24usize;
+        let page1 = store
+            .page(Some(&original_id), 0, None, Some(small_budget))
+            .unwrap();
+        let second = store.publish(frame(2, &["newer"], 40, 8)).unwrap();
+        let page2 = store
+            .page(Some(&original_id), 1, None, Some(small_budget))
+            .unwrap();
+        assert_eq!(page1["frame_id"], json!(original_id));
+        assert_eq!(page2["frame_id"], json!(original_id));
+        assert_eq!(page2["lines"][0], json!("line-1 "));
+        assert_eq!(page2["seq"], json!(1));
+        let _ = store.publish(frame(3, &["newest"], 40, 8)).unwrap();
+        let _ = second;
+        let error = store
+            .page(Some(&original_id), 0, None, Some(small_budget))
+            .unwrap_err();
+        assert_eq!(error.code(), "frame_evicted");
+    }
+}
