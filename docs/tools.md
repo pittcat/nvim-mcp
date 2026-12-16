@@ -142,6 +142,55 @@ establishment phase:
   and zero-based row/col index
   - Parameters: `connection_id` (string) - Target Neovim connection
 
+### Quickfix and review lists
+
+- **`get_quickfix`**: Read the current or a specific Quickfix list
+  - Parameters: `connection_id` (string), `cursor` (string, optional),
+    `limit` (number, optional), `list_id` (number, optional)
+  - Returns `list_id`, `changedtick`, `title`, `context`, `current_index`,
+    `size`, `empty`, `offset`, `limit`, `returned`, `items`,
+    `invalid_entries`, `invalid_count` and `next_cursor`. `items` carry
+    zero-based `line` and UTF-8 byte `character` when unambiguous alongside
+    native `lnum`, `col`, `vcol`, `end_lnum` and `end_col`. Text-only and
+    invalid entries keep their message and are marked not jumpable; virtual
+    columns retain native `col`/`vcol` and are never converted or jumped
+    automatically. Pagination uses the opaque `next_cursor`; if the list is
+    replaced while paging the call fails with `error_type: "list_changed"` and
+    the caller restarts from the first page. An empty list is a successful
+    result with `empty: true`.
+  - Side effects: none
+
+- **`get_location_list`**: Read a window's location list
+  - Parameters: `connection_id` (string), `window` (number, optional),
+    `cursor` (string, optional), `limit` (number, optional),
+    `list_id` (number, optional)
+  - `window` defaults to the current window; an invalid or closed window
+    returns `error_type: "invalid_window"`. Result shape and pagination match
+    `get_quickfix`, scoped to that window.
+  - Side effects: none
+
+- **`publish_findings`**: Publish validated findings as a new list
+  - Parameters: `connection_id` (string), `findings` (array), `target`
+    (quickfix or location, optional), `window` (number, optional), `title`
+    (string, optional), `source` (string, optional)
+  - Each finding has `message` and either flattened `path`, `line`,
+    `character`, `end_line`, `end_character`, `severity`, `expected`, `nr`,
+    `module`, `user_data` or a nested `document` with the same location
+    fields. `line` is zero-based, `character` is a zero-based UTF-8 byte
+    offset on a character boundary, and end positions are zero-based
+    half-open. Paths are normalized, must be regular files or loaded buffers,
+    and `expected` (`buffer_id`, `path`, `changedtick`) is verified against
+    the live buffer before publishing. Any invalid item rejects the whole
+    batch with `error_type: "invalid_finding"` (or `context_changed` for a
+    version drift) and leaves the existing list untouched.
+  - On success a new native Quickfix or location list is created with the
+    given title and source context using Neovim's list API. No window opens
+    and input focus does not change. The current list is replaced; the
+    previous list remains available through Neovim's native history up to its
+    history capacity (`:colder` / `:lolder`), and the result warns about this.
+    Location lists and the Quickfix list are independent. Lists are visible
+    to every user of the same Neovim instance.
+
 ### Buffer Operations
 
 - **`list_buffers`**: List all open buffers with names and line counts

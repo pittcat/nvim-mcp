@@ -590,6 +590,327 @@ async fn call_read_tool(
     }
 }
 
+fn tool_error(error: rmcp::ServiceError) -> rmcp::model::ErrorData {
+    match error {
+        rmcp::ServiceError::McpError(error) => error,
+        other => panic!("expected MCP error, got {other:?}"),
+    }
+}
+
+fn error_type(error: &rmcp::model::ErrorData) -> Option<&str> {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("error_type"))
+        .and_then(|value| value.as_str())
+}
+
+async fn call_json_tool(
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    name: &str,
+    args: Value,
+) -> Result<Value, rmcp::model::ErrorData> {
+    let arguments = args.as_object().cloned().unwrap_or_default();
+    match service
+        .call_tool(call_tool_req(name, Some(arguments)))
+        .await
+    {
+        Ok(result) => {
+            let text = result
+                .content
+                .first()
+                .and_then(|content| content.as_text())
+                .map(|text| text.text.clone())
+                .unwrap_or_default();
+            Ok(serde_json::from_str(&text).expect("tool result JSON"))
+        }
+        Err(error) => Err(tool_error(error)),
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_quickfix_tools_read_publish_and_validate_batches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _guard) = setup_connected_service!();
+    let base = tempfile::tempdir()?;
+    let spaces = base.path().join("file with spaces 中文.txt");
+    let other = base.path().join("other.txt");
+    std::fs::write(&spaces, "中文\t行\nsecond line\n")?;
+    std::fs::write(&other, "alpha\nbeta\n")?;
+
+    let empty = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(empty["empty"], true);
+    assert_eq!(empty["size"], 0);
+    assert_eq!(empty["items"], json!([]));
+
+    let published = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "title": "审查列表",
+            "source": "review",
+            "findings": [
+                {
+                    "path": spaces.to_string_lossy(),
+                    "line": 0,
+                    "character": 0,
+                    "message": "中文错误\t消息",
+                    "severity": "error"
+                },
+                {
+                    "document": {
+                        "path": other.to_string_lossy(),
+                        "line": 1,
+                        "character": 0
+                    },
+                    "message": "second finding",
+                    "severity": "warning"
+                }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(published["target"], "quickfix");
+    assert_eq!(published["opened_window"], false);
+    assert_eq!(published["size"], 2);
+    assert_eq!(published["title"], "审查列表");
+    assert_eq!(published["source"], "review");
+    assert!(published["list_id"].as_u64().unwrap() > 0);
+
+    let page1 = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id, "limit": 1 }),
+    )
+    .await?;
+    assert_eq!(page1["title"], "审查列表");
+    assert_eq!(page1["context"], "review");
+    assert_eq!(page1["size"], 2);
+    assert_eq!(page1["returned"], 1);
+    let first = &page1["items"][0];
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["line"], 0);
+    assert_eq!(first["character"], 0);
+    assert_eq!(first["lnum"], 1);
+    assert_eq!(first["col"], 1);
+    assert_eq!(first["text"], "中文错误\t消息");
+    assert!(
+        first["filename"]
+            .as_str()
+            .unwrap()
+            .contains("file with spaces 中文.txt")
+    );
+    let cursor = page1["next_cursor"].as_str().unwrap().to_string();
+    assert!(!cursor.is_empty());
+
+    let page2 = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id, "limit": 1, "cursor": cursor }),
+    )
+    .await?;
+    assert_eq!(page2["returned"], 1);
+    assert_eq!(page2["items"][0]["index"], 1);
+    assert_eq!(page2["items"][0]["text"], "second finding");
+    assert!(page2["next_cursor"].is_null());
+
+    // Publishing a new list invalidates an in-flight pagination cursor.
+    call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "title": "replacement",
+            "findings": [{
+                "path": other.to_string_lossy(),
+                "line": 0,
+                "message": "replacement"
+            }]
+        }),
+    )
+    .await?;
+    let stale = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id, "limit": 1, "cursor": cursor }),
+    )
+    .await
+    .expect_err("replaced list must invalidate cursor");
+    assert_eq!(error_type(&stale), Some("list_changed"), "{stale:?}");
+
+    // Invalid batches leave the existing list unchanged.
+    let before_invalid = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    let invalid = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "findings": [
+                { "path": other.to_string_lossy(), "line": 0, "message": "ok" },
+                { "path": spaces.to_string_lossy(), "line": 99, "message": "out of range" }
+            ]
+        }),
+    )
+    .await
+    .expect_err("out of range finding must reject the whole batch");
+    assert_eq!(error_type(&invalid), Some("invalid_finding"), "{invalid:?}");
+    let after_invalid = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(before_invalid["list_id"], after_invalid["list_id"]);
+    assert_eq!(before_invalid["size"], after_invalid["size"]);
+
+    let missing = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "findings": [{
+                "path": base.path().join("missing.txt").to_string_lossy(),
+                "line": 0,
+                "message": "missing"
+            }]
+        }),
+    )
+    .await
+    .expect_err("missing path must reject");
+    assert_eq!(error_type(&missing), Some("invalid_finding"), "{missing:?}");
+
+    // A stale changedtick in a finding is a context drift, not a batch error.
+    open_buffer_and_id(&service, &connection_id, &other).await?;
+    let tick = exec_lua_json(
+        &service,
+        &connection_id,
+        "return vim.api.nvim_buf_get_changedtick(vim.api.nvim_get_current_buf())",
+    )
+    .await?["result"]
+        .as_i64()
+        .unwrap();
+    let drifted = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "findings": [{
+                "path": other.to_string_lossy(),
+                "line": 0,
+                "message": "drift",
+                "expected": { "changedtick": tick + 1 }
+            }]
+        }),
+    )
+    .await
+    .expect_err("changedtick drift must be refused");
+    assert_eq!(error_type(&drifted), Some("context_changed"), "{drifted:?}");
+
+    // Existing native entries with no position or a virtual column stay
+    // visible, are flagged invalid, and are never auto-jumped.
+    let native_lua = format!(
+        "vim.fn.setqflist({{}}, ' ', {{ title = 'native', items = {{ {{ text = '无位置消息' }}, {{ filename = {}, lnum = 2, col = 3, vcol = 1, text = 'virtual' }} }} }})",
+        serde_json::to_string(&other.to_string_lossy())?
+    );
+    exec_lua_json(&service, &connection_id, &native_lua).await?;
+    let native = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(native["items"][0]["text"], "无位置消息");
+    assert_eq!(native["items"][0]["jumpable"], false);
+    assert_eq!(native["items"][1]["text"], "virtual");
+    assert_eq!(native["items"][1]["vcol"], 1);
+    assert_eq!(native["items"][1]["col"], 3);
+    assert!(native["items"][1]["character"].is_null());
+    assert_eq!(native["items"][1]["jumpable"], false);
+    assert_eq!(native["items"][1]["invalid_reason"], "virtual_column");
+    assert_eq!(native["invalid_entries"].as_array().unwrap().len(), 2);
+
+    // Location lists are independent from the Quickfix list.
+    let location = call_json_tool(
+        &service,
+        "publish_findings",
+        json!({
+            "connection_id": connection_id,
+            "target": "location",
+            "title": "window findings",
+            "source": "location-review",
+            "findings": [{
+                "path": other.to_string_lossy(),
+                "line": 1,
+                "message": "location finding"
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(location["target"], "location");
+    assert_eq!(location["size"], 1);
+    assert_eq!(location["opened_window"], false);
+    let loc_view = call_json_tool(
+        &service,
+        "get_location_list",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(loc_view["size"], 1);
+    assert_eq!(loc_view["context"], "location-review");
+    let qf_still = call_json_tool(
+        &service,
+        "get_quickfix",
+        json!({ "connection_id": connection_id }),
+    )
+    .await?;
+    assert_eq!(qf_still["title"], "native");
+    assert_eq!(qf_still["size"], 2);
+
+    // A closed window is reported as invalid_window.
+    exec_lua_json(&service, &connection_id, "vim.cmd('split')").await?;
+    let split_win = exec_lua_json(
+        &service,
+        &connection_id,
+        "return vim.api.nvim_get_current_win()",
+    )
+    .await?["result"]
+        .as_u64()
+        .unwrap();
+    exec_lua_json(
+        &service,
+        &connection_id,
+        &format!("vim.api.nvim_win_close({split_win}, true)"),
+    )
+    .await?;
+    let bad_window = call_json_tool(
+        &service,
+        "get_location_list",
+        json!({ "connection_id": connection_id, "window": split_win }),
+    )
+    .await
+    .expect_err("closed window must be rejected");
+    assert_eq!(
+        error_type(&bad_window),
+        Some("invalid_window"),
+        "{bad_window:?}"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_navigate_tool_show_mode_and_validation_errors()

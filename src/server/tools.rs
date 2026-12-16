@@ -11,6 +11,10 @@ use rmcp::{
 };
 use tracing::instrument;
 
+use super::collaboration::{
+    GetLocationListRequest, GetQuickfixRequest, PublishFindingsRequest, get_location_list,
+    get_quickfix, publish_findings,
+};
 use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_all_targets};
 use super::lua_tools;
 use crate::{
@@ -770,6 +774,48 @@ impl NeovimMcpServer {
     }
 
     #[tool(
+        description = "Read the current or a specific Quickfix list with list ID, version, title, current index, pagination and invalid entries; line is zero-based and character is a UTF-8 byte column when unambiguous, while native lnum/col/vcol are preserved"
+    )]
+    #[instrument(skip_all)]
+    pub async fn get_quickfix(
+        &self,
+        Parameters(request): Parameters<GetQuickfixRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let connection_id = request.connection_id.clone();
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let result = get_quickfix(client.as_ref(), request).await?;
+        Ok(CallToolResult::success(vec![Content::json(result)?]))
+    }
+
+    #[tool(
+        description = "Read a specific window's location list with list ID, version, title, current index, pagination and invalid entries; window defaults to the current window"
+    )]
+    #[instrument(skip_all)]
+    pub async fn get_location_list(
+        &self,
+        Parameters(request): Parameters<GetLocationListRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let connection_id = request.connection_id.clone();
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let result = get_location_list(client.as_ref(), request).await?;
+        Ok(CallToolResult::success(vec![Content::json(result)?]))
+    }
+
+    #[tool(
+        description = "Publish a batch of findings as a new Quickfix or location list after validating every path, expected version and range; does not open a window and keeps the previous list in native history"
+    )]
+    #[instrument(skip_all)]
+    pub async fn publish_findings(
+        &self,
+        Parameters(request): Parameters<PublishFindingsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let connection_id = request.connection_id.clone();
+        let client = self.get_connection_pinned(&connection_id)?.client;
+        let result = publish_findings(client.as_ref(), request).await?;
+        Ok(CallToolResult::success(vec![Content::json(result)?]))
+    }
+
+    #[tool(
         description = "Navigate to a specific position in the current buffer or open a file at a specific position"
     )]
     #[instrument(skip_all)]
@@ -1203,6 +1249,27 @@ mod tests {
             "window_id",
             "invalid_params",
             "invalid_target",
+            "list_changed",
+            "list_not_found",
+            "window_changed",
+            "invalid_window",
+            "invalid_finding",
+            "current_index",
+            "invalid_entries",
+            "invalid_count",
+            "opened_window",
+            "history_warning",
+            "jumpable",
+            "list_type",
+            "list_id",
+            "context",
+            "items",
+            "findings",
+            "target",
+            "message",
+            "severity",
+            "source",
+            "title",
         ]
         .into_iter()
         .collect();

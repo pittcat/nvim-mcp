@@ -71,6 +71,23 @@ spirit, do not merge LSP state from different instances: a client attached in
 one editor proves nothing about a buffer open in another, even when the buffer
 path and project match.
 
+## Diagnostics and review lists
+
+When the user asks to collect language-server diagnostics or publish review
+findings, first read the live state with `debug_inspect_lsp` and the source
+with `read`. Do not turn a read-only diagnostic question into a publish.
+After the user explicitly asks to publish, call `publish_findings` with
+zero-based lines and UTF-8 byte columns, passing `expected` from evidence you
+just read when the answer depends on a specific revision. A version drift
+returns `context_changed`; re-read instead of retrying stale values. An
+invalid item rejects the whole batch and leaves the current list unchanged.
+
+Read an existing list with `get_quickfix` or `get_location_list`, reporting
+native column caveats for virtual columns and text-only entries. Publishing
+replaces the current list, keeps the previous list in native history subject
+to Neovim's capacity, opens no window and is shared across sessions using the
+same instance.
+
 ## Escalation
 
 - A key, option or autocommand fault that only looks LSP-related: use

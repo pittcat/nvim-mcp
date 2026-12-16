@@ -89,6 +89,25 @@ snapshot was removed and `false` on a repeat delete; verify other snapshots
 remain in `action: "list"` instead of treating a repeated `false` as an
 error.
 
+## Quickfix and review lists
+
+Use `get_quickfix` and `get_location_list` to read errors or review entries
+without changing the editor. Report the list ID, title, current index and
+total size. Text-only messages and invalid entries are preserved but are not
+jumpable; entries with a virtual column keep their native column meaning and
+are never auto-jumped. Continue list pagination with `next_cursor`. If the list
+is replaced while paging, the tool returns `list_changed`; restart from the
+first page and say that the earlier page is stale.
+
+Call `publish_findings` only when the user asks to publish findings to
+Neovim. Validate paths, expected versions and ranges in the batch first; one
+invalid finding rejects the whole batch with no change to the current list.
+Tell the user that publishing replaces the current Quickfix or location list,
+that the previous list stays in native history subject to Neovim's history
+capacity, that no window is opened automatically, and that the list is shared
+by everyone using the same instance. Use `get_location_list` for a
+window-specific list instead of assuming independence from Quickfix.
+
 ## Escalation
 
 - Language server attachment, jump, diagnostics or formatter faults: switch to

@@ -897,6 +897,80 @@ async fn test_navigate_stops_when_load_callback_changes_target() {
 #[tokio::test]
 #[traced_test]
 #[cfg(any(unix, windows))]
+async fn test_quickfix_publish_keeps_source_and_focus_unchanged() {
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("review.txt");
+    let original = "first\nsecond\nthird\n";
+    std::fs::write(&path, original).unwrap();
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    open_scratch_file(&client, &path).await;
+    client
+        .execute_lua("vim.api.nvim_win_set_cursor(0, { 2, 0 })")
+        .await
+        .unwrap();
+    let before = visible_state(&client).await;
+
+    let params = serde_json::json!({
+        "op": "publish",
+        "title": "review",
+        "source": "nvim-mcp-test",
+        "findings": [{
+            "document": {
+                "path": path.to_string_lossy(),
+                "line": 2,
+                "character": 1
+            },
+            "message": "finding"
+        }]
+    });
+    let raw = client
+        .execute_lua_with_args(
+            include_str!("lua/quickfix.lua"),
+            vec![rmpv::Value::from(params.to_string())],
+        )
+        .await
+        .unwrap();
+    let published: serde_json::Value =
+        serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(published["ok"], true, "{published}");
+    assert_eq!(published["result"]["size"], 1);
+    assert_eq!(published["result"]["opened_window"], false);
+
+    let get_params = serde_json::json!({ "op": "get" });
+    let raw = client
+        .execute_lua_with_args(
+            include_str!("lua/quickfix.lua"),
+            vec![rmpv::Value::from(get_params.to_string())],
+        )
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["result"]["items"][0]["line"], 2);
+    assert_eq!(listed["result"]["items"][0]["character"], 1);
+    assert_eq!(listed["result"]["items"][0]["text"], "finding");
+    assert_eq!(listed["result"]["context"], "nvim-mcp-test");
+
+    // Publishing must not modify the source file, buffer text or focus.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let unchanged = visible_state(&client).await;
+    assert_eq!(unchanged["win"], before["win"]);
+    assert_eq!(unchanged["buf"], before["buf"]);
+    assert_eq!(unchanged["cursor"], before["cursor"]);
+    let lines = client
+        .execute_lua("return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n')")
+        .await
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(lines, "first\nsecond\nthird");
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
 async fn test_read_document_checked_refuses_changed_context() {
     use crate::neovim::{DocumentExpectation, DocumentIdentifier};
 
