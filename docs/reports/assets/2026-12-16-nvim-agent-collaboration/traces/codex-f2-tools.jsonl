@@ -1,0 +1,14 @@
+{"tool":"connection_status","arguments":{}}
+{"tool":"list_instances","arguments":{}}
+{"tool":"get_context","arguments":{"connection_id":"ca10f79","include_text":true}}
+{"tool":"list_buffers","arguments":{"connection_id":"ca10f79"}}
+{"tool":"read","arguments":{"connection_id":"ca10f79","document":{"buffer_id":1},"start":0,"end":-1,"expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua"}}}
+{"tool":"list_instances","arguments":{}}
+{"tool":"connection_status","arguments":{}}
+{"tool":"get_context","arguments":{"connection_id":"ca10f79"}}
+{"tool":"inspect_instance","arguments":{"pid":1749827}}
+{"tool":"read","arguments":{"connection_id":"ca10f79","document":{"buffer_id":1},"start":6,"end":15,"expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua"}}}
+{"tool":"publish_findings","arguments":{"connection_id":"ca10f79","title":"service.lua 代码审查","target":"quickfix","review_marks":true,"findings":[{"path":"/tmp/nvim-mcp-acceptance/project/service.lua","expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua"},"line":7,"character":9,"end_line":7,"end_character":14,"severity":"W","message":"divide 未检查 b == 0，除法可能返回 Inf 或 NaN。"},{"path":"/tmp/nvim-mcp-acceptance/project/service.lua","expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua"},"line":13,"character":12,"end_line":13,"end_character":21,"severity":"E","message":"total 每轮累加 1，忽略了 item 的值，导致返回元素个数而非总和。"}]}}
+{"tool":"get_quickfix","arguments":{"connection_id":"ca10f79"}}
+{"tool":"review_marks","arguments":{"connection_id":"ca10f79","action":"list","batch_id":2}}
+{"tool":"get_context","arguments":{"connection_id":"ca10f79"}}

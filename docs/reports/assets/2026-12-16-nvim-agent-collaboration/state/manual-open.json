@@ -1,0 +1,19 @@
+{
+  "status": "completed",
+  "instance": {
+    "target": "/tmp/nvim-mcp.%tmp%nvim-mcp-acceptance%project.1749827.sock",
+    "pid": 1749827
+  },
+  "results": [
+    {
+      "path": "/tmp/nvim-mcp-acceptance/project/sync.lua",
+      "status": "shown",
+      "buffer_id": 3,
+      "line": 0,
+      "column": 0,
+      "window_id": 1000,
+      "focus_preserved": true
+    }
+  ],
+  "warnings": []
+}

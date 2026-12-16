@@ -1,0 +1,35 @@
+  1 return 1                                                │  1 return 2 ~ ~
+  2 -- UNSAVED-LOCAL-WORK                                   │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+~                                                           │~
+<-mcp-acceptance/project/conflict.lua [+] 1,1            All <p/nvim-mcp-acceptance/project/sync.lua  1,1            All
+
+/tmp/nvim-mcp-acceptance/project on  master ⌚ 20:32:59
+$
+
+
+
+
+
+
+
+
+
+
+
+
+
+term:///tmp/nvim-mcp-acceptance/project//1749949:/bin/zsh [-]                                         1,0-1          All
+error list 2 of 2; 2 errors       service.lua 代码审查

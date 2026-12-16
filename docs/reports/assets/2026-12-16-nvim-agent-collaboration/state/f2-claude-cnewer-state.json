@@ -1,0 +1,42 @@
+{
+  "qf_nr": 2,
+  "review_mark_count": 2,
+  "pid": 1749827,
+  "cwd": "/tmp/nvim-mcp-acceptance/project",
+  "mode": "nt",
+  "wins": [
+    {
+      "buf": 1,
+      "modified": false,
+      "current": false,
+      "buftype": "",
+      "win": 1000,
+      "name": "/tmp/nvim-mcp-acceptance/project/service.lua",
+      "cursor": [
+        1,
+        0
+      ]
+    },
+    {
+      "buf": 2,
+      "modified": false,
+      "current": true,
+      "buftype": "terminal",
+      "win": 1001,
+      "name": "term:///tmp/nvim-mcp-acceptance/project//1749949:/bin/zsh",
+      "cursor": [
+        1,
+        0
+      ]
+    }
+  ],
+  "current_win": 1001,
+  "qf_total": 0,
+  "qf": {
+    "changedtick": 1,
+    "idx": 1,
+    "id": 2,
+    "size": 2,
+    "title": "service.lua 审查发现"
+  }
+}

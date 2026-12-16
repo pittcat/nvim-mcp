@@ -1,0 +1,54 @@
+{
+  "qf": {
+    "changedtick": 1,
+    "id": 3,
+    "size": 2,
+    "idx": 1,
+    "title": "service.lua 代码审查"
+  },
+  "cwd": "/tmp/nvim-mcp-acceptance/project",
+  "wins": [
+    {
+      "buf": 4,
+      "current": false,
+      "cursor": [
+        1,
+        0
+      ],
+      "buftype": "",
+      "win": 1002,
+      "name": "/tmp/nvim-mcp-acceptance/project/conflict.lua",
+      "modified": true
+    },
+    {
+      "buf": 3,
+      "current": false,
+      "cursor": [
+        1,
+        0
+      ],
+      "buftype": "",
+      "win": 1000,
+      "name": "/tmp/nvim-mcp-acceptance/project/sync.lua",
+      "modified": false
+    },
+    {
+      "buf": 2,
+      "current": true,
+      "cursor": [
+        1,
+        0
+      ],
+      "buftype": "terminal",
+      "win": 1001,
+      "name": "term:///tmp/nvim-mcp-acceptance/project//1749949:/bin/zsh",
+      "modified": false
+    }
+  ],
+  "mode": "nt",
+  "current_win": 1001,
+  "qf_total": 0,
+  "qf_nr": 2,
+  "review_mark_count": 4,
+  "pid": 1749827
+}

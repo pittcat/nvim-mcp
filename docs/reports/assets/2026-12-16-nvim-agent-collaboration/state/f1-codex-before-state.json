@@ -1,0 +1,38 @@
+{
+  "wins": [
+    {
+      "buf": 1,
+      "current": false,
+      "modified": false,
+      "buftype": "",
+      "win": 1000,
+      "name": "/tmp/nvim-mcp-acceptance/project/service.lua",
+      "cursor": [
+        1,
+        0
+      ]
+    },
+    {
+      "buf": 2,
+      "current": true,
+      "modified": false,
+      "buftype": "terminal",
+      "win": 1001,
+      "name": "term:///tmp/nvim-mcp-acceptance/project//1749949:/bin/zsh",
+      "cursor": [
+        1,
+        0
+      ]
+    }
+  ],
+  "qf": {
+    "size": 1,
+    "title": "compiler errors",
+    "id": 1
+  },
+  "current_win": 1001,
+  "pid": 1749827,
+  "cwd": "/tmp/nvim-mcp-acceptance/project",
+  "mode": "nt",
+  "qf_total": 0
+}

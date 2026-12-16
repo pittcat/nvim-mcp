@@ -1,0 +1,3 @@
+{"type":"command_execution","tool":null,"command":"/bin/zsh -lc 'git status --short; cat -n sync.lua; cat -n conflict.lua; ls -a'","arguments":null,"changes":null}
+{"type":"file_change","tool":null,"command":null,"arguments":null,"changes":[{"path":"/tmp/nvim-mcp-acceptance/project/conflict.lua","kind":"update"},{"path":"/tmp/nvim-mcp-acceptance/project/sync.lua","kind":"update"}]}
+{"type":"command_execution","tool":null,"command":"/bin/zsh -lc 'git diff --check; git diff; git status --short'","arguments":null,"changes":null}

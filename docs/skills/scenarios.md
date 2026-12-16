@@ -1,6 +1,6 @@
 # Skill scenarios and evidence
 
-Last updated: 2026-12-15.
+Last updated: 2026-12-16.
 
 This file records how each bundled skill and the install path were checked.
 Status labels:
@@ -294,10 +294,12 @@ included.
 
 This round adds focus-preserving navigation, compact context snapshots,
 Quickfix/review publication, opt-in review marks, opt-in external edit sync
-and per-connection MCP resource subscriptions. The evidence below is produced
-by automated commands; real Claude Code/Codex model-driven conversations and
-UI screenshots are **unverified** in this environment and are not replaced by
-simulated hook events.
+and per-connection MCP resource subscriptions. Automated checks are joined by
+real Claude Code and Codex conversations against two live Neovim instances,
+with recorded tool traces, before/after state and tmux UI screenshots. See
+`docs/reports/2026-12-16-nvim-agent-collaboration-acceptance.md` for the full
+report and `docs/reports/assets/2026-12-16-nvim-agent-collaboration/` for the
+sanitized evidence.
 
 | Area | Evidence | Status |
 | --- | --- | --- |
@@ -309,7 +311,7 @@ simulated hook events.
 | U5 review marks | `neovim::integration_tests::test_review_marks_diff_attribution_shift_budget_and_cleanup` covers changed/added/deletion-to-empty marks, line shifts, duplicate sync, agent vs external attribution, save failure/success cleanup, review marks surviving save, batch clear and diff budget; `server::integration_tests::test_review_marks_tool_publish_jump_clear_and_no_source_writes` and `surface_cli::hook_marks_are_opt_in_verified_deduplicated_and_budgeted` cover opt-in, list/jump/clear and no file/buffer writes | verified |
 | U6 subscriptions | `cargo test --test resource_subscriptions` covers stdio read/subscribe/unsubscribe/duplicate/idempotence, five resources, active Quickfix invalidation, burst coalescing, target cleanup after disconnect, HTTP two-session isolation, AE3 unsubscribe isolation and process replacement with no inherited events | verified (run with `NO_PROXY=127.0.0.1,localhost`) |
 | U7 skills | `cargo test --test skills_catalog --test skills_install --test skills_cli` verifies nine entries, standalone self-contained installs outside the source tree, reference resolution, conflict preservation and offline help; `python3 tests/skills_lua.py` verifies Lua skills; shared safety defines old-server fallbacks | verified |
-| Real clients F1-F3 | The environment has client executables but no isolated authenticated model session; natural-language routing, tool traces and UI screenshots for Claude Code and Codex were not recorded | unverified |
+| Real clients F1-F3 | Claude Code 2.1.348 (`deepseek-v4.1-flash[1m]`) and Codex 0.177.4 (`gpt-6.3-astra`) ran natural-language F1/F2/F3 flows against live tmux-hosted Neovim instances; both preserved terminal focus, published review lists with marks after an explicit publish turn, and produced refreshed/conflict hook reports (Claude batch 3, Codex batch 4). Manual `nvim-mcp open` returned `shown` for a unique instance and `ambiguous_instance` with no state change for two same-project instances. UI screenshots and sanitized tool traces are recorded; clients exposed no subscription calls and used on-demand resource reads instead | verified |
 
 The full suite passed with `NO_PROXY=127.0.0.1,localhost` and
 `no_proxy=127.0.0.1,localhost` (299 lib, 23 binary, 14 instances CLI,
@@ -321,5 +323,10 @@ exports an HTTP proxy that otherwise intercepts loopback HTTP test traffic,
 which is why the proxy-exclusion variables are required. The package script
 passed for the Cargo artifact (offline list/install checks and 12 Lua checks);
 Nix was not installed, so the Nix artifact is recorded as unverified.
-`pre-commit` was not available in this environment, so the repository hook
-set was not run.
+`uvx pre-commit run --all-files` was run: yaml/toml checks, cargo fmt,
+clippy and cargo check passed; trailing-whitespace, end-of-file-fixer, StyLua
+and markdownlint-cli2 reported pre-existing failures in repository files
+outside this change, including existing MD013 line-length findings. Their
+unrelated auto-fixes were reverted. The new/changed Markdown documents were
+checked separately with markdownlint-cli2 and MD013 disabled, matching the
+existing documentation convention.

@@ -1,0 +1,11 @@
+{"name":"ToolSearch","input":{"query":"select:mcp__nvim__list_buffers,mcp__nvim__read,mcp__nvim__get_context,mcp__nvim__connect,mcp__nvim__connection_status,mcp__nvim__list_instances","max_results":10}}
+{"name":"ToolSearch","input":{"query":"select:mcp__nvim__get_targets,mcp__nvim__resolve_instance,mcp__nvim__exec_lua","max_results":10}}
+{"name":"mcp__nvim__connection_status","input":{}}
+{"name":"mcp__nvim__list_buffers","input":{"connection_id":"ca10f79"}}
+{"name":"mcp__nvim__read","input":{"connection_id":"ca10f79","document":{"buffer_id":1}}}
+{"name":"mcp__nvim__get_context","input":{"connection_id":"ca10f79","include_text":true}}
+{"name":"mcp__nvim__get_context","input":{"buffer":1,"connection_id":"ca10f79","include_text":true}}
+{"name":"ToolSearch","input":{"query":"select:mcp__nvim__publish_findings,mcp__nvim__review_marks,mcp__nvim__get_quickfix","max_results":10}}
+{"name":"mcp__nvim__publish_findings","input":{"connection_id":"ca10f79","findings":[{"path":"/tmp/nvim-mcp-acceptance/project/service.lua","line":13,"character":12,"severity":"error","message":"M.total(items) 中 total = total + 1 将元素值累加成固定常量 1，返回的是元素个数而非元素值总和；应改为 total = total + item。"},{"path":"/tmp/nvim-mcp-acceptance/project/service.lua","line":7,"character":9,"severity":"warning","message":"M.divide(a, b) 未检查 b == 0；Lua 中除以零会返回 inf/-inf/nan 而非报错，建议显式校验 b == 0 并报错。"}],"review_marks":true,"source":"nvim-mcp","title":"service.lua 审查发现"}}
+{"name":"mcp__nvim__get_quickfix","input":{"connection_id":"ca10f79","limit":20}}
+{"name":"mcp__nvim__review_marks","input":{"action":"list","connection_id":"ca10f79"}}

@@ -1,0 +1,5 @@
+{"name":"Bash","input":{"command":"ls -la /tmp/nvim-mcp-acceptance/project && find /tmp/nvim-mcp-acceptance/project -name 'sync.lua' -o -name 'conflict.lua'","description":"列出项目文件并定位目标 lua 文件"}}
+{"name":"Read","input":{"file_path":"/tmp/nvim-mcp-acceptance/project/sync.lua"}}
+{"name":"Read","input":{"file_path":"/tmp/nvim-mcp-acceptance/project/conflict.lua"}}
+{"name":"Edit","input":{"replace_all":false,"file_path":"/tmp/nvim-mcp-acceptance/project/sync.lua","old_string":"return 1","new_string":"return 2"}}
+{"name":"Edit","input":{"replace_all":false,"file_path":"/tmp/nvim-mcp-acceptance/project/conflict.lua","old_string":"return 1\n","new_string":"return 1\n-- AGENT-EDIT\n"}}

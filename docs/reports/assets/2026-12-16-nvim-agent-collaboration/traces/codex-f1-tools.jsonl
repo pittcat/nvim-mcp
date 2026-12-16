@@ -1,0 +1,17 @@
+{"server":"nvim","tool":"list_instances","arguments":{}}
+{"server":"nvim","tool":"connection_status","arguments":{}}
+{"server":"nvim","tool":"resolve_instance","arguments":{"project":"/tmp/nvim-mcp-acceptance/project"}}
+{"server":"nvim","tool":"list_mcp_resources","arguments":{"server":"nvim"}}
+{"server":"nvim","tool":"inspect_instance","arguments":{"pid":1749827}}
+{"server":"nvim","tool":"debug_get_environment","arguments":{"connection_id":"ca10f79"}}
+{"server":"nvim","tool":"read_mcp_resource","arguments":{"server":"nvim","uri":"nvim-tools://ca10f79"}}
+{"server":"nvim","tool":"get_context","arguments":{"connection_id":"ca10f79"}}
+{"server":"nvim","tool":"get_quickfix","arguments":{"connection_id":"ca10f79"}}
+{"server":"nvim","tool":"list_buffers","arguments":{"connection_id":"ca10f79"}}
+{"server":"nvim","tool":"read_mcp_resource","arguments":{"server":"nvim","uri":"nvim-tools://ca10f79"}}
+{"server":"nvim","tool":"read_mcp_resource","arguments":{"server":"nvim","uri":"nvim-buffers://ca10f79"}}
+{"server":"nvim","tool":"read_mcp_resource","arguments":{"server":"nvim","uri":"nvim-tools://ca10f79"}}
+{"server":"nvim","tool":"navigate","arguments":{"connection_id":"ca10f79","document":{"buffer_id":1},"expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua","changedtick":3},"mode":"show","center":true,"line":6,"character":2}}
+{"server":"nvim","tool":"read","arguments":{"connection_id":"ca10f79","document":{"buffer_id":1},"expected":{"buffer_id":1,"path":"/tmp/nvim-mcp-acceptance/project/service.lua","changedtick":3},"start":6,"end":7}}
+{"server":"nvim","tool":"get_context","arguments":{"connection_id":"ca10f79"}}
+{"server":"nvim","tool":"connection_status","arguments":{}}

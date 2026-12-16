@@ -1,0 +1,13 @@
+{
+  "status": "ambiguous_instance",
+  "results": [
+    {
+      "path": "/tmp/nvim-mcp-acceptance/project/sync.lua",
+      "status": "error",
+      "reason": "ambiguous_instance"
+    }
+  ],
+  "warnings": [
+    "multiple matching instances: /tmp/nvim-mcp.%tmp%nvim-mcp-acceptance%project.1757125.sock, /tmp/nvim-mcp.%tmp%nvim-mcp-acceptance%project.1749827.sock"
+  ]
+}

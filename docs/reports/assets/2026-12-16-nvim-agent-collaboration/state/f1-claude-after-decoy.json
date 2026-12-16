@@ -1,0 +1,26 @@
+{
+  "pid": 1749841,
+  "qf_total": 0,
+  "wins": [
+    {
+      "cursor": [
+        1,
+        0
+      ],
+      "win": 1000,
+      "modified": false,
+      "buf": 1,
+      "buftype": "",
+      "current": true,
+      "name": "/tmp/nvim-mcp-acceptance/decoy/service.lua"
+    }
+  ],
+  "qf": {
+    "title": "",
+    "id": 0,
+    "size": 0
+  },
+  "mode": "n",
+  "cwd": "/tmp/nvim-mcp-acceptance/decoy",
+  "current_win": 1000
+}
