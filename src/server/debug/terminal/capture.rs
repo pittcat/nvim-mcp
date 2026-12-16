@@ -6,7 +6,6 @@
 //! and never falls back to a full-screen grab or a simulated PTY image.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::json;
 
@@ -17,7 +16,10 @@ use super::CaptureOutcome;
 use super::kitty::KittySession;
 use std::sync::Arc;
 
-fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {
+#[cfg(any(target_os = "linux", test))]
+pub use super::linux::wayland_requires_portal;
+
+pub(super) fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let line = text
         .lines()
@@ -56,180 +58,25 @@ fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_capture_command(
-    program: &str,
-    args: &[String],
-    forbidden: &[&Path],
-) -> Result<Vec<u8>, ArtifactError> {
-    let output = Command::new(program).args(args).output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ArtifactError::Unavailable(format!("native capture tool '{program}' is not installed"))
-        } else {
-            ArtifactError::Unavailable(format!(
-                "cannot run native capture tool '{program}': {error}"
-            ))
-        }
-    })?;
-    if !output.status.success() {
-        let reason = sanitize_native_error(&output.stderr, forbidden);
-        let lower = reason.to_ascii_lowercase();
-        if lower.contains("permission")
-            || lower.contains("not authorized")
-            || lower.contains("screen recording")
-            || lower.contains("denied")
-        {
-            return Err(ArtifactError::Unavailable(format!(
-                "native screen capture permission denied: {reason}"
-            )));
-        }
-        return Err(ArtifactError::Unavailable(format!(
-            "native window capture failed: {reason}"
-        )));
-    }
-    if output.stdout.is_empty() {
-        return Err(ArtifactError::Corrupt(
-            "native capture produced no image data".to_string(),
-        ));
-    }
-    Ok(output.stdout)
-}
-
-#[cfg(target_os = "macos")]
 fn capture_platform(
     platform_window_id: u64,
     forbidden: &[&Path],
 ) -> Result<Vec<u8>, ArtifactError> {
-    let dir = tempfile::Builder::new()
-        .prefix("nvim-mcp-native-capture-")
-        .tempdir()
-        .map_err(|error| {
-            ArtifactError::Unavailable(format!("cannot prepare capture buffer: {error}"))
-        })?;
-    let path = dir.path().join("window.png");
-    let args = vec![
-        "-l".to_string(),
-        platform_window_id.to_string(),
-        "-o".to_string(),
-        "-x".to_string(),
-        "-t".to_string(),
-        "png".to_string(),
-        path.display().to_string(),
-    ];
-    // screencapture writes to a file rather than stdout.
-    let output = Command::new("/usr/sbin/screencapture")
-        .args(&args)
-        .output()
-        .map_err(|error| {
-            ArtifactError::Unavailable(format!("cannot run screencapture: {error}"))
-        })?;
-    if !output.status.success() {
-        let reason = sanitize_native_error(&output.stderr, forbidden);
-        let lower = reason.to_ascii_lowercase();
-        if lower.contains("permission")
-            || lower.contains("not authorized")
-            || lower.contains("screen recording")
-            || lower.contains("denied")
-        {
-            return Err(ArtifactError::Unavailable(format!(
-                "native screen capture permission denied: {reason}"
-            )));
-        }
-        return Err(ArtifactError::Unavailable(format!(
-            "macOS window capture failed: {reason}"
-        )));
-    }
-    let bytes = std::fs::read(&path).map_err(|error| {
-        ArtifactError::Unavailable(format!(
-            "window capture produced no readable image: {error}"
-        ))
-    })?;
-    if bytes.is_empty() {
-        return Err(ArtifactError::Corrupt(
-            "macOS window capture produced an empty image".to_string(),
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Whether a Wayland-only environment requires an explicit user-selected
-/// ScreenCast portal source before capture can be trusted.
-#[cfg(any(target_os = "linux", test))]
-pub fn wayland_requires_portal(wayland_display: Option<&str>, x11_display: Option<&str>) -> bool {
-    wayland_display.is_some_and(|value| !value.is_empty())
-        && x11_display.is_none_or(|value| value.is_empty())
-}
-
-#[cfg(target_os = "linux")]
-fn capture_platform(
-    platform_window_id: u64,
-    forbidden: &[&Path],
-) -> Result<Vec<u8>, ArtifactError> {
-    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-    let x11 = std::env::var("DISPLAY").ok();
-    if wayland_requires_portal(wayland.as_deref(), x11.as_deref()) {
-        return Err(ArtifactError::Unavailable(
-            "Wayland capture requires user window selection through the ScreenCast portal; refusing to capture without a verified window source".to_string(),
-        ));
-    }
-    if std::env::var("DISPLAY")
-        .ok()
-        .is_none_or(|value| value.is_empty())
+    #[cfg(target_os = "macos")]
     {
-        return Err(ArtifactError::Unavailable(
-            "no X11 display is available for native window capture".to_string(),
-        ));
+        super::macos::capture_macos_window(platform_window_id, forbidden)
     }
-    // Preferred path: ImageMagick import directly to stdout.
-    let import_args = vec![
-        "-window".to_string(),
-        platform_window_id.to_string(),
-        "png:-".to_string(),
-    ];
-    match run_capture_command("import", &import_args, forbidden) {
-        Ok(bytes) => Ok(bytes),
-        Err(import_error) => {
-            // Fallback: xwd to a private temp file, then convert to PNG.
-            let dir = tempfile::Builder::new()
-                .prefix("nvim-mcp-xwc-")
-                .tempdir()
-                .map_err(|error| {
-                    ArtifactError::Unavailable(format!("cannot prepare xwd buffer: {error}"))
-                })?;
-            let path = dir.path().join("window.xwd");
-            let xwd_args = vec![
-                "-silent".to_string(),
-                "-id".to_string(),
-                platform_window_id.to_string(),
-                "-out".to_string(),
-                path.display().to_string(),
-            ];
-            let xwd = Command::new("xwd").args(&xwd_args).output();
-            let xwd = match xwd {
-                Ok(output) if output.status.success() => output,
-                Ok(output) => {
-                    let reason = sanitize_native_error(&output.stderr, forbidden);
-                    return Err(ArtifactError::Unavailable(format!(
-                        "X11 window capture failed: {reason}"
-                    )));
-                }
-                Err(_) => return Err(import_error),
-            };
-            let _ = xwd;
-            let convert_args = vec![path.display().to_string(), "png:-".to_string()];
-            run_capture_command("convert", &convert_args, forbidden)
-        }
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::capture_x11_window(platform_window_id, forbidden)
     }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn capture_platform(
-    _platform_window_id: u64,
-    _forbidden: &[&Path],
-) -> Result<Vec<u8>, ArtifactError> {
-    Err(ArtifactError::Unavailable(
-        "native window capture is only implemented for Linux X11 and macOS".to_string(),
-    ))
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (platform_window_id, forbidden);
+        Err(ArtifactError::Unavailable(
+            "native window capture is only implemented for Linux X11 and macOS".to_string(),
+        ))
+    }
 }
 
 fn platform_label() -> &'static str {

@@ -7,6 +7,8 @@
 
 pub mod capture;
 pub mod kitty;
+pub mod linux;
+pub mod macos;
 pub mod pty;
 pub mod render;
 
