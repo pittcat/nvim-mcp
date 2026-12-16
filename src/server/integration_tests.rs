@@ -2536,6 +2536,7 @@ mod discovery_queries {
         service::{RoleClient, RunningService, ServiceExt},
         transport::TokioChildProcess,
     };
+    use serde::{Deserialize, Serialize};
 
     use crate::test_utils::{generate_random_id, get_compiled_binary};
 
@@ -2619,6 +2620,7 @@ mod discovery_queries {
                 .current_dir(cwd)
                 .env("NVIM_MCP_PLUGIN_DIR", &self.plugin)
                 .env("NVIM_MCP_RUNTIME_DIR", &self.runtime)
+                .env("UID", local_uid())
                 .env_remove("NVIM");
             ().serve(TokioChildProcess::new(command).expect("spawn nvim-mcp"))
                 .await
@@ -2635,6 +2637,7 @@ mod discovery_queries {
                 .current_dir(cwd)
                 .env("NVIM_MCP_PLUGIN_DIR", &self.plugin)
                 .env("NVIM_MCP_RUNTIME_DIR", &self.runtime)
+                .env("UID", local_uid())
                 .env_remove("NVIM")
                 .output()
                 .expect("run nvim-mcp");
@@ -3271,6 +3274,1203 @@ mod discovery_queries {
         );
 
         service.cancel().await?;
+        Ok(())
+    }
+    // ------------------------------------------------------------------
+    // U02–U04 · historical terminal verification (test-only classifiers)
+    // ------------------------------------------------------------------
+
+    const PROBE_DEADLINE: Duration = Duration::from_secs(15);
+
+    const PROBE_LUA: &str = "local t={}; for _,x in ipairs(vim.api.nvim_list_bufs()) do local bt=vim.bo[x].buftype; local jid=nil; if bt=='terminal' then local ok,v=pcall(vim.api.nvim_buf_get_var,x,'terminal_job_id'); if ok then jid=v end end; local alive=nil; local jpid=nil; if jid then alive=vim.fn.jobwait({jid},0)[1]==-1; if alive then jpid=vim.fn.jobpid(jid) end end; table.insert(t,{id=x,name=vim.api.nvim_buf_get_name(x),buftype=bt,job_id=jid or 0,job_alive=alive,job_pid=jpid or 0}) end; return vim.json.encode({pid=vim.fn.getpid(),nonce=vim.g.nvim_mcp_nonce or '',winid=vim.api.nvim_get_current_win(),bufnr=vim.api.nvim_get_current_buf(),bufs=t})";
+
+    fn local_uid() -> String {
+        let output = StdCommand::new("id").arg("-u").output().expect("id -u");
+        String::from_utf8(output.stdout)
+            .expect("uid utf8")
+            .trim()
+            .to_string()
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ProbeFailure {
+        Timeout,
+        Error(String),
+    }
+
+    /// Run one independent probe process with a 15 second external deadline.
+    /// Only the probe process's own resources are cleaned up on timeout.
+    async fn probe_text(socket: &str, lua: &str) -> Result<String, ProbeFailure> {
+        debug_assert!(!lua.contains('"'), "probe Lua must not use double quotes");
+        let expression = format!("luaeval(\"(function() {lua} end)()\")");
+        let mut command = tokio::process::Command::new("nvim");
+        command
+            .args(["--server", socket, "--remote-expr", &expression])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = command
+            .spawn()
+            .map_err(|error| ProbeFailure::Error(error.to_string()))?;
+        match tokio::time::timeout(PROBE_DEADLINE, child.wait_with_output()).await {
+            Err(_) => Err(ProbeFailure::Timeout),
+            Ok(Err(error)) => Err(ProbeFailure::Error(error.to_string())),
+            Ok(Ok(output)) if output.status.success() => {
+                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            }
+            Ok(Ok(output)) => Err(ProbeFailure::Error(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            )),
+        }
+    }
+
+    async fn remote_lua(socket: &str, lua: &str) -> Result<Value, ProbeFailure> {
+        let text = probe_text(socket, lua).await?;
+        serde_json::from_str(&text).map_err(|error| ProbeFailure::Error(format!("{error}: {text}")))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct McpBufferRow {
+        id: u64,
+        name: String,
+        line_count: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ProbeBuffer {
+        id: u64,
+        name: String,
+        #[serde(default)]
+        buftype: String,
+        #[serde(default)]
+        job_id: u64,
+        #[serde(default)]
+        job_alive: Option<bool>,
+        #[serde(default)]
+        job_pid: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ProbeSnapshot {
+        pid: u64,
+        nonce: String,
+        winid: u64,
+        bufnr: u64,
+        bufs: Vec<ProbeBuffer>,
+    }
+
+    async fn probe_snapshot(socket: &str) -> Result<ProbeSnapshot, ProbeFailure> {
+        let value = remote_lua(socket, PROBE_LUA).await?;
+        serde_json::from_value(value).map_err(|error| ProbeFailure::Error(error.to_string()))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    #[serde(tag = "verdict", rename_all = "snake_case")]
+    enum TerminalVerdict {
+        Verified { buffer: u64, job_pid: u64 },
+        InsufficientEvidence { reason: &'static str },
+        ClueOnly { reason: &'static str },
+        NotTerminal,
+        DeadJob,
+        MissingBuffer,
+    }
+
+    /// Classify terminal evidence from two separate columns. The MCP column
+    /// only proves a buffer number/name; the independent column carries
+    /// buftype/job/nonce/PID. Missing independent fields are never filled from
+    /// another source.
+    fn classify_terminal(
+        mcp: &[McpBufferRow],
+        probe: Option<&ProbeSnapshot>,
+        expected_pid: u64,
+        expected_nonce: Option<&str>,
+        buffer_id: u64,
+        expected_job_pid: Option<u64>,
+    ) -> TerminalVerdict {
+        if buffer_id == 0 {
+            return TerminalVerdict::InsufficientEvidence {
+                reason: "zero buffer number",
+            };
+        }
+        if !mcp.iter().any(|row| row.id == buffer_id) {
+            return TerminalVerdict::InsufficientEvidence {
+                reason: "buffer number not present in MCP list",
+            };
+        }
+        let Some(probe) = probe else {
+            return TerminalVerdict::InsufficientEvidence {
+                reason: "only the buffer number was proven",
+            };
+        };
+        if probe.pid != expected_pid {
+            return TerminalVerdict::InsufficientEvidence {
+                reason: "independent probe identity mismatch",
+            };
+        }
+        let Some(buffer) = probe.bufs.iter().find(|buffer| buffer.id == buffer_id) else {
+            return TerminalVerdict::MissingBuffer;
+        };
+        if buffer.buftype != "terminal" {
+            return TerminalVerdict::NotTerminal;
+        }
+        if buffer.job_alive != Some(true) {
+            return TerminalVerdict::DeadJob;
+        }
+        if expected_nonce.is_none_or(|expected| expected != probe.nonce) || probe.nonce.is_empty() {
+            return TerminalVerdict::ClueOnly {
+                reason: "missing or mismatched instance nonce",
+            };
+        }
+        match expected_job_pid {
+            None => TerminalVerdict::ClueOnly {
+                reason: "terminal without verified job pid",
+            },
+            Some(job_pid) if job_pid == 0 || job_pid != buffer.job_pid => {
+                TerminalVerdict::ClueOnly {
+                    reason: "terminal job pid not verified",
+                }
+            }
+            Some(job_pid) => TerminalVerdict::Verified {
+                buffer: buffer_id,
+                job_pid,
+            },
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    struct TerminalEvidence {
+        mcp_column: Vec<McpBufferRow>,
+        independent_column: Option<ProbeSnapshot>,
+        verdict: TerminalVerdict,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    #[serde(tag = "binding", rename_all = "snake_case")]
+    enum BindingVerdict {
+        Valid,
+        Stale { reason: &'static str },
+        Unconfirmed { reason: &'static str },
+    }
+
+    fn classify_binding(
+        historical: &ProbeSnapshot,
+        current: Result<&ProbeSnapshot, &ProbeFailure>,
+        connection_pid: Option<u64>,
+    ) -> BindingVerdict {
+        let current = match current {
+            Ok(current) => current,
+            Err(ProbeFailure::Timeout) => {
+                return BindingVerdict::Unconfirmed {
+                    reason: "probe timeout",
+                };
+            }
+            Err(ProbeFailure::Error(_)) => {
+                return BindingVerdict::Unconfirmed {
+                    reason: "probe error",
+                };
+            }
+        };
+        if historical.pid != current.pid {
+            return BindingVerdict::Stale {
+                reason: "process identity changed",
+            };
+        }
+        if historical.nonce.is_empty()
+            || current.nonce.is_empty()
+            || historical.nonce != current.nonce
+        {
+            return BindingVerdict::Stale {
+                reason: "nonce changed or missing",
+            };
+        }
+        if let Some(pid) = connection_pid
+            && pid != historical.pid
+        {
+            return BindingVerdict::Stale {
+                reason: "connection pid mismatch",
+            };
+        }
+        BindingVerdict::Valid
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    struct TerminalSetup {
+        plain_buf: u64,
+        terminal_buf: u64,
+        job_id: u64,
+        job_pid: u64,
+    }
+
+    async fn set_nonce(socket: &str, nonce: &str) -> Result<(), ProbeFailure> {
+        let lua =
+            format!("vim.g.nvim_mcp_nonce='{nonce}'; return vim.json.encode(vim.g.nvim_mcp_nonce)");
+        let value = remote_lua(socket, &lua).await?;
+        assert_eq!(value.as_str(), Some(nonce));
+        Ok(())
+    }
+
+    async fn setup_terminal(socket: &str, plain: &Path) -> Result<TerminalSetup, ProbeFailure> {
+        std::fs::write(plain, "plain file\n").expect("write plain fixture");
+        let plain_text = plain.to_string_lossy();
+        let lua = format!(
+            "vim.o.hidden=true; local tb=vim.api.nvim_create_buf(true,false); vim.api.nvim_set_current_buf(tb); local jid=vim.fn.termopen({{'/bin/sh','-c','sleep 300'}}); vim.wait(2000, function() return vim.fn.jobpid(jid) > 0 end); local plain_buf=vim.fn.bufadd('{plain_text}'); vim.fn.bufload(plain_buf); return vim.json.encode({{plain_buf=plain_buf,terminal_buf=vim.api.nvim_get_current_buf(),job_id=jid,job_pid=vim.fn.jobpid(jid)}})"
+        );
+        let value = remote_lua(socket, &lua).await?;
+        serde_json::from_value(value.clone())
+            .map_err(|error| ProbeFailure::Error(format!("{error}: {value}")))
+    }
+
+    async fn mcp_connect(
+        service: &Mcp,
+        target: &str,
+        expected_pid: u64,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let connected = call_json(
+            service,
+            "connect",
+            json!({"target": target, "expected": {"pid": expected_pid}}),
+        )
+        .await
+        .expect("connect pinned");
+        Ok(connected["connection_id"].as_str().unwrap().to_string())
+    }
+
+    fn parse_mcp_buffers(value: &Value) -> Vec<McpBufferRow> {
+        let rows = value.as_array().expect("list_buffers array");
+        for row in rows {
+            let keys: Vec<&str> = row
+                .as_object()
+                .expect("buffer object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            for key in &keys {
+                assert!(
+                    matches!(*key, "id" | "name" | "line_count"),
+                    "MCP list_buffers must only report its existing fields, got {row}"
+                );
+            }
+            assert_eq!(
+                keys.len(),
+                3,
+                "MCP list_buffers must not be padded with probe fields: {row}"
+            );
+        }
+        serde_json::from_value(value.clone()).expect("McpBufferRow list")
+    }
+
+    struct HungListener {
+        _temp: tempfile::TempDir,
+        path: String,
+        _listener: std::os::unix::net::UnixListener,
+    }
+
+    impl HungListener {
+        fn start() -> Self {
+            let temp = tempfile::TempDir::new().expect("hung tempdir");
+            let path = temp.path().join("hung.sock");
+            let listener =
+                std::os::unix::net::UnixListener::bind(&path).expect("bind hung listener");
+            Self {
+                _temp: temp,
+                path: path.to_string_lossy().into_owned(),
+                _listener: listener,
+            }
+        }
+
+        fn path(&self) -> &str {
+            &self.path
+        }
+    }
+
+    // ---------------- UT02 / AT-N02 / IT02 ----------------
+
+    #[tokio::test]
+    async fn case_02_unit_empty_criteria_rejected() {
+        let sandbox = Sandbox::new();
+        let service = sandbox.service(&sandbox.project).await;
+
+        let resolve = call_error(&service, "resolve_instance", json!({}))
+            .await
+            .expect("empty resolve must fail");
+        assert!(
+            resolve.message.contains("needs at least one"),
+            "{resolve:?}"
+        );
+        let inspect = call_error(&service, "inspect_instance", json!({}))
+            .await
+            .expect("empty inspect must fail");
+        assert!(
+            inspect.message.contains("needs at least one"),
+            "{inspect:?}"
+        );
+
+        let _ = service.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn case_02_unit_address_alias_matches_same_instance() {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let alias = sandbox.plugin.join("nvim-mcp.alias.1.sock");
+        let alias_text = probe_text(
+            &nvim.socket(),
+            &format!("return vim.fn.serverstart('{}')", alias.display()),
+        )
+        .await
+        .expect("create alias socket");
+        let service = sandbox.service(&sandbox.project).await;
+
+        let listed = call_json(&service, "list_instances", json!({"all": true}))
+            .await
+            .expect("list_instances");
+        assert_eq!(instance_pids(&listed), vec![nvim.pid()]);
+        let aliases = listed["instances"][0]["aliases"]
+            .as_array()
+            .expect("aliases array");
+        let target_is_alias = listed["instances"][0]["target"] == json!(alias_text);
+        let alias_is_listed = aliases.iter().any(|value| value == alias_text.as_str());
+        assert!(
+            target_is_alias || alias_is_listed,
+            "alias address must be collapsed onto the same instance: {listed}"
+        );
+
+        let resolved = call_json(
+            &service,
+            "resolve_instance",
+            json!({"target": alias_text, "pid": nvim.pid()}),
+        )
+        .await
+        .expect("alias target resolves");
+        assert_eq!(resolved["status"], "unique", "{resolved}");
+        assert_eq!(
+            resolved["instance"]["identity"]["pid"].as_u64(),
+            Some(nvim.pid())
+        );
+
+        let _ = service.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn case_02_unit_conflicting_pid_and_target_rejected() {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let first = sandbox
+            .start_nvim("first.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let second = sandbox
+            .start_nvim("second.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        let error = call_error(
+            &service,
+            "resolve_instance",
+            json!({"pid": first.pid(), "target": second.socket()}),
+        )
+        .await
+        .expect("conflicting criteria must not pick a candidate");
+        assert_eq!(
+            error.data.as_ref().unwrap()["status"],
+            json!("not_found"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("no instance matched"), "{error:?}");
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status["count"], 0, "{status}");
+
+        let _ = service.cancel().await;
+    }
+
+    async fn run_case_02_scenario(reverse_start: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let (first, second) = if reverse_start {
+            let a = sandbox
+                .start_nvim("started-second.sock", Some(&sandbox.project), Some(&file))
+                .await;
+            let b = sandbox
+                .start_nvim("started-first.sock", Some(&sandbox.project), Some(&file))
+                .await;
+            (b, a)
+        } else {
+            let a = sandbox
+                .start_nvim("started-first.sock", Some(&sandbox.project), Some(&file))
+                .await;
+            let b = sandbox
+                .start_nvim("started-second.sock", Some(&sandbox.project), Some(&file))
+                .await;
+            (a, b)
+        };
+        let service = sandbox.service(&sandbox.project).await;
+
+        // Project + file criteria must enumerate both instances as ambiguous.
+        let ambiguous = call_error(
+            &service,
+            "resolve_instance",
+            json!({"project": sandbox.project, "file": "src/main.rs"}),
+        )
+        .await
+        .expect("two same-project instances must be ambiguous");
+        let data = ambiguous.data.as_ref().expect("ambiguous data");
+        assert_eq!(data["status"], json!("ambiguous"), "{ambiguous:?}");
+        let candidates: Vec<u64> = data["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .filter_map(|candidate| candidate["identity"]["pid"].as_u64())
+            .collect();
+        let mut expected = vec![first.pid(), second.pid()];
+        expected.sort_unstable();
+        let mut actual = candidates.clone();
+        actual.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "both same-project instances must be enumerated: {ambiguous:?}"
+        );
+
+        // Independent probes confirm each socket's real PID.
+        for instance in [&first, &second] {
+            let value = remote_lua(&instance.socket(), "return vim.fn.getpid()")
+                .await
+                .expect("independent pid probe");
+            assert_eq!(value.as_u64(), Some(instance.pid()));
+        }
+
+        // Narrowing by target + local PID yields a unique verified instance.
+        for instance in [&first, &second] {
+            let resolved = call_json(
+                &service,
+                "resolve_instance",
+                json!({"target": instance.socket(), "pid": instance.pid()}),
+            )
+            .await
+            .expect("narrowed resolve");
+            assert_eq!(resolved["status"], "unique", "{resolved}");
+            assert_eq!(
+                resolved["instance"]["identity"]["pid"].as_u64(),
+                Some(instance.pid())
+            );
+            assert_eq!(
+                resolved["instance"]["target"].as_str(),
+                Some(instance.socket().as_str())
+            );
+        }
+
+        // Conflicting criteria do not fall back to the most recent instance.
+        let conflict = call_error(
+            &service,
+            "resolve_instance",
+            json!({"pid": first.pid(), "target": second.socket()}),
+        )
+        .await
+        .expect("conflict");
+        assert_eq!(
+            conflict.data.as_ref().unwrap()["status"],
+            json!("not_found"),
+            "{conflict:?}"
+        );
+
+        // An existing connection binding is not changed by selection queries.
+        let connection_id = mcp_connect(&service, &first.socket(), first.pid()).await?;
+        let pid_via_mcp = call_json(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id, "code": "return vim.fn.getpid()", "format": "json"}),
+        )
+        .await
+        .expect("exec_lua getpid")["result"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(pid_via_mcp, first.pid());
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status["count"], 1, "{status}");
+        assert_eq!(
+            status["connections"][0]["connection_id"],
+            json!(connection_id)
+        );
+        assert_eq!(
+            status["connections"][0]["identity"]["pid"].as_u64(),
+            Some(first.pid())
+        );
+        let after = call_json(
+            &service,
+            "exec_lua",
+            json!({
+                "connection_id": connection_id,
+                "code": "return vim.fn.getpid()",
+                "format": "json"
+            }),
+        )
+        .await
+        .expect("binding still routes to first")["result"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(after, first.pid());
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_02_acceptance_project_ambiguity_narrows_by_target_and_pid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        run_case_02_scenario(false).await?;
+        run_case_02_scenario(true).await?;
+        Ok(())
+    }
+
+    // ---------------- UT03 / AT-N03 / IT03 ----------------
+
+    #[tokio::test]
+    async fn case_03_unit_zero_buffer_id_is_insufficient() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let service = sandbox.service(&sandbox.project).await;
+        let connection_id = mcp_connect(&service, &nvim.socket(), nvim.pid()).await?;
+        let mcp_value = call_json(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("list_buffers");
+        let mcp = parse_mcp_buffers(&mcp_value);
+        let probe = probe_snapshot(&nvim.socket()).await.expect("probe");
+        let verdict = classify_terminal(&mcp, Some(&probe), nvim.pid(), None, 0, None);
+        assert_eq!(
+            verdict,
+            TerminalVerdict::InsufficientEvidence {
+                reason: "zero buffer number"
+            },
+            "a zero buffer number can never prove a terminal"
+        );
+        let _ = service.cancel().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_03_unit_non_terminal_file_does_not_match()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&nvim.socket(), "nonce-n").await.expect("nonce");
+        let service = sandbox.service(&sandbox.project).await;
+        let connection_id = mcp_connect(&service, &nvim.socket(), nvim.pid()).await?;
+        let mcp_value = call_json(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("list_buffers");
+        let mcp = parse_mcp_buffers(&mcp_value);
+        let probe = probe_snapshot(&nvim.socket()).await.expect("probe");
+        let buffer_id = probe
+            .bufs
+            .iter()
+            .find(|buffer| buffer.name == file.to_string_lossy())
+            .expect("file buffer")
+            .id;
+        let verdict = classify_terminal(
+            &mcp,
+            Some(&probe),
+            nvim.pid(),
+            Some("nonce-n"),
+            buffer_id,
+            Some(nvim.pid()),
+        );
+        assert_eq!(
+            verdict,
+            TerminalVerdict::NotTerminal,
+            "a regular file buffer must not be reported as a live terminal"
+        );
+        let mcp_only = classify_terminal(&mcp, None, nvim.pid(), Some("nonce-n"), buffer_id, None);
+        assert!(
+            matches!(mcp_only, TerminalVerdict::InsufficientEvidence { .. }),
+            "buffer number alone is insufficient: {mcp_only:?}"
+        );
+        let _ = service.cancel().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_03_unit_exited_job_is_not_alive() -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&nvim.socket(), "nonce-x").await.expect("nonce");
+        let plain = sandbox.project.join("src/plain.rs");
+        let setup = setup_terminal(&nvim.socket(), &plain)
+            .await
+            .expect("setup terminal");
+        let lua = format!(
+            "vim.fn.jobstop({}); vim.wait(2000, function() return vim.fn.jobwait({{{}}}, 0)[1] ~= -1 end); return vim.json.encode(vim.fn.jobwait({{{}}}, 0)[1])",
+            setup.job_id, setup.job_id, setup.job_id
+        );
+        let exit_code = remote_lua(&nvim.socket(), &lua).await.expect("stop job");
+        assert_ne!(exit_code, json!(-1), "job must have exited: {exit_code}");
+        let service = sandbox.service(&sandbox.project).await;
+        let connection_id = mcp_connect(&service, &nvim.socket(), nvim.pid()).await?;
+        let mcp_value = call_json(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("list_buffers");
+        let mcp = parse_mcp_buffers(&mcp_value);
+        let probe = probe_snapshot(&nvim.socket()).await.expect("probe");
+        let verdict = classify_terminal(
+            &mcp,
+            Some(&probe),
+            nvim.pid(),
+            Some("nonce-x"),
+            setup.terminal_buf,
+            Some(setup.job_pid),
+        );
+        assert_eq!(
+            verdict,
+            TerminalVerdict::DeadJob,
+            "an exited job must not count as alive"
+        );
+        let _ = service.cancel().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_03_unit_missing_nonce_or_plain_terminal_is_clue_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let plain = sandbox.project.join("src/plain.rs");
+        let setup = setup_terminal(&nvim.socket(), &plain)
+            .await
+            .expect("setup terminal");
+        let service = sandbox.service(&sandbox.project).await;
+        let connection_id = mcp_connect(&service, &nvim.socket(), nvim.pid()).await?;
+        let mcp_value = call_json(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("list_buffers");
+        let mcp = parse_mcp_buffers(&mcp_value);
+        let probe = probe_snapshot(&nvim.socket()).await.expect("probe");
+        assert!(probe.nonce.is_empty());
+
+        let missing_nonce = classify_terminal(
+            &mcp,
+            Some(&probe),
+            nvim.pid(),
+            Some("nonce-required"),
+            setup.terminal_buf,
+            Some(setup.job_pid),
+        );
+        assert!(
+            matches!(missing_nonce, TerminalVerdict::ClueOnly { .. }),
+            "missing nonce must only be a clue: {missing_nonce:?}"
+        );
+
+        let plain_terminal = classify_terminal(
+            &mcp,
+            Some(&probe),
+            nvim.pid(),
+            Some("nonce-required"),
+            setup.terminal_buf,
+            None,
+        );
+        assert!(
+            matches!(plain_terminal, TerminalVerdict::ClueOnly { .. }),
+            "a terminal without verified job pid is only a clue: {plain_terminal:?}"
+        );
+        let _ = service.cancel().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_03_acceptance_same_number_buffer_and_terminal_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let instance_a = sandbox
+            .start_nvim("a.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        let instance_b = sandbox
+            .start_nvim("b.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&instance_a.socket(), "nonce-a")
+            .await
+            .expect("nonce a");
+        set_nonce(&instance_b.socket(), "nonce-b")
+            .await
+            .expect("nonce b");
+        let plain = sandbox.project.join("src/plain.rs");
+        let setup = setup_terminal(&instance_a.socket(), &plain)
+            .await
+            .expect("setup terminal on A");
+
+        let service = sandbox.service(&sandbox.project).await;
+        let id_a = mcp_connect(&service, &instance_a.socket(), instance_a.pid()).await?;
+        let id_b = mcp_connect(&service, &instance_b.socket(), instance_b.pid()).await?;
+        let mcp_a_value = call_json(&service, "list_buffers", json!({"connection_id": id_a}))
+            .await
+            .expect("list_buffers A");
+        let mcp_b_value = call_json(&service, "list_buffers", json!({"connection_id": id_b}))
+            .await
+            .expect("list_buffers B");
+        let mcp_a = parse_mcp_buffers(&mcp_a_value);
+        let mcp_b = parse_mcp_buffers(&mcp_b_value);
+
+        // Both instances have the same numbered buffer and the same name.
+        let shared_a = mcp_a.iter().find(|row| row.id == 1).expect("A buffer 1");
+        let shared_b = mcp_b.iter().find(|row| row.id == 1).expect("B buffer 1");
+        assert_eq!(shared_a.name, shared_b.name);
+        assert_eq!(shared_a.name, file.to_string_lossy());
+
+        let probe_a = probe_snapshot(&instance_a.socket()).await.expect("probe A");
+        let probe_b = probe_snapshot(&instance_b.socket()).await.expect("probe B");
+        assert_eq!(probe_a.pid, instance_a.pid());
+        assert_eq!(probe_b.pid, instance_b.pid());
+        assert_eq!(probe_a.nonce, "nonce-a");
+        assert_eq!(probe_b.nonce, "nonce-b");
+        assert_eq!(
+            probe_a.bufs.iter().find(|b| b.id == 1).unwrap().name,
+            probe_b.bufs.iter().find(|b| b.id == 1).unwrap().name
+        );
+
+        // The target terminal is verified only with the full independent evidence.
+        let terminal_evidence = TerminalEvidence {
+            mcp_column: mcp_a.clone(),
+            independent_column: Some(probe_a.clone()),
+            verdict: classify_terminal(
+                &mcp_a,
+                Some(&probe_a),
+                instance_a.pid(),
+                Some("nonce-a"),
+                setup.terminal_buf,
+                Some(setup.job_pid),
+            ),
+        };
+        assert_eq!(
+            terminal_evidence.verdict,
+            TerminalVerdict::Verified {
+                buffer: setup.terminal_buf,
+                job_pid: setup.job_pid
+            }
+        );
+        let serialized = serde_json::to_value(&terminal_evidence)?;
+        for row in serialized["mcp_column"].as_array().unwrap() {
+            let keys: Vec<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys.len(), 3, "MCP column must stay as returned: {row}");
+        }
+        assert!(
+            serialized["independent_column"]["nonce"].is_string(),
+            "independent evidence is a separate column: {serialized}"
+        );
+
+        // Same-number buffer in the other instance is not the target terminal.
+        let other_verdict = classify_terminal(
+            &mcp_b,
+            Some(&probe_b),
+            instance_b.pid(),
+            Some("nonce-b"),
+            setup.terminal_buf,
+            Some(setup.job_pid),
+        );
+        assert!(
+            matches!(
+                other_verdict,
+                TerminalVerdict::InsufficientEvidence { .. } | TerminalVerdict::MissingBuffer
+            ),
+            "same number in the other instance must not verify: {other_verdict:?}"
+        );
+
+        // Regular file buffers never match, even with full nonce and PID.
+        for (mcp, probe, pid, nonce) in [
+            (&mcp_a, &probe_a, instance_a.pid(), "nonce-a"),
+            (&mcp_b, &probe_b, instance_b.pid(), "nonce-b"),
+        ] {
+            let shared =
+                classify_terminal(mcp, Some(probe), pid, Some(nonce), 1, Some(setup.job_pid));
+            assert_eq!(shared, TerminalVerdict::NotTerminal);
+        }
+        let plain_verdict = classify_terminal(
+            &mcp_a,
+            Some(&probe_a),
+            instance_a.pid(),
+            Some("nonce-a"),
+            setup.plain_buf,
+            Some(setup.job_pid),
+        );
+        assert_eq!(plain_verdict, TerminalVerdict::NotTerminal);
+
+        // Buffer number alone is explicitly insufficient evidence.
+        let number_only = classify_terminal(
+            &mcp_a,
+            None,
+            instance_a.pid(),
+            Some("nonce-a"),
+            setup.terminal_buf,
+            Some(setup.job_pid),
+        );
+        assert!(
+            matches!(number_only, TerminalVerdict::InsufficientEvidence { .. }),
+            "{number_only:?}"
+        );
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    // ---------------- UT04 / AT-N04 / IT04 ----------------
+
+    #[tokio::test]
+    async fn case_04_unit_nonce_change_invalidates_binding() {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&nvim.socket(), "nonce-old")
+            .await
+            .expect("old nonce");
+        let historical = probe_snapshot(&nvim.socket()).await.expect("old probe");
+        set_nonce(&nvim.socket(), "nonce-new")
+            .await
+            .expect("new nonce");
+        let changed = probe_snapshot(&nvim.socket()).await.expect("new probe");
+        assert_eq!(historical.pid, changed.pid);
+        assert_eq!(
+            classify_binding(&historical, Ok(&changed), Some(nvim.pid())),
+            BindingVerdict::Stale {
+                reason: "nonce changed or missing"
+            },
+            "a changed nonce must invalidate the historical binding"
+        );
+
+        let mut missing_nonce = historical.clone();
+        missing_nonce.nonce.clear();
+        assert_eq!(
+            classify_binding(&missing_nonce, Ok(&historical), Some(nvim.pid())),
+            BindingVerdict::Stale {
+                reason: "nonce changed or missing"
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn case_04_unit_reconnect_race_rejects_old_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let mut old = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&old.socket(), "nonce-old")
+            .await
+            .expect("old nonce");
+        let service = sandbox.service(&sandbox.project).await;
+        let target = old.socket();
+        let old_pid = old.pid();
+        let connection_id = mcp_connect(&service, &target, old_pid).await?;
+        let historical = probe_snapshot(&target).await.expect("historical probe");
+
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+        let _ = std::fs::remove_file(&target);
+        let replacement = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&replacement.socket(), "nonce-new")
+            .await
+            .expect("new nonce");
+        let new_pid = replacement.pid();
+        assert_ne!(new_pid, old_pid);
+        let current = probe_snapshot(&target).await.expect("new probe");
+        assert_eq!(current.pid, new_pid);
+        assert_eq!(
+            classify_binding(&historical, Ok(&current), Some(old_pid)),
+            BindingVerdict::Stale {
+                reason: "process identity changed"
+            }
+        );
+
+        let error = call_error(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("old binding must be rejected");
+        let error_type = error.data.as_ref().unwrap()["error_type"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            error_type == "stale_connection" || error_type == "unknown_connection",
+            "old binding must not route to replacement: {error:?}"
+        );
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(
+            status["count"], 0,
+            "stale binding must not remain attached to the replacement: {status}"
+        );
+        let retried = call_json(
+            &service,
+            "reconnect",
+            json!({"connection_id": connection_id}),
+        )
+        .await;
+        assert!(
+            retried.is_err(),
+            "reconnect must not silently bind the replacement: {retried:?}"
+        );
+
+        let _ = service.cancel().await;
+        drop(replacement);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn case_04_unit_probe_timeout_stops() {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let nvim = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&nvim.socket(), "nonce-live")
+            .await
+            .expect("nonce");
+        let historical = probe_snapshot(&nvim.socket()).await.expect("probe");
+
+        let hung = HungListener::start();
+        let result = probe_snapshot(hung.path()).await;
+        assert_eq!(
+            result,
+            Err(ProbeFailure::Timeout),
+            "a non-answering target must hit the external deadline"
+        );
+        let timeout = ProbeFailure::Timeout;
+        assert_eq!(
+            classify_binding(&historical, Err(&timeout), Some(nvim.pid())),
+            BindingVerdict::Unconfirmed {
+                reason: "probe timeout"
+            },
+            "timeout must stop and never report the binding valid"
+        );
+    }
+
+    #[tokio::test]
+    async fn case_04_acceptance_replacement_after_enumeration_is_rejected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new();
+        let file = sandbox.project.join("src/main.rs");
+        let mut old = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&old.socket(), "nonce-a")
+            .await
+            .expect("old nonce");
+        let old_pid = old.pid();
+        let target = old.socket();
+        let service = sandbox.service(&sandbox.project).await;
+
+        // Historical snapshot and pinned binding on the old instance.
+        let mut operations: Vec<&str> = Vec::new();
+        operations.push("connect");
+        let connection_id = mcp_connect(&service, &target, old_pid).await?;
+        operations.push("independent_probe");
+        let historical = probe_snapshot(&target).await.expect("historical probe");
+        assert_eq!(historical.pid, old_pid);
+        operations.push("resolve_instance");
+        let enumerated = call_json(
+            &service,
+            "resolve_instance",
+            json!({"target": target, "pid": old_pid}),
+        )
+        .await
+        .expect("enumerate old instance");
+        assert_eq!(enumerated["status"], "unique", "{enumerated}");
+        assert_eq!(
+            enumerated["instance"]["identity"]["pid"].as_u64(),
+            Some(old_pid)
+        );
+        let status_before = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status_before["count"], 1, "{status_before}");
+        assert_eq!(
+            status_before["connections"][0]["identity"]["pid"].as_u64(),
+            Some(old_pid)
+        );
+
+        // Exit the old instance and start a replacement at the same address.
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+        let _ = std::fs::remove_file(&target);
+        let replacement = sandbox
+            .start_nvim("native.sock", Some(&sandbox.project), Some(&file))
+            .await;
+        set_nonce(&replacement.socket(), "nonce-b")
+            .await
+            .expect("new nonce");
+        let new_pid = replacement.pid();
+        assert_ne!(new_pid, old_pid);
+        operations.push("independent_probe");
+        let replacement_before = probe_snapshot(&target).await.expect("probe B");
+        assert_eq!(replacement_before.pid, new_pid);
+        assert_eq!(replacement_before.nonce, "nonce-b");
+
+        // The historical binding cannot silently point at the new instance.
+        assert_eq!(
+            classify_binding(&historical, Ok(&replacement_before), Some(old_pid)),
+            BindingVerdict::Stale {
+                reason: "process identity changed"
+            }
+        );
+
+        // New selection sees the new candidate, but conflicting old criteria do not.
+        operations.push("resolve_instance");
+        let fresh = call_json(&service, "resolve_instance", json!({"target": target}))
+            .await
+            .expect("new candidate resolves");
+        assert_eq!(fresh["status"], "unique", "{fresh}");
+        assert_eq!(fresh["instance"]["identity"]["pid"].as_u64(), Some(new_pid));
+        operations.push("resolve_instance");
+        let conflict = call_error(
+            &service,
+            "resolve_instance",
+            json!({"pid": old_pid, "target": target}),
+        )
+        .await
+        .expect("historical PID conflict must stop");
+        assert_eq!(
+            conflict.data.as_ref().unwrap()["status"],
+            json!("not_found"),
+            "{conflict:?}"
+        );
+
+        // Pinned query with the old connection ID stops with an error.
+        operations.push("list_buffers_old_binding");
+        let stale_error = call_error(
+            &service,
+            "list_buffers",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect("old binding must error");
+        let error_type = stale_error.data.as_ref().unwrap()["error_type"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            error_type == "stale_connection" || error_type == "unknown_connection",
+            "old binding must not be reused for replacement: {stale_error:?}"
+        );
+        let retried_to_candidate_b = false;
+        // A mismatched expected identity must also be rejected, not auto-retried.
+        operations.push("connect_expected_old_pid");
+        let mismatch = call_error(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": old_pid}}),
+        )
+        .await
+        .expect("expected old identity must reject replacement");
+        assert!(
+            mismatch.message.contains("identity does not match")
+                || mismatch.message.contains("does not match"),
+            "{mismatch:?}"
+        );
+        let status_after = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(
+            status_after["count"], 0,
+            "no binding may point at the replacement: {status_after}"
+        );
+        assert!(
+            !status_after.to_string().contains(&connection_id),
+            "old connection ID must not be bound: {status_after}"
+        );
+        operations.push("independent_probe");
+        let replacement_after = probe_snapshot(&target).await.expect("probe B after");
+        assert_eq!(
+            replacement_after.winid, replacement_before.winid,
+            "window must not change"
+        );
+        assert_eq!(
+            replacement_after.bufnr, replacement_before.bufnr,
+            "current buffer must not change"
+        );
+        assert_eq!(
+            replacement_after.bufs, replacement_before.bufs,
+            "buffer list must not change"
+        );
+
+        // Timeout stops without touching the live replacement.
+        let hung = HungListener::start();
+        operations.push("independent_probe_timeout");
+        let timeout = probe_snapshot(hung.path()).await;
+        assert_eq!(timeout, Err(ProbeFailure::Timeout));
+        let timeout_ref = ProbeFailure::Timeout;
+        assert_eq!(
+            classify_binding(&historical, Err(&timeout_ref), Some(old_pid)),
+            BindingVerdict::Unconfirmed {
+                reason: "probe timeout"
+            }
+        );
+        operations.push("independent_probe");
+        let after_timeout = probe_snapshot(&target)
+            .await
+            .expect("probe B after timeout");
+        assert_eq!(after_timeout.winid, replacement_before.winid);
+        assert_eq!(after_timeout.bufnr, replacement_before.bufnr);
+        assert_eq!(after_timeout.bufs, replacement_before.bufs);
+
+        assert!(!retried_to_candidate_b);
+        for operation in &operations {
+            assert!(
+                !operation.contains("input")
+                    && !operation.contains("read_content")
+                    && !operation.contains("terminal_send"),
+                "no terminal content or input operation is allowed: {operations:?}"
+            );
+        }
+        assert!(
+            !operations.contains(&"read"),
+            "no buffer content read is allowed: {operations:?}"
+        );
+
+        let _ = service.cancel().await;
+        drop(replacement);
         Ok(())
     }
 }

@@ -1835,34 +1835,80 @@ async fn launch(
         }
     }
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let info = if remaining.is_zero() {
-        let _ = client.disconnect().await;
-        let tail = read_tail(&log_path, 40);
-        return Err((
-            "handshake",
-            describe_startup_failure(
-                &format!(
-                    "Neovim did not complete the RPC handshake within {} ms",
-                    startup_timeout.as_millis()
+    let info = loop {
+        if let Some(child) = pending.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            pending.child = None;
+            let tail = read_tail(&log_path, 40);
+            let _ = client.disconnect().await;
+            return Err((
+                "handshake",
+                describe_startup_failure(
+                    &format!("Neovim exited with {status} before completing startup"),
+                    &tail,
+                    &plan,
                 ),
-                &tail,
-                &plan,
-            ),
-        ));
-    } else {
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = client.disconnect().await;
+            let tail = read_tail(&log_path, 40);
+            return Err((
+                "handshake",
+                describe_startup_failure(
+                    &format!(
+                        "Neovim did not complete the RPC handshake within {} ms",
+                        startup_timeout.as_millis()
+                    ),
+                    &tail,
+                    &plan,
+                ),
+            ));
+        }
         match tokio::time::timeout(
             remaining,
             client.execute_lua_bounded(
-                "return { pid = vim.fn.getpid(), version = tostring(vim.version()) }",
+                "return { pid = vim.fn.getpid(), version = tostring(vim.version()), did_enter = vim.v.vim_did_enter == 1 }",
                 Vec::new(),
                 remaining,
             ),
         )
         .await
         {
-            Ok(Ok(info)) => info,
+            Ok(Ok(info)) => {
+                let did_enter = info.as_map().and_then(|pairs| {
+                    pairs
+                        .iter()
+                        .find(|(key, _)| key.as_str() == Some("did_enter"))
+                        .and_then(|(_, value)| value.as_bool())
+                });
+                if did_enter == Some(true) {
+                    break info;
+                }
+                // A socket can accept RPCs during startup (for example while
+                // `-u init.lua` pumps events or runs blocking commands), so an
+                // answer alone does not prove startup finished. Keep waiting
+                // for VimEnter or an early exit.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             Ok(Err(e)) => {
+                if let Some(child) = pending.child.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    pending.child = None;
+                    let tail = read_tail(&log_path, 40);
+                    let _ = client.disconnect().await;
+                    return Err((
+                        "handshake",
+                        describe_startup_failure(
+                            &format!("Neovim exited with {status} before completing startup"),
+                            &tail,
+                            &plan,
+                        ),
+                    ));
+                }
                 let _ = client.disconnect().await;
                 let tail = read_tail(&log_path, 40);
                 return Err((
