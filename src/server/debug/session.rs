@@ -651,9 +651,13 @@ impl DebugSession {
             // lock acquisition here.
             let had_sandbox = match handle.inner.try_lock() {
                 Ok(inner) => {
+                    // Acquiring the operation lock proves no tool call is in
+                    // progress. A leftover `Running` status from a cancelled
+                    // request is therefore reclaimable; an active call is
+                    // protected by the TryLock failure branch above.
                     if matches!(
                         inner.status,
-                        SandboxStatus::Running | SandboxStatus::Starting | SandboxStatus::Closing
+                        SandboxStatus::Starting | SandboxStatus::Closing
                     ) {
                         false
                     } else {
