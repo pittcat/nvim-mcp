@@ -10,36 +10,210 @@ local function opt(value)
     return value
 end
 
+local function border_offsets(border)
+    -- Default border offsets. A resolved border table has 8 entries in the
+    -- order: top-left, top, top-right, right, bottom-right, bottom,
+    -- bottom-left, left. An empty string hides that side.
+    if border == nil or border == vim.NIL or border == false or border == "none" then
+        return 0, 0, 0, 0
+    end
+    if type(border) == "table" then
+        local function present(value, fallback)
+            if value == nil then return fallback end
+            if type(value) == "table" then
+                return value[1] ~= nil and value[1] ~= ""
+            end
+            return value ~= ""
+        end
+        local top = present(border[2], true) or present(border[1], false) or present(border[3], false)
+        local bottom = present(border[6], true) or present(border[5], false) or present(border[7], false)
+        local left = present(border[8], true) or present(border[1], false) or present(border[7], false)
+        local right = present(border[4], true) or present(border[3], false) or present(border[5], false)
+        return top and 1 or 0, bottom and 1 or 0, left and 1 or 0, right and 1 or 0
+    end
+    return 1, 1, 1, 1
+end
+
+local function window_info(win)
+    local config = vim.api.nvim_win_get_config(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    local valid_buf = vim.api.nvim_buf_is_valid(buf)
+    local lines = {}
+    if valid_buf then
+        lines = vim.api.nvim_buf_get_lines(buf, 0, math.min(200, vim.api.nvim_buf_line_count(buf)), false)
+    end
+    local width = config.width or vim.api.nvim_win_get_width(win)
+    local height = config.height or vim.api.nvim_win_get_height(win)
+    local pos = { 0, 0 }
+    local ok_pos, got = pcall(vim.api.nvim_win_get_position, win)
+    if ok_pos and type(got) == "table" then
+        pos = got
+    end
+    local outer_row, outer_col = pos[1] or 0, pos[2] or 0
+    local top_border, bottom_border, left_border, right_border = border_offsets(config.border)
+    local content_row = outer_row + top_border
+    local content_col = outer_col + left_border
+    local floating = type(config.relative) == "string" and config.relative ~= ""
+    return {
+        win = win,
+        buffer = buf,
+        floating = floating,
+        relative = config.relative,
+        anchor = config.anchor,
+        row = config.row,
+        col = config.col,
+        config_row = config.row,
+        config_col = config.col,
+        border = config.border,
+        width = width,
+        height = height,
+        focusable = config.focusable,
+        zindex = config.zindex or 0,
+        style = config.style,
+        focus = config.focus,
+        hide = config.hide or false,
+        first_line = lines[1],
+        lines = lines,
+        text = table.concat(lines, "\n"),
+        screen_row = content_row,
+        screen_col = content_col,
+        end_row = content_row + height - 1,
+        end_col = content_col + width - 1,
+        screen = {
+            row = content_row,
+            col = content_col,
+            width = width,
+            height = height,
+            end_row = content_row + height - 1,
+            end_col = content_col + width - 1,
+            outer_row = outer_row,
+            outer_col = outer_col,
+            outer_width = width + left_border + right_border,
+            outer_height = height + top_border + bottom_border,
+        },
+        source = "observed",
+        basis = "nvim_win_get_config, nvim_win_get_position, nvim_win_get_width/height and buffer lines",
+    }
+end
+
+local function apply_occlusion(floats)
+    -- Sort a copy by zindex descending so higher floats mask lower content.
+    local ordered = {}
+    for i, entry in ipairs(floats) do
+        ordered[i] = entry
+    end
+    table.sort(ordered, function(a, b)
+        if a.zindex == b.zindex then return a.win < b.win end
+        return a.zindex > b.zindex
+    end)
+    for _, target in ipairs(floats) do
+        local higher = {}
+        for _, other in ipairs(ordered) do
+            if other.win ~= target.win and other.zindex > target.zindex then
+                local a, b = other.screen, target.screen
+                if a.row < b.row + b.height and a.row + a.height > b.row
+                    and a.col < b.col + b.width and a.col + a.width > b.col then
+                    table.insert(higher, other)
+                end
+            end
+        end
+        local occluded_by = {}
+        local all_cells = target.width * target.height
+        local covered_cells = 0
+        local visible_lines = {}
+        for _, other in ipairs(higher) do
+            table.insert(occluded_by, other.win)
+        end
+        for line_index, line in ipairs(target.lines) do
+            local row = target.screen.row + line_index - 1
+            local out = {}
+            local col = 0
+            local char_index = 0
+            local char_count = vim.fn.strchars(line, 1)
+            local visible_any = false
+            while char_index < char_count do
+                local cp = vim.fn.strcharpart(line, char_index, 1, 1)
+                if cp == "" then break end
+                local char_width = vim.fn.strdisplaywidth(cp)
+                if char_width < 1 then char_width = 1 end
+                local screen_col = target.screen.col + col
+                local covered = row < target.screen.row or row > target.screen.end_row
+                    or screen_col < target.screen.col or screen_col + char_width - 1 > target.screen.end_col
+                if not covered then
+                    for _, other in ipairs(higher) do
+                        local a = other.screen
+                        if row >= a.row and row <= a.end_row
+                            and screen_col <= a.end_col and screen_col + char_width - 1 >= a.col then
+                            covered = true
+                            break
+                        end
+                    end
+                end
+                if covered then
+                    for _ = 1, char_width do table.insert(out, " ") end
+                    covered_cells = covered_cells + char_width
+                else
+                    table.insert(out, cp)
+                    visible_any = true
+                end
+                col = col + char_width
+                char_index = char_index + 1
+            end
+            table.insert(visible_lines, table.concat(out))
+            if not visible_any then
+                -- keep count of fully hidden lines implicit
+            end
+        end
+        target.occluded_by = occluded_by
+        target.visible = #higher == 0 or covered_cells < all_cells
+        target.fully_occluded = all_cells > 0 and covered_cells >= all_cells
+        target.visible_lines = visible_lines
+        target.visible_text = table.concat(visible_lines, "\n")
+        target.source = "observed"
+        target.basis = "nvim_win_get_config/position plus zindex overlap masking of higher floating windows"
+    end
+end
+
 local function observe_window()
     local win = opt(params.win) or vim.api.nvim_get_current_win()
     if not vim.api.nvim_win_is_valid(win) then
         return { error = { code = "invalid_params", message = "window is not valid: " .. tostring(win) } }
     end
-    local config = vim.api.nvim_win_get_config(win)
-    local buf = vim.api.nvim_win_get_buf(win)
-    local lines = {}
-    if vim.api.nvim_buf_is_valid(buf) then
-        lines = vim.api.nvim_buf_get_lines(buf, 0, math.min(20, vim.api.nvim_buf_line_count(buf)), false)
+    local data = window_info(win)
+    data.lines = {}
+    for index, line in ipairs(vim.api.nvim_buf_get_lines(data.buffer, 0, math.min(20, vim.api.nvim_buf_line_count(data.buffer)), false)) do
+        data.lines[index] = line
     end
+    data.source = "observed"
+    data.basis = "nvim_win_get_config and buffer lines of the window"
+    return { data = data }
+end
+
+local function observe_floats()
+    local tabpage = vim.api.nvim_get_current_tabpage()
+    local windows = {}
+    local floats = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        local info = window_info(win)
+        table.insert(windows, info)
+        if info.floating then
+            table.insert(floats, info)
+        end
+    end
+    apply_occlusion(floats)
     return {
         data = {
-            win = win,
-            buffer = buf,
-            floating = type(config.relative) == "string" and config.relative ~= "",
-            relative = config.relative,
-            anchor = config.anchor,
-            row = config.row,
-            col = config.col,
-            border = config.border,
-            width = config.width,
-            height = config.height,
-            focusable = config.focusable,
-            zindex = config.zindex,
-            style = config.style,
-            first_line = lines[1],
-            lines = lines,
+            tabpage = tabpage,
+            windows = windows,
+            floats = floats,
+            count = #floats,
+            visible_count = (function()
+                local n = 0
+                for _, item in ipairs(floats) do if item.visible then n = n + 1 end end
+                return n
+            end)(),
             source = "observed",
-            basis = "nvim_win_get_config and buffer lines of the window",
+            basis = "current tabpage windows from nvim_list_wins with float config, screen position, borders and z-order occlusion",
         },
     }
 end
@@ -161,6 +335,8 @@ end
 
 if op == "window" then
     return observe_window()
+elseif op == "floats" then
+    return observe_floats()
 elseif op == "complete" then
     return observe_complete()
 elseif op == "extmarks" then

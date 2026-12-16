@@ -4,6 +4,7 @@ pub mod discovery;
 mod error;
 pub mod identity;
 pub mod monitor;
+pub mod ui;
 pub mod selection;
 
 #[cfg(test)]

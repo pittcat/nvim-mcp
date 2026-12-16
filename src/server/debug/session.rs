@@ -17,8 +17,12 @@ use dashmap::DashMap;
 use rmcp::ErrorData as McpError;
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::artifacts::ArtifactStore;
 use super::bisect::BisectJob;
+use super::live::LiveGrant;
 use super::sandbox::{CleanupReport, Sandbox, SandboxSpec};
+use super::terminal::TerminalHandle;
+use crate::neovim::ui::UiRuntime;
 use super::snapshot::Snapshot;
 
 /// Idle time after which a record is released.
@@ -103,6 +107,12 @@ pub struct SandboxHandle {
     /// was created; actions that alter the executed configuration must match
     /// it or ask for a new confirmation.
     pub confirmed_digest: Option<String>,
+    /// Cancellation signal kept outside `inner` so destroy/expiry can wake a
+    /// blocked wait before waiting for the experiment operation lock (KTD9).
+    pub ui: Arc<UiRuntime>,
+    /// Terminal ownership kept outside `inner` so observe/recover/resize/capture
+    /// can proceed while a run holds the experiment operation lock (KTD9).
+    pub terminal: Option<Arc<TerminalHandle>>,
     pub inner: AsyncMutex<SandboxInner>,
 }
 
@@ -150,6 +160,7 @@ pub struct ReapReport {
     pub destroyed_sandboxes: Vec<String>,
     pub removed_sandboxes: Vec<String>,
     pub removed_jobs: Vec<String>,
+    pub revoked_live: Vec<String>,
 }
 
 impl ReapReport {
@@ -160,6 +171,7 @@ impl ReapReport {
             && self.destroyed_sandboxes.is_empty()
             && self.removed_sandboxes.is_empty()
             && self.removed_jobs.is_empty()
+            && self.revoked_live.is_empty()
     }
 }
 
@@ -173,6 +185,9 @@ pub struct DebugSession {
     sandboxes: DashMap<String, Arc<SandboxHandle>>,
     jobs: DashMap<String, Arc<BisectJob>>,
     job_handles: DashMap<String, tokio::task::JoinHandle<()>>,
+    live_grants: DashMap<String, Arc<LiveGrant>>,
+    /// Image evidence owned by this MCP session (KTD9).
+    pub artifacts: Arc<ArtifactStore>,
 }
 
 impl Drop for DebugSession {
@@ -187,6 +202,9 @@ impl Drop for DebugSession {
         for entry in self.job_handles.iter() {
             entry.value().abort();
         }
+        for entry in self.live_grants.iter() {
+            entry.value().mark_revoked("mcp session dropped");
+        }
     }
 }
 
@@ -198,6 +216,8 @@ impl std::fmt::Debug for DebugSession {
             .field("snapshots", &self.snapshots.len())
             .field("sandboxes", &self.sandboxes.len())
             .field("jobs", &self.jobs.len())
+            .field("live_grants", &self.live_grants.len())
+            .field("images", &self.artifacts.len())
             .finish()
     }
 }
@@ -217,6 +237,7 @@ impl DebugSession {
         );
         let id = crate::server::core::b3sum(&seed)[..8].to_string();
 
+        let session_id_for_artifacts = id.clone();
         let session = Arc::new(Self {
             id,
             epoch: Instant::now(),
@@ -227,6 +248,8 @@ impl DebugSession {
             sandboxes: DashMap::new(),
             jobs: DashMap::new(),
             job_handles: DashMap::new(),
+            live_grants: DashMap::new(),
+            artifacts: Arc::new(ArtifactStore::new(session_id_for_artifacts)),
         });
 
         // The reaper only keeps a weak reference, so it ends with the session.
@@ -489,6 +512,79 @@ impl DebugSession {
         }
     }
 
+    // ----- live authorization grants -----
+
+    pub fn insert_live_grant(&self, grant: Arc<LiveGrant>) {
+        self.live_grants.insert(grant.handle_id.clone(), grant);
+    }
+
+    pub fn live_grant(&self, handle_id: &str) -> Option<Arc<LiveGrant>> {
+        self.live_grants
+            .get(handle_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn remove_live_grant(&self, handle_id: &str) -> Option<Arc<LiveGrant>> {
+        self.live_grants
+            .remove(handle_id)
+            .map(|(_, grant)| grant)
+    }
+
+    pub fn list_live_grants(&self) -> Vec<serde_json::Value> {
+        let mut list: Vec<serde_json::Value> = self
+            .live_grants
+            .iter()
+            .map(|entry| entry.value().describe())
+            .collect();
+        list.sort_by(|a, b| a["handle_id"].as_str().cmp(&b["handle_id"].as_str()));
+        list
+    }
+
+    /// Invalidate grants bound to a connection or a specific generation.
+    /// The matched grants wake waiters synchronously; UI release is spawned
+    /// on the current runtime when one exists.
+    pub fn revoke_live_for_connection(
+        &self,
+        connection_id: &str,
+        generation: Option<u64>,
+    ) -> Vec<String> {
+        let mut revoked = Vec::new();
+        for entry in self.live_grants.iter() {
+            let grant = entry.value();
+            if grant.connection_id == connection_id
+                && generation.is_none_or(|generation| generation != grant.generation)
+            {
+                let first = grant.mark_invalidated("target connection or generation changed");
+                revoked.push(grant.handle_id.clone());
+                if first {
+                    let grant = Arc::clone(grant);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = grant.release_own_ui().await;
+                        });
+                    }
+                }
+            }
+        }
+        revoked
+    }
+
+    /// Revoke and release every live grant in this session.
+    pub async fn revoke_all_live(&self, reason: &str) -> Vec<String> {
+        let grants: Vec<Arc<LiveGrant>> = self
+            .live_grants
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        let mut revoked = Vec::new();
+        for grant in grants {
+            grant.mark_revoked(reason);
+            let _ = grant.release_own_ui().await;
+            revoked.push(grant.handle_id.clone());
+        }
+        revoked
+    }
+
     // ----- expiry -----
 
     /// Release records that have been idle for too long. Running it twice in
@@ -596,6 +692,7 @@ impl DebugSession {
             }
         }
 
+        let _ = self.artifacts.remove_expired(Duration::from_millis(idle_ms));
         let stale_jobs: Vec<String> = self
             .jobs
             .iter()
@@ -623,6 +720,9 @@ impl DebugSession {
         handle: &SandboxHandle,
         now_ms: u64,
     ) -> Option<CleanupReport> {
+        // Wake blocked waits/reads outside the operation lock so a run holding
+        // the lock can observe cancellation and release it promptly.
+        handle.ui.cancel_waits();
         let mut inner = handle.inner.lock().await;
         if inner.closed_ms.is_none() {
             inner.closed_ms = Some(now_ms);
@@ -642,6 +742,11 @@ impl DebugSession {
             SandboxStatus::CleanupFailed
         };
         inner.cleanup = Some(cleanup.clone());
+        let removed_images = self.artifacts.remove_owner(&handle.id);
+        if removed_images > 0 {
+            // Artifacts are private to the session; only the count is noted.
+            let _ = removed_images;
+        }
         let _ = self;
         Some(cleanup)
     }
@@ -651,6 +756,7 @@ impl DebugSession {
         let mut report = ReapReport::default();
 
         self.cancel_all_jobs();
+        report.revoked_live = self.revoke_all_live("mcp session shutdown").await;
         for entry in self.traces.iter() {
             report.expired_traces.push(entry.key().clone());
         }
@@ -662,6 +768,8 @@ impl DebugSession {
                 report.removed_snapshots.push(id);
             }
         }
+
+        self.artifacts.clear();
 
         let now = self.elapsed_ms();
         let sandboxes: Vec<Arc<SandboxHandle>> = self
@@ -704,12 +812,16 @@ impl SandboxHandle {
         now_ms: u64,
         confirmed_digest: Option<String>,
     ) -> Arc<Self> {
+        let ui = Arc::clone(&sandbox.ui);
+        let terminal = sandbox.terminal.clone();
         Arc::new(Self {
             id,
             spec,
             created_at,
             last_used_ms: AtomicU64::new(now_ms),
             confirmed_digest,
+            ui,
+            terminal,
             inner: AsyncMutex::new(SandboxInner {
                 sandbox: Some(sandbox),
                 status: SandboxStatus::Ready,
@@ -897,6 +1009,8 @@ mod tests {
             created_at: "now".to_string(),
             last_used_ms: AtomicU64::new(0),
             confirmed_digest: None,
+            ui: UiRuntime::new("test-session", "closed", 80, 24),
+            terminal: None,
             inner: AsyncMutex::new(SandboxInner {
                 sandbox: None,
                 status: SandboxStatus::Closed,

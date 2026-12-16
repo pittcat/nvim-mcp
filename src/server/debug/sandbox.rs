@@ -8,6 +8,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 use crate::neovim::client::{Connection, NeovimClient, NeovimClientTrait};
+use crate::neovim::ui::UiRuntime;
+use super::terminal::{TerminalHandle, kitty::{self, KittySession}, pty::PtySession};
 use crate::server::lua_tools::convert_nvim_value_to_json;
 
 /// The Neovim executable used for experiments. Fixed on purpose: it is not
@@ -199,6 +202,58 @@ impl PluginSpec {
     }
 }
 
+/// UI backend selected for an experiment (capability matrix in the plan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiBackend {
+    /// Legacy temporary one-shot grid sampling (default).
+    #[default]
+    Temporary,
+    /// Persistent external UI attachment across calls.
+    #[serde(alias = "grid", alias = "persistent_ui", alias = "persistent_grid")]
+    Persistent,
+    /// Managed pseudo-terminal running a real TUI.
+    #[serde(alias = "terminal")]
+    Pty,
+    /// Dedicated real terminal window (Kitty adapter).
+    #[serde(alias = "desktop", alias = "real_terminal")]
+    Kitty,
+}
+
+impl UiBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiBackend::Temporary => "temporary",
+            UiBackend::Persistent => "persistent",
+            UiBackend::Pty => "pty",
+            UiBackend::Kitty => "kitty",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, UiBackend::Pty | UiBackend::Kitty)
+    }
+}
+
+/// Explicit terminal selection for the `terminal` plan/create field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSelection {
+    #[default]
+    Pty,
+    #[serde(alias = "desktop", alias = "kitty_window")]
+    Kitty,
+}
+
+impl TerminalSelection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TerminalSelection::Pty => "pty",
+            TerminalSelection::Kitty => "kitty",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SandboxSpec {
     pub mode: Option<SandboxMode>,
@@ -235,6 +290,18 @@ pub struct SandboxSpec {
     /// How `custom` plugin_dirs are loaded (default copy).
     #[serde(default)]
     pub plugin_source: Option<PluginSource>,
+    /// UI backend for the experiment: temporary (default), persistent, pty or kitty.
+    #[serde(default)]
+    pub ui_backend: Option<UiBackend>,
+    /// Grid/terminal rows (default 24, maximum 200).
+    #[serde(default)]
+    pub rows: Option<u16>,
+    /// Grid/terminal columns (default 80, maximum 500).
+    #[serde(default)]
+    pub cols: Option<u16>,
+    /// Explicit terminal backend selection (pty or kitty).
+    #[serde(default)]
+    pub terminal: Option<TerminalSelection>,
 }
 
 impl SandboxSpec {
@@ -261,6 +328,102 @@ impl SandboxSpec {
 
     pub fn plugin_source(&self) -> PluginSource {
         self.plugin_source.unwrap_or(PluginSource::Copy)
+    }
+
+    pub fn ui_backend(&self) -> UiBackend {
+        if let Some(terminal) = self.terminal {
+            return match terminal {
+                TerminalSelection::Pty => UiBackend::Pty,
+                TerminalSelection::Kitty => UiBackend::Kitty,
+            };
+        }
+        self.ui_backend.unwrap_or(UiBackend::Temporary)
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows.unwrap_or(24)
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols.unwrap_or(80)
+    }
+
+    /// Capabilities actually supported by this backend. Unsupported actions
+    /// fail before producing side effects.
+    pub fn capabilities(&self) -> serde_json::Value {
+        let backend = self.ui_backend();
+        let (mode, text_source, input, resize, image) = match backend {
+            UiBackend::Temporary => (
+                "temporary",
+                "temporary grid",
+                "keys",
+                "temporary sampling size",
+                serde_json::Value::Null,
+            ),
+            UiBackend::Persistent => (
+                "persistent",
+                "grid",
+                "keys",
+                "ui resize",
+                serde_json::Value::Null,
+            ),
+            UiBackend::Pty => (
+                "pty",
+                "vt screen",
+                "terminal write",
+                "pty resize",
+                serde_json::json!("simulated png"),
+            ),
+            UiBackend::Kitty => (
+                "kitty",
+                "kitty visible text",
+                "terminal write",
+                "os window",
+                serde_json::json!("native png"),
+            ),
+        };
+        serde_json::json!({
+            "mode": mode,
+            "text_source": text_source,
+            "input": input,
+            "resize": resize,
+            "image": image,
+            "rows": self.rows(),
+            "cols": self.cols(),
+            "supports": {
+                "temporary_screen": backend == UiBackend::Temporary,
+                "persistent_screen": backend == UiBackend::Persistent,
+                "screen_wait": !backend.is_terminal(),
+                "screen_diff": !backend.is_terminal(),
+                "screen_assert": !backend.is_terminal(),
+                "terminal_observe": backend == UiBackend::Pty || backend == UiBackend::Kitty,
+                "terminal_resize": backend == UiBackend::Pty || backend == UiBackend::Kitty,
+                "terminal_input": backend == UiBackend::Pty || backend == UiBackend::Kitty,
+                "terminal_recover": backend == UiBackend::Pty || backend == UiBackend::Kitty,
+                "pty_png": backend == UiBackend::Pty,
+                "native_png": backend == UiBackend::Kitty,
+                "live_ui": false,
+            },
+            "source": "declared",
+        })
+    }
+
+    pub fn validate_dimensions(&self) -> Result<(), String> {
+        if self.rows() == 0 || self.rows() as usize > crate::neovim::ui::grid::MAX_GRID_ROWS {
+            return Err(format!(
+                "rows must be between 1 and {}; got {}",
+                crate::neovim::ui::grid::MAX_GRID_ROWS,
+                self.rows()
+            ));
+        }
+        if self.cols() == 0 || self.cols() as usize > crate::neovim::ui::grid::MAX_GRID_COLS {
+            return Err(format!(
+                "cols must be between 1 and {}; got {}",
+                crate::neovim::ui::grid::MAX_GRID_COLS,
+                self.cols()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -418,6 +581,11 @@ pub struct SandboxPlan {
     pub plugins: PluginInventory,
     pub startup_timeout_ms: u64,
     pub ttl_ms: u64,
+    pub ui_backend: UiBackend,
+    pub rows: u16,
+    pub cols: u16,
+    pub terminal: Option<TerminalSelection>,
+    pub capabilities: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -706,6 +874,7 @@ fn inspect_plugin_inventory(resolved: &ResolvedInput) -> PluginInventory {
 /// Resolve every input path and validate the plan without starting anything.
 pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedInput, String> {
     let mode = spec.mode.ok_or("mode is required")?;
+    spec.validate_dimensions()?;
     let mut copied = Vec::new();
     let mut linked = Vec::new();
     let mut data_sources = Vec::new();
@@ -973,6 +1142,10 @@ fn trust_digest(resolved: &ResolvedInput, spec: &SandboxSpec) -> String {
         "plugin_source": resolved.plugin_source.as_str(),
         "startup_timeout_ms": spec.startup_timeout().as_millis() as u64,
         "ttl_ms": spec.ttl_ms(),
+        "ui_backend": spec.ui_backend().as_str(),
+        "rows": spec.rows(),
+        "cols": spec.cols(),
+        "terminal": spec.terminal.map(|terminal| terminal.as_str()),
     });
     blake3::hash(payload.to_string().as_bytes())
         .to_hex()
@@ -1091,6 +1264,11 @@ impl ResolvedInput {
             plugins: inventory,
             startup_timeout_ms: spec.startup_timeout().as_millis() as u64,
             ttl_ms: spec.ttl_ms(),
+            ui_backend: spec.ui_backend(),
+            rows: spec.rows(),
+            cols: spec.cols(),
+            terminal: spec.terminal,
+            capabilities: spec.capabilities(),
         }
     }
 }
@@ -1193,8 +1371,26 @@ fn copy_inner(
 /// Owns the child and the private directory until the launch completes.
 struct Pending {
     child: Option<Child>,
+    terminal: Option<Arc<TerminalHandle>>,
     root: Option<tempfile::TempDir>,
     pid: Option<u32>,
+}
+
+impl Pending {
+    fn try_wait_exit(&mut self) -> Option<String> {
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.child = None;
+            return Some(format!("{status}"));
+        }
+        if let Some(terminal) = self.terminal.as_ref()
+            && let Some(status) = terminal.try_wait_exit()
+        {
+            return Some(status);
+        }
+        None
+    }
 }
 
 impl Pending {
@@ -1203,6 +1399,15 @@ impl Pending {
     fn abort(mut self) -> (CleanupReport, Option<u32>) {
         let mut report = CleanupReport::default();
         let pid = self.pid;
+        let had_terminal = self.terminal.is_some();
+        if let Some(terminal) = self.terminal.take() {
+            let shutdown = terminal.shutdown_blocking();
+            report.process_reaped = shutdown.process_reaped;
+            report.notes.extend(shutdown.notes);
+            if !shutdown.reader_stopped {
+                report.notes.push("terminal reader did not stop".to_string());
+            }
+        }
         if let Some(mut child) = self.child.take() {
             if let Err(e) = child.kill() {
                 report.notes.push(format!("kill failed: {e}"));
@@ -1211,7 +1416,7 @@ impl Pending {
                 Ok(_) => report.process_reaped = true,
                 Err(e) => report.notes.push(format!("wait failed: {e}")),
             }
-        } else {
+        } else if !had_terminal {
             report.process_reaped = true;
         }
         if let Some(root) = self.root.take() {
@@ -1233,6 +1438,9 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        if let Some(terminal) = self.terminal.take() {
+            let _ = terminal.shutdown_blocking();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1258,6 +1466,8 @@ pub struct Sandbox {
     /// Environment overrides applied to the main instance and test runners.
     pub envs: Vec<(String, String)>,
     pub network_allowed: bool,
+    pub ui: Arc<UiRuntime>,
+    pub terminal: Option<Arc<TerminalHandle>>,
     client: NeovimClient<Connection>,
     child: Option<Child>,
 }
@@ -1265,6 +1475,9 @@ pub struct Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         // Last resort: never leave an owned child or directory behind.
+        if let Some(terminal) = self.terminal.take() {
+            let _ = terminal.shutdown_blocking();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1348,6 +1561,18 @@ impl Sandbox {
         resolved: &ResolvedInput,
         options: &LaunchOptions,
     ) -> Result<Self, SandboxError> {
+        Self::create_resolved_with_session(id, spec, resolved, options, id).await
+    }
+
+    /// Start an experiment whose frame references are bound to an explicit
+    /// MCP session id.
+    pub async fn create_resolved_with_session(
+        id: &str,
+        spec: &SandboxSpec,
+        resolved: &ResolvedInput,
+        options: &LaunchOptions,
+        session_id: &str,
+    ) -> Result<Self, SandboxError> {
         let plan = resolved.plan(spec);
         let root = tempfile::Builder::new()
             .prefix("nvim-mcp-dbg-")
@@ -1362,11 +1587,31 @@ impl Sandbox {
             })?;
         let mut pending = Pending {
             child: None,
+            terminal: None,
             root: Some(root),
             pid: None,
         };
-        match launch(id, spec, resolved, options, plan, &mut pending).await {
-            Ok(sandbox) => Ok(sandbox),
+        let ui = UiRuntime::new(session_id, id, spec.cols(), spec.rows());
+        match launch(id, spec, resolved, options, plan, &mut pending, &ui).await {
+            Ok(mut sandbox) => {
+                if sandbox.mode != SandboxMode::Bisect
+                    && sandbox.spec.ui_backend() == UiBackend::Persistent
+                    && let Err((stage, message)) = sandbox.start_persistent_ui().await
+                {
+                    let cleanup = sandbox.destroy().await;
+                    let _ = pending.abort();
+                    let residual_pid = if cleanup.ok() { None } else { Some(sandbox.pid) };
+                    return Err(SandboxError {
+                        stage,
+                        message,
+                        log_tail: sandbox.log_tail(40).into(),
+                        cleanup,
+                        pid: Some(sandbox.pid),
+                        residual_pid,
+                    });
+                }
+                Ok(sandbox)
+            }
             Err((stage, message)) => {
                 let log_tail = pending
                     .root
@@ -1462,6 +1707,7 @@ async fn launch(
     options: &LaunchOptions,
     plan: SandboxPlan,
     pending: &mut Pending,
+    ui: &Arc<UiRuntime>,
 ) -> Result<Sandbox, (&'static str, String)> {
     let mode = plan.mode;
     let root_path = pending
@@ -1729,26 +1975,103 @@ async fn launch(
 
     apply_network_boundary(&mut envs, plan.network_allowed);
 
-    let mut command = Command::new(NVIM_BIN);
-    command
-        .args(&args)
-        .current_dir(&work)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .env_remove("NVIM")
-        .env_remove("NVIM_LISTEN_ADDRESS")
-        .env_remove("NVIM_APPNAME");
-    for (key, value) in &envs {
-        command.env(key, value);
+    let backend = spec.ui_backend();
+    let is_terminal = backend.is_terminal();
+    if is_terminal {
+        // Remove the headless flag so the managed terminal runs a real TUI.
+        args.retain(|arg| arg != "--headless");
+        envs.push(("TERM".to_string(), "xterm-256color".to_string()));
+        envs.push(("COLORTERM".to_string(), "truecolor".to_string()));
+        let lang = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string());
+        envs.push(("LANG".to_string(), lang));
+        envs.push(("LC_CTYPE".to_string(), "UTF-8".to_string()));
     }
+    let pid;
+    let mut kitty_session: Option<Arc<KittySession>> = None;
+    if backend == UiBackend::Pty {
+        let session = PtySession::spawn(
+            NVIM_BIN,
+            &args,
+            &envs,
+            &work,
+            spec.cols(),
+            spec.rows(),
+        )
+        .map_err(|message| ("spawn", message))?;
+        pid = session.pid();
+        pending.terminal = Some(Arc::new(TerminalHandle::pty(session)));
+        pending.pid = Some(pid);
+    } else if backend == UiBackend::Kitty {
+        let control_socket = root_path.join("kitty.sock");
+        let config_path = root_path.join("kitty.conf");
+        let config = kitty::kitty_config(spec.cols(), spec.rows(), &control_socket);
+        std::fs::write(&config_path, config).map_err(|error| {
+            ("prepare", format!("cannot write kitty configuration: {error}"))
+        })?;
+        let mut kitty_args: Vec<String> = vec![
+            "--config".into(),
+            config_path.display().to_string(),
+            "--listen-on".into(),
+            format!("unix:{}", control_socket.display()),
+            "--title".into(),
+            format!("nvim-mcp-{}", id),
+            "--directory".into(),
+            work.display().to_string(),
+            NVIM_BIN.into(),
+        ];
+        kitty_args.extend(args.iter().cloned());
+        let mut command = Command::new("kitty");
+        command
+            .args(&kitty_args)
+            .current_dir(&work)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .env_remove("NVIM")
+            .env_remove("NVIM_LISTEN_ADDRESS")
+            .env_remove("NVIM_APPNAME")
+            .env_remove("KITTY_LISTEN_ON")
+            .env_remove("KITTY_WINDOW_ID");
+        for (key, value) in &envs {
+            command.env(key, value);
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| ("spawn", format!("cannot start kitty: {error}")))?;
+        pid = child.id();
+        pending.child = Some(child);
+        pending.pid = Some(pid);
+        let session = KittySession::new(
+            control_socket,
+            pid,
+            spec.cols(),
+            spec.rows(),
+            Some(socket.clone()),
+        );
+        kitty_session = Some(Arc::clone(&session));
+        pending.terminal = Some(Arc::new(TerminalHandle::kitty(session)));
+    } else {
+        let mut command = Command::new(NVIM_BIN);
+        command
+            .args(&args)
+            .current_dir(&work)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .env_remove("NVIM")
+            .env_remove("NVIM_LISTEN_ADDRESS")
+            .env_remove("NVIM_APPNAME");
+        for (key, value) in &envs {
+            command.env(key, value);
+        }
 
-    let child = command
-        .spawn()
-        .map_err(|e| ("spawn", format!("cannot start {NVIM_BIN}: {e}")))?;
-    let pid = child.id();
-    pending.child = Some(child);
-    pending.pid = Some(pid);
+        let child = command
+            .spawn()
+            .map_err(|e| ("spawn", format!("cannot start {NVIM_BIN}: {e}")))?;
+        pid = child.id();
+        pending.child = Some(child);
+        pending.pid = Some(pid);
+    }
 
     // Wait for the RPC socket, giving up early when the child exits.
     let startup_timeout = spec.startup_timeout();
@@ -1762,11 +2085,8 @@ async fn launch(
         if reachable {
             break;
         }
-        if let Some(child) = pending.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
+        if let Some(status) = pending.try_wait_exit() {
             let tail = read_tail(&log_path, 40);
-            pending.child = None;
             return Err((
                 "handshake",
                 describe_startup_failure(
@@ -1836,10 +2156,7 @@ async fn launch(
     }
 
     let info = loop {
-        if let Some(child) = pending.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            pending.child = None;
+        if let Some(status) = pending.try_wait_exit() {
             let tail = read_tail(&log_path, 40);
             let _ = client.disconnect().await;
             return Err((
@@ -1894,10 +2211,7 @@ async fn launch(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok(Err(e)) => {
-                if let Some(child) = pending.child.as_mut()
-                    && let Ok(Some(status)) = child.try_wait()
-                {
-                    pending.child = None;
+                if let Some(status) = pending.try_wait_exit() {
                     let tail = read_tail(&log_path, 40);
                     let _ = client.disconnect().await;
                     return Err((
@@ -1940,11 +2254,29 @@ async fn launch(
             .and_then(|(_, value)| value.as_u64())
     });
     if reported_pid != Some(u64::from(pid)) {
-        let _ = client.disconnect().await;
-        return Err((
-            "handshake",
-            format!("RPC answered from pid {reported_pid:?}, expected {pid}"),
-        ));
+        // Some platform PTY launchers insert a thin exec wrapper between the
+        // PTY child and the editor process. The private listening socket is
+        // only reachable from this experiment directory, so accept a positive
+        // RPC PID for a PTY terminal while keeping the strict check for other
+        // modes.
+        if !spec.ui_backend().is_terminal() || reported_pid.unwrap_or(0) == 0 {
+            let _ = client.disconnect().await;
+            return Err((
+                "handshake",
+                format!("RPC answered from pid {reported_pid:?}, expected {pid}"),
+            ));
+        }
+    }
+
+    if let Some(session) = kitty_session.as_ref() {
+        let deadline = Duration::from_secs(10);
+        if let Err(message) = session.discover_window(
+            reported_pid.and_then(|pid| u32::try_from(pid).ok()),
+            deadline,
+        ) {
+            let _ = client.disconnect().await;
+            return Err(("kitty_window", message));
+        }
     }
 
     Ok(Sandbox {
@@ -1959,14 +2291,57 @@ async fn launch(
         plugin_roots,
         test_args,
         envs,
+        ui: Arc::clone(ui),
+        terminal: pending.terminal.take(),
         client,
         child: pending.child.take(),
     })
 }
 
 impl Sandbox {
+    /// Attach the persistent external UI, start its redraw consumer before
+    /// attaching, and wait for a complete initial flush.
+    pub async fn start_persistent_ui(&mut self) -> Result<(), (&'static str, String)> {
+        let (cols, rows) = (self.spec.cols(), self.spec.rows());
+        let receiver = self
+            .client
+            .subscribe_redraw()
+            .ok_or(("ui_attach", "redraw channel is not available".to_string()))?;
+        self.ui.set_persistent(true);
+        self.ui.spawn_redraw_consumer(receiver);
+        let (_generation, before_seq) =
+            self.ui.prepare_attach(cols, rows, false, "initial persistent attach");
+        if let Err(error) = self.client.ui_attach(i64::from(cols), i64::from(rows)).await {
+            self.ui.invalidate("persistent UI attach failed");
+            return Err(("ui_attach", error.to_string()));
+        }
+        match self
+            .ui
+            .wait_for_frame(
+                before_seq,
+                Some(cols),
+                Some(rows),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err((
+                "first_flush",
+                format!(
+                    "persistent UI did not publish an initial {cols}x{rows} frame: {}",
+                    error.code()
+                ),
+            )),
+        }
+    }
+
     pub fn client(&self) -> &NeovimClient<Connection> {
         &self.client
+    }
+
+    pub fn terminal(&self) -> Option<Arc<TerminalHandle>> {
+        self.terminal.clone()
     }
 
     pub fn root_path(&self) -> Option<&Path> {
@@ -2048,9 +2423,76 @@ impl Sandbox {
     /// place for `Drop` to kill and reap.
     pub async fn destroy(&mut self) -> CleanupReport {
         let mut report = CleanupReport::default();
+        self.ui.cancel_waits();
+        if self.ui.is_persistent()
+            && let Err(error) = self.client.ui_detach().await
+        {
+            report.notes.push(format!("ui detach failed: {error}"));
+        }
+        self.ui.close();
         let deadline = Instant::now() + QUIT_TIMEOUT;
 
-        if self.child.is_some() {
+        if let Some(terminal) = self.terminal.take() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let _ = tokio::time::timeout(
+                    remaining,
+                    self.client
+                        .execute_lua_bounded("vim.cmd('qa!')", Vec::new(), remaining),
+                )
+                .await;
+            }
+            let is_kitty = terminal.kind == super::terminal::TerminalKind::Kitty;
+            let mut exited = false;
+            if is_kitty && self.child.is_some() {
+                while let Some(child) = self.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            exited = true;
+                            let _ = self.child.take();
+                            break;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(error) => {
+                            report.notes.push(format!("kitty try_wait failed: {error}"));
+                            break;
+                        }
+                    }
+                }
+                if !exited && let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    exited = child.wait().is_ok();
+                }
+            } else {
+                while Instant::now() < deadline {
+                    if terminal.is_exited() {
+                        exited = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+            if !exited {
+                report
+                    .notes
+                    .push("terminal did not exit in time and was terminated".to_string());
+            }
+            let shutdown = terminal.shutdown_blocking();
+            report.process_reaped = if is_kitty {
+                self.child.is_none()
+            } else {
+                shutdown.process_reaped
+            };
+            report.notes.extend(shutdown.notes);
+            if !shutdown.reader_stopped {
+                report.notes.push("terminal reader did not stop".to_string());
+            }
+        } else if self.child.is_some() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
                 let _ = tokio::time::timeout(

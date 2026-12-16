@@ -3945,3 +3945,865 @@ end)
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// UI automation: persistent frames, waits, diffs and float assertions
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn test_t020_t021_t097_persistent_ui_attaches_once_and_resizes_on_complete_frame() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let config_dir = token_dir("ui-enter");
+    std::fs::write(
+        config_dir.path().join("init.lua"),
+        r#"
+vim.g.ui_enter_count = 0
+vim.api.nvim_create_autocmd("UIEnter", {
+    callback = function() vim.g.ui_enter_count = vim.g.ui_enter_count + 1 end,
+})
+"#,
+    )?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": config_dir.path(),
+            "ui_backend": "persistent",
+            "cols": 80,
+            "rows": 24,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["status"], json!("ready"), "{created}");
+    assert_eq!(created["data"]["ui_backend"], json!("persistent"));
+    assert_eq!(created["data"]["capabilities"]["supports"]["persistent_screen"], json!(true));
+    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+
+    // Two runs read the same persistent attachment: UIEnter fires only once.
+    let first = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC', 'second'}); return true" },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(first["data"]["run"]["completed"], json!(true), "{first}");
+    let screen1 = &first["data"]["run"]["steps"][1]["result"];
+    assert_eq!(screen1["width"], json!(80));
+    assert_eq!(screen1["height"], json!(24));
+    assert!(
+        screen1["lines"].as_array().unwrap().iter().any(|line| line == "中文ABC"),
+        "{screen1}"
+    );
+    let frame1 = screen1["frame_id"].as_str().unwrap().to_string();
+
+    let second = run(
+        &service,
+        &id,
+        json!([
+            { "type": "assert", "query": { "probe": "environment" }, "path": "cwd", "op": "truthy" },
+            { "type": "lua", "code": "return vim.g.ui_enter_count" },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(second["data"]["run"]["completed"], json!(true), "{second}");
+    assert_eq!(second["data"]["run"]["steps"][1]["result"]["returned"], json!(1));
+    let screen2 = &second["data"]["run"]["steps"][2]["result"];
+    assert_ne!(screen2["frame_id"], json!(frame1));
+    assert!(screen2["seq"].as_u64().unwrap() > screen1["seq"].as_u64().unwrap());
+
+    // Resize from 80x24 to 100x30 waits for a complete frame of the new size.
+    let resized = run(
+        &service,
+        &id,
+        json!([
+            { "type": "screen", "width": 100, "height": 30 },
+            { "type": "screen_diff", "base": frame1 }
+        ]),
+    )
+    .await?;
+    assert_eq!(resized["data"]["run"]["completed"], json!(true), "{resized}");
+    let screen3 = &resized["data"]["run"]["steps"][0]["result"];
+    assert_eq!(screen3["width"], json!(100));
+    assert_eq!(screen3["height"], json!(30));
+    let diff = &resized["data"]["run"]["steps"][1]["result"];
+    assert_eq!(diff["size"]["changed"], json!(true));
+    assert_eq!(diff["size"]["before"]["width"], json!(80));
+    assert_eq!(diff["size"]["after"]["width"], json!(100));
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_t001_t044_t046_ae1_chinese_float_geometry_and_visibility() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/interactive")],
+            "plugin_source": "link",
+            "ui_backend": "persistent",
+            "cols": 50,
+            "rows": 10,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_report = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC', ''}); vim.api.nvim_win_set_cursor(0, {1, 0}); return true" },
+            { "type": "screen" },
+            { "type": "screen_assert", "condition": "text_present", "text": "中文ABC" },
+            { "type": "lua", "code": "vim.g.float_win = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), true, { relative = 'editor', anchor = 'NW', row = 2, col = 4, width = 12, height = 1, border = 'single' }); vim.api.nvim_buf_set_lines(vim.api.nvim_win_get_buf(vim.g.float_win), 0, -1, false, {'浮窗OK'}); return true" },
+            { "type": "screen_assert", "float_path": "floats.0", "condition": "text_present", "text": "浮窗OK" },
+            { "type": "screen_assert", "float_path": "floats.0", "path": "width", "op": "eq", "value": 12 },
+            { "type": "screen_assert", "float_path": "floats.0", "width": 12, "height": 1, "relative": "editor", "anchor": "NW", "row": 2 },
+            { "type": "screen_assert", "window": null, "condition": "text_absent", "text": "不存在的文本" },
+            { "type": "lua", "code": "vim.api.nvim_win_close(vim.g.float_win, true); return true" },
+            { "type": "screen_assert", "path": "count", "op": "eq", "value": 0 }
+        ]),
+    )
+    .await?;
+    assert_eq!(run_report["data"]["run"]["completed"], json!(true), "{run_report}");
+    let screen = &run_report["data"]["run"]["steps"][1]["result"];
+    assert_eq!(screen["width"], json!(50));
+    assert_eq!(screen["height"], json!(10));
+    assert!(screen["lines"].as_array().unwrap().iter().any(|line| line == "中文ABC"));
+
+    // A wrong coordinate fails with actual/expected evidence and stops later steps.
+    let failed = run(
+        &service,
+        &id,
+        json!([
+            { "type": "screen", "width": 50, "height": 10 },
+            { "type": "screen_assert", "line": 0, "col": 99, "text": "中文ABC" },
+            { "type": "lua", "code": "vim.g.should_not_run = true; return true" }
+        ]),
+    )
+    .await?;
+    let report = &failed["data"]["run"];
+    assert_eq!(report["completed"], json!(false), "{failed}");
+    assert_eq!(report["failed_index"], json!(1));
+    let failure = &report["steps"][1]["result"];
+    assert_eq!(failure["step"], json!(1));
+    assert!(failure["expected"].is_string() || failure["reason"].is_string(), "{failure}");
+    assert_eq!(report["steps"].as_array().unwrap().len(), 2);
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+// =============================================================================
+// Live UI authorization
+// =============================================================================
+
+struct WorkNvim {
+    child: std::process::Child,
+    socket: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for WorkNvim {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_work_nvim(token: &str) -> Result<WorkNvim, Box<dyn std::error::Error>> {
+    let dir = token_dir(token);
+    let socket = dir.path().join("work.sock");
+    let socket_text = socket.display().to_string();
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rtp = format!("lua vim.opt.rtp:append('{}')", repo.display());
+    let child = std::process::Command::new("nvim")
+        .args([
+            "--headless",
+            "-n",
+            "-i",
+            "NONE",
+            "-u",
+            "NONE",
+            "--listen",
+            &socket_text,
+            "--cmd",
+            &rtp,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let started = std::time::Instant::now();
+    loop {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err("work nvim did not listen".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(WorkNvim {
+        child,
+        socket: socket_text,
+        _dir: dir,
+    })
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let work = start_work_nvim("live-work")?;
+    let connected = call(&service, "connect", json!({"target": work.socket})).await?;
+    let connection_id = connected["connection_id"].as_str().unwrap().to_string();
+    // Local confirmation is answered by a target-side hook, not by caller fields.
+    call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "vim.g.nvim_mcp_ui_auto_decision = 'allow'; vim.api.nvim_buf_set_lines(0, 0, -1, false, {'LIVE-BASE'}); return true"
+        }),
+    )
+    .await?;
+
+    // Forged approval fields are ignored: the local prompt still decides.
+    let forged = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "request",
+            "connection_id": connection_id,
+            "permissions": ["observe"],
+            "approved": true,
+            "decision": "allow"
+        }),
+    )
+    .await;
+    // The local hook allows, but forged fields did not authorize it; the
+    // resulting handle still has only the requested observe permission.
+    let granted = forged?;
+    let observe_handle = granted["data"]["handle_id"].as_str().unwrap().to_string();
+    assert_eq!(granted["data"]["permissions"], json!(["observe"]));
+    assert_eq!(granted["data"]["status"], json!("granted"));
+    assert_eq!(granted["data"]["no_implicit_renewal"], json!(true));
+
+    // Observe-only handle rejects input before sending.
+    call(
+        &service,
+        "debug_ui",
+        json!({"action": "attach", "handle_id": observe_handle}),
+    )
+    .await?;
+    let denied_input = call(
+        &service,
+        "debug_ui",
+        json!({"action": "input", "handle_id": observe_handle, "keys": "X"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        denied_input.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("permission_denied")),
+        "{denied_input}"
+    );
+    let observed = call(
+        &service,
+        "debug_ui",
+        json!({"action": "observe", "handle_id": observe_handle}),
+    )
+    .await?;
+    assert_eq!(observed["data"]["source"], json!("observed"));
+    assert!(
+        observed["data"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "LIVE-BASE")
+    );
+
+    // Detach preserves the target process and buffer content.
+    let detached = call(
+        &service,
+        "debug_ui",
+        json!({"action": "detach", "handle_id": observe_handle}),
+    )
+    .await?;
+    assert_eq!(detached["data"]["detached"], json!(true));
+    assert!(process_exists(work.child.id())?, "work target must stay alive");
+    let still_live = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "format": "json",
+            "code": "return vim.api.nvim_buf_get_lines(0, 0, -1, false)[1]"
+        }),
+    )
+    .await?;
+    assert_eq!(still_live["result"], json!("LIVE-BASE"));
+    let after_detach = call(
+        &service,
+        "debug_ui",
+        json!({"action": "observe", "handle_id": observe_handle}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        after_detach.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("authorization_revoked")),
+        "{after_detach}"
+    );
+
+    // Input permission edits the target buffer through the dedicated channel.
+    let input_grant = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "request",
+            "connection_id": connection_id,
+            "permissions": ["observe", "input"],
+            "ttl_ms": 60000
+        }),
+    )
+    .await?;
+    let input_handle = input_grant["data"]["handle_id"].as_str().unwrap().to_string();
+    call(
+        &service,
+        "debug_ui",
+        json!({"action": "attach", "handle_id": input_handle}),
+    )
+    .await?;
+    let receipt = call(
+        &service,
+        "debug_ui",
+        json!({"action": "input", "handle_id": input_handle, "keys": "iLIVE-TYPED<Esc>"}),
+    )
+    .await?;
+    assert_eq!(receipt["data"]["accepted"], json!(true));
+    assert_eq!(receipt["data"]["auto_retry"], json!(false));
+    let content = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "format": "json",
+            "code": "return vim.api.nvim_buf_get_lines(0, 0, -1, false)[1]"
+        }),
+    )
+    .await?;
+    assert_eq!(content["result"], json!("LIVE-TYPEDLIVE-BASE"));
+
+    // Revoke during a wait terminates promptly and subsequent input is refused.
+    {
+        use crate::neovim::NeovimClientTrait;
+        let socket = work.socket.clone();
+        let revoke_handle = input_handle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut client = crate::neovim::NeovimClient::<tokio::net::UnixStream>::default();
+            if client.connect_path(&socket).await.is_ok() {
+                let _ = client
+                    .execute_lua_bounded(
+                        &format!(
+                            "require('nvim-mcp.ui').revoke('{revoke_handle}', 'test revoke'); return true"
+                        ),
+                        Vec::new(),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                let _ = client.disconnect().await;
+            }
+        });
+    }
+    let started = std::time::Instant::now();
+    let wait_error = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "wait",
+            "handle_id": input_handle,
+            "condition": "text_present",
+            "text": "NEVER-APPEARS",
+            "timeout_ms": 5000
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wait did not terminate promptly after revoke: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        wait_error.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("authorization_revoked")),
+        "{wait_error}"
+    );
+    let after_revoke = call(
+        &service,
+        "debug_ui",
+        json!({"action": "input", "handle_id": input_handle, "keys": "X"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        after_revoke.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("authorization_revoked")),
+        "{after_revoke}"
+    );
+
+    // Reconnecting the same path invalidates old handles.
+    let regrant = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "request",
+            "connection_id": connection_id,
+            "permissions": ["observe", "input"]
+        }),
+    )
+    .await?;
+    let old_handle = regrant["data"]["handle_id"].as_str().unwrap().to_string();
+    call(&service, "connect", json!({"target": work.socket})).await?;
+    let after_reconnect = call(
+        &service,
+        "debug_ui",
+        json!({"action": "input", "handle_id": old_handle, "keys": "X"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        after_reconnect.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("authorization_invalidated")),
+        "{after_reconnect}"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+// =============================================================================
+// Managed terminal (PTY) and image evidence
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn test_t058_t061_t062_t064_t068_t073_t074_t075_pty_terminal_and_png_evidence() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "pty",
+            "cols": 80,
+            "rows": 24
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["status"], json!("ready"), "{created}");
+    assert_eq!(created["data"]["plan"]["ui_backend"], json!("pty"));
+    assert_eq!(created["data"]["capabilities"]["supports"]["pty_png"], json!(true));
+    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+
+    // Initial observation comes from the VT screen independently of RPC.
+    let initial = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "observe_terminal", "experiment_id": id }),
+    )
+    .await?;
+    assert_eq!(initial["data"]["source"], json!("pty"));
+    assert_eq!(initial["data"]["cols"], json!(80));
+    assert_eq!(initial["data"]["rows"], json!(24));
+
+    // Type Chinese through the managed PTY and compare with the RPC buffer.
+    let input = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "terminal_input",
+            "experiment_id": id,
+            "keys": "i中文ABC<Esc>"
+        }),
+    )
+    .await?;
+    assert_eq!(input["data"]["accepted"], json!(true), "{input}");
+    let mut observed_text = String::new();
+    for _ in 0..20 {
+        let observation = call(
+            &service,
+            "debug_sandbox",
+            json!({ "action": "observe_terminal", "experiment_id": id }),
+        )
+        .await?;
+        observed_text = observation["data"]["text"].as_str().unwrap_or("").to_string();
+        if observed_text.contains("中文ABC") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(observed_text.contains("中文ABC"), "{observed_text:?}");
+    let buffer_line = run(
+        &service,
+        &id,
+        json!([{ "type": "lua", "code": "return vim.api.nvim_buf_get_lines(0, 0, -1, false)[1]" }]),
+    )
+    .await?;
+    assert_eq!(
+        buffer_line["data"]["run"]["steps"][0]["result"]["returned"],
+        json!("中文ABC")
+    );
+
+    // Resize and wait until both the VT parser and Neovim report the new size.
+    let resized = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "resize", "experiment_id": id, "cols": 120, "rows": 40 }),
+    )
+    .await?;
+    assert_eq!(resized["data"]["resize"]["cols"], json!(120));
+    let mut rpc_size = json!(null);
+    for _ in 0..30 {
+        let report = run(
+            &service,
+            &id,
+            json!([{ "type": "lua", "code": "return tostring(vim.o.columns) .. 'x' .. tostring(vim.o.lines)" }]),
+        )
+        .await?;
+        rpc_size = report["data"]["run"]["steps"][0]["result"]["returned"].clone();
+        if rpc_size == json!("120x40") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rpc_size, json!("120x40"));
+    let observation = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "observe_terminal", "experiment_id": id }),
+    )
+    .await?;
+    assert_eq!(observation["data"]["cols"], json!(120));
+    assert_eq!(observation["data"]["rows"], json!(40));
+
+    // Invalid sizes are rejected before allocation and the session stays usable.
+    let bad_resize = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "resize", "experiment_id": id, "cols": 0, "rows": 24 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_resize.contains("positive") || bad_resize.contains("dimensions"), "{bad_resize}");
+    let too_big = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "resize", "experiment_id": id, "cols": 1000, "rows": 24 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(too_big.contains("exceed"), "{too_big}");
+    let still = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "observe_terminal", "experiment_id": id }),
+    )
+    .await?;
+    assert_eq!(still["data"]["cols"], json!(120));
+
+    // Explicit recovery sends only the selected control key, once.
+    let recovered = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "recover", "experiment_id": id, "control_key": "enter" }),
+    )
+    .await?;
+    assert_eq!(recovered["data"]["recovered"]["recovered"], json!(true));
+    assert_eq!(recovered["data"]["recovered"]["input_replayed"], json!(false));
+    let bad_recover = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "recover", "experiment_id": id, "control_key": "arbitrary text" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_recover.contains("control key"), "{bad_recover}");
+
+    // Capture produces a real decoded PNG with source and deterministic metadata.
+    let captured = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "capture", "experiment_id": id }),
+    )
+    .await?;
+    assert_eq!(captured["data"]["source"], json!("pty_render"));
+    assert_eq!(captured["data"]["format"], json!("png"));
+    assert_eq!(captured["data"]["width"], json!(120 * 12));
+    assert_eq!(captured["data"]["height"], json!(40 * 22));
+    let image_id = captured["data"]["image_id"].as_str().unwrap().to_string();
+    let metadata = &captured["data"]["metadata"];
+    assert_eq!(metadata["visual_pass"], json!(true), "{captured}");
+    assert_eq!(metadata["missing_glyphs"], json!([]));
+    let metadata_text = metadata.to_string();
+    assert!(!metadata_text.contains("中文ABC"));
+    assert!(!metadata_text.contains("/var/"));
+    assert!(!captured["data"].to_string().contains("iVBOR"));
+
+    // Explicit image content read works only in the owning session.
+    let read = service
+        .call_tool(request(
+            "debug_sandbox",
+            json!({ "action": "read_image", "image_id": image_id }),
+        ))
+        .await?;
+    assert!(
+        read.content
+            .iter()
+            .any(|content| content.as_image().is_some_and(|image| image.mime_type == "image/png")),
+        "read_image must include MCP image content"
+    );
+    let other_service = mcp_service().await;
+    let cross = call(
+        &other_service,
+        "debug_sandbox",
+        json!({ "action": "read_image", "image_id": image_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        cross.message.contains("image") || cross.message.contains("unknown"),
+        "{cross}"
+    );
+    other_service.cancel().await?;
+
+    // Destroy removes the image reference and leaves no child or directory.
+    let pid = created["data"]["pid"].as_u64().unwrap() as u32;
+    destroy(&service, &id).await?;
+    assert!(!process_exists(pid)?, "PTY child must be reaped");
+    let after_destroy = call(
+        &service,
+        "debug_sandbox",
+        json!({ "action": "read_image", "image_id": image_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        after_destroy.message.contains("image") || after_destroy.message.contains("unknown"),
+        "{after_destroy}"
+    );
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_t026_t027_t028_t030_t033_t097_screen_wait_and_diff_on_persistent_frames() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/interactive")],
+            "plugin_source": "link",
+            "ui_backend": "persistent",
+            "cols": 50,
+            "rows": 10,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+
+    let first_run = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC'}); return true" },
+            { "type": "screen" },
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC', 'hello'}); return true" },
+            { "type": "screen_wait", "condition": "text_present", "text": "hello", "timeout_ms": 2000 },
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'changed', 'hello'}); return true" },
+            { "type": "screen_wait", "condition": "changed", "since": "WRONG", "timeout_ms": 100 }
+        ]),
+    )
+    .await?;
+    // The wrong explicit baseline is a distinguishable error, not a silent latest fallback.
+    let report = &first_run["data"]["run"];
+    assert_eq!(report["completed"], json!(false), "{first_run}");
+    assert_eq!(report["failed_index"], json!(5), "{first_run}");
+    let error = &report["steps"][5]["result"];
+    assert!(
+        matches!(
+            error["error_type"].as_str(),
+            Some("unknown_frame" | "cross_session_frame" | "cross_experiment_frame")
+        ),
+        "{first_run}"
+    );
+    let frame1 = report["steps"][1]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait_result = &report["steps"][3]["result"];
+    assert_eq!(wait_result["matched"], json!(true));
+    assert!(
+        wait_result["matched_frame"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "hello"),
+        "{wait_result}"
+    );
+
+    let second_run = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC', 'hello'}); return true" },
+            { "type": "screen_wait", "condition": "text_present", "text": "hello", "timeout_ms": 2000 },
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ABC', 'second'}); return true" },
+            { "type": "screen_wait", "condition": "next_refresh", "timeout_ms": 2000 },
+            { "type": "screen" },
+            { "type": "screen_diff", "base": frame1 },
+            { "type": "screen_wait", "condition": "text_present", "text": "", "timeout_ms": 100 }
+        ]),
+    )
+    .await?;
+    let report2 = &second_run["data"]["run"];
+    assert_eq!(report2["completed"], json!(false), "{second_run}");
+    assert_eq!(report2["failed_index"], json!(6));
+    let empty_error = &report2["steps"][6]["result"];
+    assert_eq!(empty_error["error_type"], json!("empty_text"), "{second_run}");
+    assert_eq!(report2["steps"][1]["result"]["matched"], json!(true));
+    assert_eq!(report2["steps"][3]["result"]["matched"], json!(true));
+    let frame2 = report2["steps"][4]["result"]["frame_id"].as_str().unwrap().to_string();
+    let diff = &report2["steps"][5]["result"];
+    assert_eq!(diff["base"], json!(frame1));
+    assert_eq!(diff["target"], json!(frame2));
+    assert_eq!(diff["text_changed"], json!(true));
+    let changed = diff["changed_lines"].as_array().unwrap();
+    assert!(
+        changed.iter().any(|line| line["row"] == json!(1) && line["after"] == json!("second")),
+        "{diff}"
+    );
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_t099_t051_t052_health_request_branches_and_summary() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    // Invalid and mixed requests are refused before spawning any child.
+    let legacy_missing = call(&service, "debug_check_health", json!({ "mode": "clean" }))
+        .await
+        .unwrap_err();
+    assert!(legacy_missing.contains("component is required"), "{legacy_missing}");
+    let empty_summary = call(
+        &service,
+        "debug_check_health",
+        json!({ "experiment_id": "exp-0001", "summary": true, "components": [] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(empty_summary.contains("non-empty components"), "{empty_summary}");
+    let mixed = call(
+        &service,
+        "debug_check_health",
+        json!({ "component": "vim.lsp", "summary": true, "components": ["vim.lsp"] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(mixed.contains("cannot be combined"), "{mixed}");
+    let missing_experiment = call(
+        &service,
+        "debug_check_health",
+        json!({ "mode": "clean", "summary": true, "components": ["vim.lsp"] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(missing_experiment.contains("experiment_id"), "{missing_experiment}");
+
+    let created = create(
+        &service,
+        json!({
+            "mode": "user_config",
+            "config_path": fixture("debug/replay"),
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"].as_str().unwrap().to_string();
+
+    let summary = call(
+        &service,
+        "debug_check_health",
+        json!({
+            "experiment_id": id,
+            "summary": true,
+            "components": ["vim.lsp", "definitely_missing_component"]
+        }),
+    )
+    .await?;
+    assert_eq!(summary["data"]["healthy"], json!(false), "{summary}");
+    assert_eq!(summary["data"]["summary"]["status"], json!("partial_failure"), "{summary}");
+    let components = summary["data"]["components"].as_array().unwrap();
+    assert_eq!(components.len(), 2);
+    assert_eq!(components[0]["component"], json!("vim.lsp"));
+    assert_eq!(components[1]["status"], json!("not_installed"));
+    assert_eq!(components[1]["errors"], json!(0));
+    assert!(summary["data"]["plugins"]["lazy_nvim"]["status"].is_string());
+    assert!(summary["data"]["diagnostics"].is_array());
+
+    // The clean configuration reports lazy.nvim as not installed while
+    // still collecting the requested component.
+    let clean = create(&service, json!({ "mode": "clean" })).await?;
+    let clean_id = clean["data"]["experiment_id"].as_str().unwrap().to_string();
+    let clean_summary = call(
+        &service,
+        "debug_check_health",
+        json!({
+            "experiment_id": clean_id,
+            "summary": true,
+            "components": ["vim.lsp"]
+        }),
+    )
+    .await?;
+    assert_eq!(
+        clean_summary["data"]["plugins"]["lazy_nvim"]["status"],
+        json!("not_installed"),
+        "{clean_summary}"
+    );
+    assert_eq!(clean_summary["data"]["components"][0]["status"], json!("ok"), "{clean_summary}");
+
+    destroy(&service, &clean_id).await?;
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}

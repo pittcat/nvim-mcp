@@ -6,12 +6,16 @@
 //! API or script that produced them. Lua probes project the fields they need;
 //! Rust then bounds the encoded size.
 
+pub mod artifacts;
 pub mod bisect;
+pub mod health;
+pub mod live;
 pub mod profile;
 pub mod replay;
 pub mod sandbox;
 pub mod session;
 pub mod snapshot;
+pub mod terminal;
 pub mod tests;
 pub mod tools;
 

@@ -1,6 +1,6 @@
 #![allow(rustdoc::invalid_codeblock_attributes)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -189,11 +189,31 @@ pub struct Notification {
     pub timestamp: std::time::SystemTime,
 }
 
+/// Separate bounded buffer and broadcast fan-out for `redraw` notifications.
+/// Continuous drawing must not depend on (or evict) the generic notification
+/// cache used by non-UI RPC consumers.
+#[derive(Clone)]
+struct RedrawTracker {
+    buffer: Arc<Mutex<VecDeque<Notification>>>,
+    sender: broadcast::Sender<Notification>,
+}
+
+impl Default for RedrawTracker {
+    fn default() -> Self {
+        let (sender, _) = broadcast::channel(256);
+        Self {
+            buffer: Arc::new(Mutex::new(VecDeque::new())),
+            sender,
+        }
+    }
+}
+
 /// Shared state for notification tracking
 #[derive(Clone, Default)]
 pub struct NotificationTracker {
     notifications: Arc<Mutex<Vec<Notification>>>,
     notify_wakers: Arc<Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<Notification>>>>>,
+    redraw: RedrawTracker,
 }
 
 /// Configuration for notification cleanup
@@ -240,6 +260,21 @@ impl NotificationTracker {
         wakers.retain(|_, waiters| !waiters.is_empty());
         drop(wakers); // Release lock early
 
+        if name == "redraw" {
+            // Route UI redraws away from the generic notification cache. The
+            // per-session UI runtime consumes the broadcast channel; the small
+            // buffer keeps the legacy `take_redraw_notifications` API working.
+            {
+                let mut buffer = self.redraw.buffer.lock().await;
+                buffer.push_back(notification.clone());
+                while buffer.len() > 1_024 {
+                    buffer.pop_front();
+                }
+            }
+            let _ = self.redraw.sender.send(notification);
+            return;
+        }
+
         // Always store recent notifications for potential future requests
         // but clean up old/excess ones to prevent memory leaks
         {
@@ -254,6 +289,23 @@ impl NotificationTracker {
         }
     }
 
+    /// Subscribe to future `redraw` notifications in arrival order.
+    pub fn subscribe_redraw(&self) -> broadcast::Receiver<Notification> {
+        self.redraw.sender.subscribe()
+    }
+
+    /// Take buffered redraw notifications kept for the legacy one-shot API.
+    pub async fn take_redraw_notifications(&self) -> Vec<Notification> {
+        let mut buffer = self.redraw.buffer.lock().await;
+        buffer.drain(..).collect()
+    }
+
+    /// Number of buffered generic notifications (test and telemetry helper).
+    #[allow(dead_code)]
+    pub async fn generic_notification_count(&self) -> usize {
+        self.notifications.lock().await.len()
+    }
+
     /// Wait for a specific notification with timeout
     pub async fn wait_for_notification(
         &self,
@@ -261,6 +313,17 @@ impl NotificationTracker {
         timeout_duration: Duration,
     ) -> Result<Notification, NeovimError> {
         // First check if a recent (non-expired) notification already exists
+        if notification_name == "redraw" {
+            let buffer = self.redraw.buffer.lock().await;
+            let now = std::time::SystemTime::now();
+            if let Some(notification) = buffer.iter().rev().find(|n| {
+                now.duration_since(n.timestamp)
+                    .map(|d| d.as_secs() < NOTIFICATION_EXPIRY_SECONDS)
+                    .unwrap_or(false)
+            }) {
+                return Ok(notification.clone());
+            }
+        }
         {
             let notifications = self.notifications.lock().await;
             let now = std::time::SystemTime::now();
@@ -963,9 +1026,29 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         match tracker {
-            Some(tracker) => tracker.take_notifications_named("redraw").await,
+            Some(tracker) => tracker.take_redraw_notifications().await,
             None => Vec::new(),
         }
+    }
+
+    /// Subscribe to ordered `redraw` notifications before attaching a UI.
+    pub fn subscribe_redraw(&self) -> Option<broadcast::Receiver<Notification>> {
+        let tracker = self
+            .inner
+            .notification_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some(tracker.subscribe_redraw())
+    }
+
+    /// Request a size change for the currently attached external UI.
+    pub async fn ui_try_resize(&self, width: i64, height: i64) -> Result<(), NeovimError> {
+        let conn = self.connection()?;
+        conn.nvim
+            .ui_try_resize(width, height)
+            .await
+            .map_err(|e| NeovimError::Api(format!("nvim_ui_try_resize failed: {e}")))
     }
 
     /// Run Lua through `nvim_exec_lua`, optionally giving up after `bound`.

@@ -22,6 +22,9 @@ use tracing::instrument;
 use crate::server::core::NeovimMcpServer;
 
 use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
+use super::artifacts::base64_encode;
+use super::health::{ComponentInput, HealthBudget, summarize_components};
+use super::live::{LiveUiRequest, handle_debug_ui};
 use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
 use super::replay::{
     DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health_resolved, run_steps,
@@ -260,6 +263,20 @@ pub enum SandboxAction {
     Run,
     Compare,
     Reload,
+    /// Independently read the managed terminal screen without taking the run lock.
+    ObserveTerminal,
+    /// Render (PTY) or capture (desktop) an explicit image artifact.
+    Capture,
+    /// Return stored image bytes as MCP image content for this session only.
+    ReadImage,
+    /// Send one selected control key to the managed terminal without replaying input.
+    Recover,
+    /// Resize the managed terminal through the independent ownership path.
+    #[serde(alias = "terminal_resize")]
+    Resize,
+    /// Write keys to the managed terminal through the independent ownership path.
+    #[serde(alias = "terminal_input")]
+    Input,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -312,6 +329,29 @@ pub struct SandboxRequest {
     pub module_prefixes: Option<Vec<String>>,
     /// Optional explicit setup call replayed by `reload`
     pub setup: Option<super::replay::ReloadSetup>,
+    /// UI backend: temporary (default), persistent, pty or kitty
+    pub ui_backend: Option<super::sandbox::UiBackend>,
+    /// Grid/terminal rows (default 24, maximum 200)
+    pub rows: Option<u16>,
+    /// Grid/terminal columns (default 80, maximum 500)
+    pub cols: Option<u16>,
+    /// Explicit terminal selection: pty or kitty
+    pub terminal: Option<super::sandbox::TerminalSelection>,
+    /// Image artifact id for `read_image`
+    pub image_id: Option<String>,
+    /// Explicit control key for `recover` (enter, ctrl-c, ctrl-d, escape, tab)
+    #[serde(default, alias = "key")]
+    pub control_key: Option<String>,
+    /// Keys for `terminal_input` (and fallback key for `recover`)
+    pub keys: Option<String>,
+    /// Optional line cursor for terminal text paging
+    pub cursor: Option<usize>,
+    /// Optional line limit for terminal text
+    pub limit: Option<usize>,
+    /// Quiet period for a terminal sample in milliseconds
+    pub idle_ms: Option<u64>,
+    /// Key mode for `terminal_input`
+    pub key_mode: Option<super::replay::KeyInputMode>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -351,8 +391,14 @@ pub struct HealthRequest {
     pub files: Vec<PathBuf>,
     #[serde(default)]
     pub plugins: Vec<PluginSpec>,
-    /// Component to check, for example `vim.lsp`
-    pub component: String,
+    /// Component to check, for example `vim.lsp` (legacy single-component mode)
+    pub component: Option<String>,
+    /// Aggregate health summary across `components` in a separate copy of the
+    /// confirmed experiment configuration
+    pub summary: Option<bool>,
+    /// Non-empty component list for summary mode; mutually exclusive with component
+    #[serde(default)]
+    pub components: Vec<String>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -1244,6 +1290,17 @@ impl NeovimMcpServer {
             plugin_source,
             module_prefixes,
             setup,
+            ui_backend,
+            rows,
+            cols,
+            terminal,
+            image_id,
+            control_key,
+            keys,
+            cursor,
+            limit,
+            idle_ms,
+            key_mode,
         }): Parameters<SandboxRequest>,
     ) -> Result<CallToolResult, McpError> {
         self.debug_session.reap_idle().await;
@@ -1264,6 +1321,10 @@ impl NeovimMcpServer {
                     startup_timeout_ms,
                     ttl_ms,
                     plugin_source,
+                    ui_backend,
+                    rows,
+                    cols,
+                    terminal,
                 };
                 let resolved = resolve(&spec).map_err(invalid_params)?;
                 let plan = resolved.plan(&spec);
@@ -1300,8 +1361,13 @@ impl NeovimMcpServer {
                 }
 
                 let id = self.debug_session.next_id("exp");
-                let sandbox =
-                    Sandbox::create_resolved(&id, &spec, &resolved, &LaunchOptions::default())
+                let sandbox = Sandbox::create_resolved_with_session(
+                    &id,
+                    &spec,
+                    &resolved,
+                    &LaunchOptions::default(),
+                    self.debug_session.id(),
+                )
                         .await
                         .map_err(|e| {
                             McpError::internal_error(
@@ -1318,6 +1384,7 @@ impl NeovimMcpServer {
                         })?;
                 let target = sandbox.target_value();
                 let pid = sandbox.pid;
+                let ui_backend_name = spec.ui_backend().as_str();
                 let private_root = sandbox.root_path().map(|root| root.display().to_string());
                 let handle = SandboxHandle::new(
                     id.clone(),
@@ -1338,6 +1405,8 @@ impl NeovimMcpServer {
                         "network_allowed": plan.network_allowed,
                         "isolation_not_guaranteed": plan.isolation_not_guaranteed,
                         "ttl_ms": plan.ttl_ms,
+                        "ui_backend": ui_backend_name,
+                        "capabilities": plan.capabilities,
                         "plan": plan,
                     }),
                     Vec::new(),
@@ -1372,6 +1441,277 @@ impl NeovimMcpServer {
                 tool_result(envelope(
                     json!({ "experiment_id": id }),
                     json!({ "experiment_id": id, "status": status.as_str(), "cleanup": cleanup }),
+                    Vec::new(),
+                    None,
+                ))
+            }
+            SandboxAction::ObserveTerminal => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for observe_terminal"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let terminal = handle.terminal.clone().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "this experiment does not have a managed terminal backend",
+                        Some(json!({
+                            "error_type": "unsupported_capability",
+                            "backend": handle.spec.ui_backend().as_str(),
+                        })),
+                    )
+                })?;
+                let budget = step_timeout(timeout_ms);
+                if let Some(idle) = idle_ms {
+                    let idle = idle.min(budget.as_millis() as u64);
+                    let deadline = std::time::Instant::now() + budget;
+                    let mut last_seq = terminal.output_seq();
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(idle.max(1))).await;
+                        let seq = terminal.output_seq();
+                        if seq == last_seq || std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        last_seq = seq;
+                    }
+                }
+                let observation = terminal.observation().map_err(|message| {
+                    McpError::invalid_request(
+                        message.clone(),
+                        Some(json!({ "error_type": "terminal_unavailable", "message": message })),
+                    )
+                })?;
+                let mut data = observation;
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("experiment_id".to_string(), json!(id));
+                    map.insert("terminal_kind".to_string(), json!(terminal.kind.as_str()));
+                    map.insert("size".to_string(), json!({
+                        "cols": terminal.size().0,
+                        "rows": terminal.size().1,
+                    }));
+                    if let Some(cursor) = cursor {
+                        map.insert("cursor".to_string(), json!(cursor));
+                    }
+                    if let Some(limit) = limit {
+                        map.insert("limit".to_string(), json!(limit));
+                    }
+                }
+                tool_result(envelope(
+                    json!({ "experiment_id": id, "source": terminal.source() }),
+                    data,
+                    Vec::new(),
+                    None,
+                ))
+            }
+            SandboxAction::Capture => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for capture"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let terminal = handle.terminal.clone().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "this experiment does not have a managed terminal backend",
+                        Some(json!({
+                            "error_type": "unsupported_capability",
+                            "backend": handle.spec.ui_backend().as_str(),
+                        })),
+                    )
+                })?;
+                let outcome = terminal
+                    .capture_pty(&self.debug_session.artifacts, &id, None)
+                    .map_err(|error| {
+                        McpError::internal_error(
+                            error.message(),
+                            Some(error.to_json()),
+                        )
+                    })?;
+                let source = outcome.artifact.source.clone();
+                let mut data = outcome.artifact.describe();
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("experiment_id".to_string(), json!(id));
+                    map.insert(
+                        "visual_pass".to_string(),
+                        outcome
+                            .receipt_metadata
+                            .get("visual_pass")
+                            .cloned()
+                            .unwrap_or(json!(false)),
+                    );
+                    map.insert(
+                        "missing_glyphs".to_string(),
+                        outcome
+                            .receipt_metadata
+                            .get("missing_glyphs")
+                            .cloned()
+                            .unwrap_or(json!([])),
+                    );
+                }
+                let warnings = outcome.warnings;
+                tool_result(envelope(
+                    json!({ "experiment_id": id, "source": source }),
+                    data,
+                    warnings,
+                    None,
+                ))
+            }
+            SandboxAction::ReadImage => {
+                let image_id = image_id
+                    .or(keys)
+                    .ok_or_else(|| invalid_params("image_id is required for read_image"))?;
+                let artifact = self
+                    .debug_session
+                    .artifacts
+                    .get(&image_id)
+                    .map_err(|error| McpError::invalid_request(
+                        error.message(),
+                        Some(error.to_json()),
+                    ))?;
+                let meta = envelope(
+                    json!({ "session_id": self.debug_session.id() }),
+                    artifact.describe(),
+                    Vec::new(),
+                    None,
+                );
+                let encoded = base64_encode(&artifact.data);
+                let mut contents = vec![rmcp::model::Content::json(meta)?];
+                contents.push(rmcp::model::Content::image(encoded, "image/png"));
+                Ok(CallToolResult::success(contents))
+            }
+            SandboxAction::Recover => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for recover"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let terminal = handle.terminal.clone().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "this experiment does not have a managed terminal backend",
+                        Some(json!({ "error_type": "unsupported_capability" })),
+                    )
+                })?;
+                let key = control_key
+                    .or(keys)
+                    .ok_or_else(|| invalid_params("recover requires an explicit control_key"))?;
+                let recovered = terminal.recover(&key).map_err(|message| {
+                    McpError::invalid_request(
+                        message.clone(),
+                        Some(json!({ "error_type": "invalid_control_key", "message": message })),
+                    )
+                })?;
+                if recovered.get("status").and_then(Value::as_str) != Some("sent") {
+                    return Err(McpError::internal_error(
+                        "recovery control key outcome is uncertain; it was not retried",
+                        Some(json!({
+                            "error_type": "input_outcome_unknown",
+                            "experiment_id": id,
+                            "auto_retry": false,
+                            "recovered": recovered,
+                        })),
+                    ));
+                }
+                let observation = terminal.observation().unwrap_or(Value::Null);
+                tool_result(envelope(
+                    json!({ "experiment_id": id, "source": terminal.source() }),
+                    json!({
+                        "experiment_id": id,
+                        "recovered": recovered,
+                        "observation": observation,
+                        "auto_retry": false,
+                        "input_replayed": false,
+                        "source": "pty",
+                    }),
+                    Vec::new(),
+                    None,
+                ))
+            }
+            SandboxAction::Resize => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for resize"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let terminal = handle.terminal.clone().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "this experiment does not have a managed terminal backend",
+                        Some(json!({ "error_type": "unsupported_capability" })),
+                    )
+                })?;
+                let new_cols = cols.ok_or_else(|| invalid_params("cols is required for resize"))?;
+                let new_rows = rows.ok_or_else(|| invalid_params("rows is required for resize"))?;
+                let resized = terminal
+                    .resize(new_cols, new_rows, step_timeout(timeout_ms))
+                    .await
+                    .map_err(|message| {
+                        McpError::invalid_request(
+                            message.clone(),
+                            Some(json!({
+                                "error_type": "terminal_resize_failed",
+                                "message": message,
+                                "actual": { "cols": terminal.size().0, "rows": terminal.size().1 },
+                            })),
+                        )
+                    })?;
+                tool_result(envelope(
+                    json!({ "experiment_id": id, "source": terminal.source() }),
+                    json!({ "experiment_id": id, "resize": resized, "size": { "cols": terminal.size().0, "rows": terminal.size().1 } }),
+                    Vec::new(),
+                    None,
+                ))
+            }
+            SandboxAction::Input => {
+                let id = experiment_id
+                    .ok_or_else(|| invalid_params("experiment_id is required for input"))?;
+                let handle = self
+                    .debug_session
+                    .sandbox(&id)
+                    .ok_or_else(|| invalid(format!("unknown experiment: {id}")))?;
+                handle.touch(self.debug_session.now_ms());
+                let terminal = handle.terminal.clone().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "this experiment does not have a managed terminal backend",
+                        Some(json!({ "error_type": "unsupported_capability" })),
+                    )
+                })?;
+                let mut input_keys =
+                    keys.ok_or_else(|| invalid_params("keys is required for terminal input"))?;
+                if matches!(key_mode, Some(super::replay::KeyInputMode::Insert)) {
+                    input_keys = format!("i{input_keys}<Esc>");
+                }
+                let report = terminal.write_keys(&input_keys).map_err(|message| {
+                    McpError::invalid_request(
+                        message.clone(),
+                        Some(json!({ "error_type": "invalid_keys", "message": message })),
+                    )
+                })?;
+                if report.status != "sent" {
+                    return Err(McpError::internal_error(
+                        "terminal input outcome is uncertain; the remaining bytes were not retried",
+                        Some(json!({
+                            "error_type": "input_outcome_unknown",
+                            "experiment_id": id,
+                            "write": report.to_json(),
+                            "auto_retry": false,
+                        })),
+                    ));
+                }
+                tool_result(envelope(
+                    json!({ "experiment_id": id, "source": terminal.source() }),
+                    json!({
+                        "experiment_id": id,
+                        "accepted": true,
+                        "status": "sent",
+                        "write": report.to_json(),
+                        "output_seq": terminal.output_seq(),
+                        "auto_retry": false,
+                    }),
                     Vec::new(),
                     None,
                 ))
@@ -1724,6 +2064,19 @@ impl NeovimMcpServer {
     }
 
     #[tool(
+        name = "debug_ui",
+        description = "Runs configuration: request, attach, observe, wait, diff, assert, input and detach authorized live UI access to a working Neovim instance. Authorization requires an explicit target, permissions (observe and/or input), a finite TTL (default 300000 ms, no implicit renewal) and local confirmation in Neovim through the nvim-mcp.ui plugin; ambiguity, missing plugin, denial, timeout or forged confirmation fields are refused before attaching. Input requires explicit input permission, is never retried, and detach/revoke releases only this server's own UI while preserving the working process, buffers, window size and original UI",
+        annotations(title = "Debug: live UI", read_only_hint = false)
+    )]
+    #[instrument(skip_all)]
+    pub async fn debug_ui(
+        &self,
+        Parameters(request): Parameters<LiveUiRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        handle_debug_ui(self, request).await
+    }
+
+    #[tool(
         name = "debug_check_health",
         description = "Runs configuration: run :checkhealth for one component in a separate child process and return its report, distinguishing a missing component from a report that contains errors",
         annotations(title = "Debug: check health", read_only_hint = false)
@@ -1739,9 +2092,54 @@ impl NeovimMcpServer {
             files,
             plugins,
             component,
+            summary,
+            components,
             timeout_ms,
         }): Parameters<HealthRequest>,
     ) -> Result<CallToolResult, McpError> {
+        let summary_mode = summary.unwrap_or(false);
+        let has_components = !components.is_empty();
+        if component.is_some() && (summary_mode || has_components) {
+            return Err(invalid_params(
+                "component cannot be combined with summary=true or components; use one branch of the health request",
+            ));
+        }
+        if summary_mode {
+            if component.is_some() || components.iter().any(|item| item.trim().is_empty()) {
+                return Err(invalid_params(
+                    "summary mode requires a non-empty component list and no component field",
+                ));
+            }
+            if components.is_empty() {
+                return Err(invalid_params(
+                    "summary mode requires a non-empty components list",
+                ));
+            }
+            if experiment_id.is_none() {
+                return Err(invalid_params(
+                    "summary mode requires experiment_id so checks run in a confirmed copy",
+                ));
+            }
+            if components
+                .iter()
+                .any(|item| !item.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            {
+                return Err(invalid_params(
+                    "component names may contain only letters, digits, '_', '-' and '.'",
+                ));
+            }
+        } else {
+            if has_components {
+                return Err(invalid_params(
+                    "components requires summary=true; it cannot be mixed with the legacy single-component form",
+                ));
+            }
+            if component.as_deref().is_none_or(|item| item.trim().is_empty()) {
+                return Err(invalid_params(
+                    "component is required unless summary=true is requested",
+                ));
+            }
+        }
         let spec = self
             .spec_for(
                 experiment_id.as_deref(),
@@ -1776,7 +2174,93 @@ impl NeovimMcpServer {
                 ));
             }
         }
-        let report = check_health_resolved(&spec, &resolved, &component, step_timeout(timeout_ms))
+        let timeout = step_timeout(timeout_ms);
+        if summary_mode {
+            let started = std::time::Instant::now();
+            let inputs: Vec<ComponentInput> = futures::future::join_all(
+                components.iter().map(|component| {
+                    let spec = &spec;
+                    let resolved = &resolved;
+                    async move {
+                        let component_started = std::time::Instant::now();
+                        let result = check_health_resolved(spec, resolved, component, timeout)
+                            .await
+                            .map_err(|error| {
+                                (
+                                    "collection_error",
+                                    format!(
+                                        "sandbox {} failed: {}",
+                                        error.stage, error.message
+                                    ),
+                                )
+                            });
+                        ComponentInput {
+                            component: component.clone(),
+                            result,
+                            duration_ms: component_started.elapsed().as_millis() as u64,
+                        }
+                    }
+                }),
+            )
+            .await;
+            let plugin_info = inputs
+                .iter()
+                .find_map(|input| input.result.as_ref().ok())
+                .and_then(|report| report.get("plugins"))
+                .cloned();
+            let startup_lines: Vec<String> = inputs
+                .iter()
+                .filter_map(|input| input.result.as_ref().ok())
+                .filter_map(|report| report.get("startup_messages"))
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let mut report = summarize_components(
+                inputs,
+                plugin_info.as_ref(),
+                startup_lines,
+                started.elapsed().as_millis() as u64,
+                &HealthBudget::default(),
+            );
+            if let Some(map) = report.as_object_mut() {
+                let brief = json!({
+                    "status": map.get("status").cloned().unwrap_or(Value::Null),
+                    "healthy": map.get("healthy").cloned().unwrap_or(Value::Null),
+                    "all_healthy": map.get("all_healthy").cloned().unwrap_or(Value::Null),
+                    "complete": map.get("complete").cloned().unwrap_or(Value::Null),
+                    "counts": map.get("counts").cloned().unwrap_or(Value::Null),
+                    "component_count": map.get("component_count").cloned().unwrap_or(Value::Null),
+                    "total_ms": map.get("total_ms").cloned().unwrap_or(Value::Null),
+                    "truncated": map.get("truncated").cloned().unwrap_or(Value::Null),
+                    "source": map.get("source").cloned().unwrap_or(Value::Null),
+                });
+                map.insert("summary".to_string(), brief);
+                map.insert("mode".to_string(), json!(spec.mode));
+                map.insert("experiment_id".to_string(), json!(experiment_id));
+                map.insert("components_requested".to_string(), json!(components));
+            }
+            let warnings = report
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            return tool_result(envelope(
+                json!({ "mode": spec.mode, "experiment_id": experiment_id }),
+                report,
+                warnings,
+                None,
+            ));
+        }
+        let component = component.expect("validated above");
+        let report = check_health_resolved(&spec, &resolved, &component, timeout)
             .await
             .map_err(|e| {
                 McpError::internal_error(

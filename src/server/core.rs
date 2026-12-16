@@ -468,8 +468,12 @@ impl NeovimMcpServer {
             state: ConnectionState::Active,
             last_probe_ms: Some(now_millis()),
         };
-        // A successful install/reconnect clears any stale hint for this ID.
+        // A successful install/reconnect clears any stale hint for this ID and
+        // invalidates live authorizations bound to earlier generations.
         self.stale_connections.remove(connection_id);
+        let _ = self
+            .debug_session
+            .revoke_live_for_connection(connection_id, Some(generation));
         generation
     }
 
@@ -624,6 +628,9 @@ impl NeovimMcpServer {
         if removed.is_some() {
             self.subscriptions
                 .cancel_connection_sync(connection_id, Some(generation));
+            let _ = self
+                .debug_session
+                .revoke_live_for_connection(connection_id, Some(generation));
         }
         removed
     }
