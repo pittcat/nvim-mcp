@@ -1685,7 +1685,19 @@ impl NeovimMcpServer {
                     })?;
                 tool_result(envelope(
                     json!({ "experiment_id": id, "source": terminal.source() }),
-                    json!({ "experiment_id": id, "resize": resized, "size": { "cols": terminal.size().0, "rows": terminal.size().1 } }),
+                    json!({
+                        "experiment_id": id,
+                        "resized": resized.get("resized").cloned().unwrap_or(json!(true)),
+                        "cols": terminal.size().0,
+                        "rows": terminal.size().1,
+                        "actual": resized.get("actual").cloned().unwrap_or(json!({
+                            "cols": terminal.size().0,
+                            "rows": terminal.size().1,
+                        })),
+                        "source": terminal.source(),
+                        "resize": resized,
+                        "size": { "cols": terminal.size().0, "rows": terminal.size().1 },
+                    }),
                     Vec::new(),
                     None,
                 ))
