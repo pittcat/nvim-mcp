@@ -70,6 +70,48 @@ impl McpSession {
             .map_err(|error| Box::new(std::io::Error::other(error)) as Box<dyn std::error::Error>)
     }
 
+    pub async fn call_response(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        });
+        self.stdin
+            .write_all(format!("{}\n", request).as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.stdin.flush().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("response timeout".to_string());
+            }
+            let line = match tokio::time::timeout(remaining, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return Err("server closed".to_string()),
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err("response timeout".to_string()),
+            };
+            let value: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if value.get("id") != Some(&serde_json::json!(id)) {
+                continue;
+            }
+            if let Some(error) = value.get("error") {
+                return Err(error.to_string());
+            }
+            return Ok(value);
+        }
+    }
+
     pub async fn call_raw(
         &mut self,
         name: &str,
