@@ -6,15 +6,19 @@
 //! id and Neovim PID); a recycled window id or another same-titled window is
 //! never accepted as the target.
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::pty::{WriteReport, keys_to_bytes, recovery_key_bytes, validate_terminal_size};
+use crate::neovim::ui::grid::{Cell, Cursor, Frame};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyWindowIdentity {
@@ -55,6 +59,8 @@ pub struct KittySession {
     closed: AtomicBool,
     /// PID of the Neovim process discovered over RPC (used for window binding).
     nvim_pid: AtomicU32,
+    /// Serializes screen-read subprocesses so at most one runs per experiment.
+    frame_gate: StdMutex<()>,
 }
 
 impl std::fmt::Debug for KittySession {
@@ -139,6 +145,193 @@ pub fn parse_ls_json(value: &Value) -> Vec<KittyWindowIdentity> {
     out
 }
 
+/// Parsed `kitty @ get-text --add-cursor` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKittyScreen {
+    pub cols: u16,
+    pub rows: u16,
+    pub lines: Vec<String>,
+    pub cursor: Option<(u16, u16)>,
+    pub columns_trustworthy: bool,
+    pub columns_source: &'static str,
+}
+
+type CursorBlock = (Option<(u16, u16)>, Option<bool>);
+
+fn parse_cursor_block(block: &str) -> Option<CursorBlock> {
+    let mut rest = block.strip_prefix("\x1b[?25")?;
+    let visible = if let Some(after) = rest.strip_prefix('h') {
+        rest = after;
+        Some(true)
+    } else {
+        rest = rest.strip_prefix('l')?;
+        Some(false)
+    };
+    let rest = rest.strip_prefix("\x1b[")?;
+    let h_pos = rest.find('H')?;
+    let position = &rest[..h_pos];
+    let (row_raw, col_raw) = position.split_once(';')?;
+    let row: u32 = row_raw.parse().ok()?;
+    let col: u32 = col_raw.parse().ok()?;
+    let rest = &rest[h_pos + 1..];
+    // Optional cursor shape sequence: ESC [ <digits> space q
+    let valid_tail = if rest.is_empty() {
+        true
+    } else if let Some(body) = rest
+        .strip_prefix("\x1b[")
+        .and_then(|r| r.strip_suffix(" q"))
+    {
+        !body.is_empty() && body.chars().all(|c| c.is_ascii_digit())
+    } else if let Some(flag) = rest.strip_prefix("\x1b[?12") {
+        matches!(flag, "h" | "l")
+    } else {
+        false
+    };
+    if !valid_tail {
+        return None;
+    }
+    let cursor = if row >= 1 && col >= 1 {
+        Some(((row - 1) as u16, (col - 1) as u16))
+    } else {
+        None
+    };
+    Some((cursor, visible))
+}
+
+/// Parse kitty get-text output, stripping the trailing cursor control block
+/// and mapping text to display columns using grapheme clusters and widths.
+pub fn parse_get_text_output(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+) -> Result<ParsedKittyScreen, String> {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    let mut cursor = None;
+    if let Some(pos) = text.rfind("\x1b[?25") {
+        let block = &text[pos..];
+        if let Some((parsed_cursor, _visible)) = parse_cursor_block(block) {
+            cursor = parsed_cursor;
+            text.truncate(pos);
+        }
+    }
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let mut trustworthy = true;
+    if lines.len() > usize::from(rows) {
+        trustworthy = false;
+        lines.truncate(usize::from(rows));
+    }
+    while lines.len() < usize::from(rows) {
+        lines.push(String::new());
+    }
+    let cols_usize = usize::from(cols);
+    for line in &mut lines {
+        let width: usize = line.graphemes(true).map(UnicodeWidthStr::width).sum();
+        if width > cols_usize {
+            trustworthy = false;
+        }
+        // Trim only what cannot fit in the measured screen width; never split
+        // by UTF-8 byte offsets.
+        if width > cols_usize {
+            let mut kept = String::new();
+            let mut used = 0usize;
+            for grapheme in line.graphemes(true) {
+                let cell_width = UnicodeWidthStr::width(grapheme);
+                if used + cell_width > cols_usize {
+                    break;
+                }
+                kept.push_str(grapheme);
+                used += cell_width;
+            }
+            *line = kept;
+        }
+    }
+    if let Some((row, col)) = cursor
+        && (row >= rows || col > cols)
+    {
+        trustworthy = false;
+    }
+    Ok(ParsedKittyScreen {
+        cols,
+        rows,
+        lines,
+        cursor,
+        columns_trustworthy: trustworthy,
+        columns_source: "text_grapheme_width",
+    })
+}
+
+/// Build a unified frame from parsed kitty text using grapheme display widths.
+pub fn frame_from_kitty_screen(screen: &ParsedKittyScreen) -> Frame {
+    let width = screen.cols.max(1);
+    let height = screen.rows.max(1);
+    let width_usize = usize::from(width);
+    let mut cells = vec![Cell::blank(0); width_usize * usize::from(height)];
+    for (row, line) in screen.lines.iter().enumerate().take(usize::from(height)) {
+        let mut col = 0usize;
+        for grapheme in line.graphemes(true) {
+            let cell_width = UnicodeWidthStr::width(grapheme);
+            if cell_width == 0 {
+                if col > 0
+                    && let Some(previous) = cells.get_mut(row * width_usize + col - 1)
+                    && !previous.continuation
+                {
+                    previous.text.push_str(grapheme);
+                }
+                continue;
+            }
+            if col + cell_width > width_usize {
+                break;
+            }
+            cells[row * width_usize + col] = Cell::glyph(grapheme, 0);
+            for offset in 1..cell_width {
+                cells[row * width_usize + col + offset] = Cell::continuation(0);
+            }
+            col += cell_width;
+        }
+    }
+    let mut lines = Vec::with_capacity(usize::from(height));
+    let mut raw_lines = Vec::with_capacity(usize::from(height));
+    for row in 0..usize::from(height) {
+        let mut raw = String::new();
+        for col in 0..width_usize {
+            let cell = &cells[row * width_usize + col];
+            if !cell.continuation {
+                raw.push_str(&cell.text);
+            }
+        }
+        lines.push(raw.trim_end_matches(' ').to_string());
+        raw_lines.push(raw);
+    }
+    let (row, col) = screen.cursor.unwrap_or((0, 0));
+    let basis = if screen.columns_trustworthy {
+        "kitty remote control get-text --extent screen --add-cursor; grapheme display widths"
+    } else {
+        "kitty remote control get-text --extent screen --add-cursor; column width mismatch (untrusted)"
+    };
+    Frame {
+        frame_id: String::new(),
+        seq: 0,
+        generation: 0,
+        width,
+        height,
+        lines,
+        raw_lines,
+        cursor: Cursor { row, col },
+        mode: "normal".to_string(),
+        cells,
+        source: "kitty".to_string(),
+        basis: basis.to_string(),
+        cursor_available: screen.cursor.is_some() && screen.columns_trustworthy,
+        columns_source: screen.columns_source.to_string(),
+    }
+}
+
 impl KittySession {
     pub fn new(
         socket: PathBuf,
@@ -159,6 +352,7 @@ impl KittySession {
             generation: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             nvim_pid: AtomicU32::new(0),
+            frame_gate: StdMutex::new(()),
         })
     }
 
@@ -193,17 +387,71 @@ impl KittySession {
     }
 
     fn run_rc(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.run_rc_until(args, None)
+    }
+
+    fn run_rc_until(&self, args: &[&str], deadline: Option<Instant>) -> Result<Vec<u8>, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("kitty terminal is closed".to_string());
         }
-        let output = Command::new(&self.binary)
+        let mut command = Command::new(&self.binary);
+        command
             .args(["@", "--to", &self.rc_address()])
             .args(args)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
             .map_err(|error| format!("cannot run kitty remote control: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut stdout) = stdout {
+                let _ = stdout.read_to_end(&mut buffer);
+            }
+            buffer
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_end(&mut buffer);
+            }
+            buffer
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if let Some(deadline) = deadline
+                        && Instant::now() >= deadline
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_reader.join();
+                        let _ = err_reader.join();
+                        return Err(format!(
+                            "kitty remote control {:?} timed out; child was killed and reaped",
+                            args.first().unwrap_or(&"")
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(format!("kitty remote control wait failed: {error}"));
+                }
+            }
+        };
+        let stdout = out_reader.join().unwrap_or_default();
+        let stderr = err_reader.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
             let reason = if stderr.is_empty() { stdout } else { stderr };
             let socket_text = self.socket.display().to_string();
             let reason = reason.replace(&socket_text, "<private>");
@@ -223,7 +471,7 @@ impl KittySession {
                 redacted.join(" ")
             ));
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
 
     pub fn ls_json(&self) -> Result<Value, String> {
@@ -234,6 +482,13 @@ impl KittySession {
 
     fn all_windows(&self) -> Result<Vec<KittyWindowIdentity>, String> {
         let value = self.ls_json()?;
+        Ok(parse_ls_json(&value))
+    }
+
+    fn all_windows_until(&self, deadline: Instant) -> Result<Vec<KittyWindowIdentity>, String> {
+        let bytes = self.run_rc_until(&["ls", "--output-format=json"], Some(deadline))?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("kitty ls returned invalid JSON: {error}"))?;
         Ok(parse_ls_json(&value))
     }
 
@@ -331,6 +586,30 @@ impl KittySession {
             .clone()
             .ok_or_else(|| "kitty window identity has not been established".to_string())?;
         let windows = self.all_windows()?;
+        self.apply_verified_identity(expected, windows)
+    }
+
+    /// Verify the window identity with each control subprocess bounded by
+    /// `deadline`; used by screen sampling so a hung Kitty cannot pin a task.
+    pub fn verify_identity_until(&self, deadline: Instant) -> Result<KittyWindowIdentity, String> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("kitty terminal is closed".to_string());
+        }
+        let expected = self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "kitty window identity has not been established".to_string())?;
+        let windows = self.all_windows_until(deadline)?;
+        self.apply_verified_identity(expected, windows)
+    }
+
+    fn apply_verified_identity(
+        &self,
+        expected: KittyWindowIdentity,
+        windows: Vec<KittyWindowIdentity>,
+    ) -> Result<KittyWindowIdentity, String> {
         let found = windows.into_iter().find(|window| {
             window.window_id == expected.window_id
                 && window.os_window_id == expected.os_window_id
@@ -357,38 +636,89 @@ impl KittySession {
         Ok(found)
     }
 
+    /// Capture the current screen as a unified frame (blocking, bounded).
+    pub fn screen_frame(&self) -> Result<Frame, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.capture_frame_until(deadline)
+    }
+
+    /// Capture the current screen without blocking the async executor.
+    pub async fn screen_frame_async(self: &Arc<Self>, timeout: Duration) -> Result<Frame, String> {
+        let timeout = timeout.max(Duration::from_millis(100));
+        let deadline = Instant::now() + timeout;
+        let session = Arc::clone(self);
+        let join = tokio::task::spawn_blocking(move || session.capture_frame_until(deadline));
+        match tokio::time::timeout(timeout + Duration::from_millis(250), join).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(format!("kitty screen read task failed: {error}")),
+            Err(_) => Err(
+                "kitty screen read timed out; the blocked task will kill and reap its child"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn capture_frame_until(&self, deadline: Instant) -> Result<Frame, String> {
+        let _gate = loop {
+            match self.frame_gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(
+                            "timed out waiting for another kitty screen read to finish".to_string()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("kitty terminal is closed".to_string());
+        }
+        let identity = self.verify_identity_until(deadline)?;
+        let bytes = self.run_rc_until(
+            &[
+                "get-text",
+                "--match",
+                &format!("id:{}", identity.window_id),
+                "--extent",
+                "screen",
+                "--add-cursor",
+            ],
+            Some(deadline),
+        )?;
+        self.output_seq.fetch_add(1, Ordering::SeqCst);
+        let parsed = parse_get_text_output(&bytes, identity.cols, identity.rows)?;
+        Ok(frame_from_kitty_screen(&parsed))
+    }
+
     pub fn observe_text(&self) -> Result<Value, String> {
-        let identity = self.verify_identity()?;
-        let bytes = self.run_rc(&[
-            "get-text",
-            "--match",
-            &format!("id:{}", identity.window_id),
-            "--extent",
-            "screen",
-        ])?;
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim_end_matches(['\r', '\n']);
-        let lines: Vec<String> = text
-            .lines()
-            .map(|line| line.trim_end().to_string())
-            .collect();
-        let seq = self.output_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let frame = self.screen_frame()?;
+        let cursor = if frame.cursor_available {
+            json!({ "row": frame.cursor.row, "col": frame.cursor.col })
+        } else {
+            Value::Null
+        };
+        let seq = self.output_seq();
         Ok(json!({
-            "rows": identity.rows,
-            "cols": identity.cols,
-            "width": identity.cols,
-            "height": identity.rows,
-            "lines": lines,
-            "text": lines.join("\n"),
-            "cursor": Value::Null,
+            "rows": frame.height,
+            "cols": frame.width,
+            "width": frame.width,
+            "height": frame.height,
+            "lines": frame.lines,
+            "text": frame.lines.join("\n"),
+            "cursor": cursor,
+            "cursor_available": frame.cursor_available,
+            "columns_source": frame.columns_source,
             "alternate": Value::Null,
             "cursor_hidden": Value::Null,
             "output_seq": seq,
             "idle_ms": 0,
             "source": "kitty",
             "terminal_kind": "kitty",
-            "basis": "kitty remote control get-text --extent screen",
-            "window": identity.to_json(),
+            "basis": frame.basis,
+            "window": self.identity().map(|identity| identity.to_json()),
             "window_generation": self.generation.load(Ordering::SeqCst),
         }))
     }
@@ -724,5 +1054,64 @@ mod tests {
         assert!(validate_terminal_size(0, 24).is_err());
         assert!(validate_terminal_size(600, 24).is_err());
         assert!(validate_terminal_size(80, 24).is_ok());
+    }
+
+    #[test]
+    fn u1_kitty_get_text_strips_cursor_block_and_pads_measured_size() {
+        let output = b"hello   \r\nworld\n\x1b[?25h\x1b[2;4H\x1b[?12l";
+        let parsed = parse_get_text_output(output, 10, 3).unwrap();
+        assert_eq!(parsed.lines, vec!["hello   ", "world", ""]);
+        assert_eq!(parsed.cursor, Some((1, 3)));
+        assert!(parsed.columns_trustworthy);
+        let frame = frame_from_kitty_screen(&parsed);
+        assert_eq!(frame.width, 10);
+        assert_eq!(frame.height, 3);
+        assert_eq!(frame.lines[0], "hello");
+        assert_eq!(frame.raw_lines[0].chars().count(), 10);
+        assert!(frame.cursor_available);
+        assert_eq!((frame.cursor.row, frame.cursor.col), (1, 3));
+        assert_eq!(frame.columns_source, "text_grapheme_width");
+
+        // A normal cursor-shape sequence is also stripped.
+        let shape = b"abc\x1b[?25h\x1b[1;2H\x1b[2 q";
+        let parsed = parse_get_text_output(shape, 4, 1).unwrap();
+        assert_eq!(parsed.lines, vec!["abc"]);
+        assert_eq!(parsed.cursor, Some((0, 1)));
+    }
+
+    #[test]
+    fn u1_kitty_columns_use_grapheme_widths_and_flag_width_mismatch() {
+        let output = "中文A\x1b[?25h\x1b[1;7H".as_bytes();
+        let parsed = parse_get_text_output(output, 8, 1).unwrap();
+        assert_eq!(parsed.lines, vec!["中文A"]);
+        assert_eq!(parsed.cursor, Some((0, 6)));
+        let frame = frame_from_kitty_screen(&parsed);
+        assert_eq!(frame.cells[0].text, "中");
+        assert!(frame.cells[1].continuation);
+        assert_eq!(frame.cells[2].text, "文");
+        assert!(frame.cells[3].continuation);
+        assert_eq!(frame.cells[4].text, "A");
+
+        let combining = "e\u{301}😀A".as_bytes();
+        let parsed = parse_get_text_output(combining, 6, 1).unwrap();
+        let frame = frame_from_kitty_screen(&parsed);
+        assert_eq!(frame.cells[0].text, "e\u{301}");
+        assert_eq!(frame.cells[1].text, "😀");
+        assert!(frame.cells[2].continuation);
+        assert_eq!(frame.cells[3].text, "A");
+
+        // Overflowing the measured width marks columns untrusted and never
+        // keeps a byte-split prefix.
+        let too_wide = "中文ABC\x1b[?25h\x1b[1;2H".as_bytes();
+        let parsed = parse_get_text_output(too_wide, 4, 1).unwrap();
+        assert!(!parsed.columns_trustworthy);
+        assert_eq!(parsed.lines, vec!["中文"]);
+        assert!(!frame_from_kitty_screen(&parsed).cursor_available);
+
+        // Missing cursor block leaves cursor unavailable, not invented.
+        let no_cursor = parse_get_text_output(b"plain\n", 5, 1).unwrap();
+        assert_eq!(no_cursor.lines, vec!["plain"]);
+        assert!(no_cursor.cursor.is_none());
+        assert!(!frame_from_kitty_screen(&no_cursor).cursor_available);
     }
 }

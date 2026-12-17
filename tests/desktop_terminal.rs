@@ -156,6 +156,75 @@ async fn t076_t077_t079_t080_t081_kitty_control_ownership_input_resize_and_close
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires a desktop session with Kitty; run on the self-hosted desktop runners"]
+async fn a1_a4_a6b_kitty_screen_wait_assert_and_step_references()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = McpSession::start().await?;
+    let created = session
+        .call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action": "create",
+                "mode": "clean",
+                "ui_backend": "kitty",
+                "cols": 60,
+                "rows": 16
+            }),
+        )
+        .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = session
+        .call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action": "run",
+                "experiment_id": id,
+                "timeout_ms": 5000,
+                "steps": [
+                    {"type": "screen"},
+                    {"type": "keys", "keys": "iKITTY中文ABC<Esc>"},
+                    {"type": "screen_wait", "condition": "changed", "since": "step:0", "timeout_ms": 3000},
+                    {"type": "screen_wait", "condition": "text_present", "pattern": "KITTY中文", "timeout_ms": 3000},
+                    {"type": "screen_assert", "frame_id": "step:3", "text": "KITTY中文ABC"},
+                    {"type": "screen", "frame_id": "step:0"},
+                    {"type": "screen_diff", "base": "step:0", "target": "step:2"}
+                ]
+            }),
+        )
+        .await?;
+    assert_eq!(
+        report["data"]["verdict"],
+        serde_json::json!("pass"),
+        "{report}"
+    );
+    let steps = report["data"]["run"]["steps"].as_array().unwrap();
+    let initial_id = steps[0]["result"]["frame_id"].as_str().unwrap();
+    assert_eq!(
+        steps[5]["result"]["frame_id"],
+        serde_json::json!(initial_id)
+    );
+    assert_eq!(
+        steps[6]["result"]["base_frame_id"],
+        serde_json::json!(initial_id)
+    );
+    let destroyed = session
+        .call(
+            "debug_sandbox",
+            serde_json::json!({"action": "destroy", "experiment_id": id}),
+        )
+        .await?;
+    assert_eq!(
+        destroyed["data"]["cleanup"]["process_reaped"],
+        serde_json::json!(true)
+    );
+    session.close().await;
+    Ok(())
+}
+
 fn process_alive(pid: u32) -> bool {
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])

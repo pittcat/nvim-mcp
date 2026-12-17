@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
 
 struct Session {
@@ -191,6 +193,311 @@ async fn t090_sessions_are_isolated_for_unknown_handles_and_images()
     );
     first.close().await;
     second.close().await;
+    Ok(())
+}
+
+fn parse_tool_response(response: &serde_json::Value) -> serde_json::Value {
+    if let Some(error) = response.get("error") {
+        return serde_json::json!({ "protocol_error": error });
+    }
+    let text = response
+        .pointer("/result/content/0/text")
+        .and_then(|text| text.as_str())
+        .unwrap_or("");
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({ "text": text }))
+}
+
+#[tokio::test]
+async fn a8_observe_recover_and_destroy_proceed_while_run_waits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = common::McpSession::start().await?;
+    let created = client
+        .call(
+            "debug_sandbox",
+            serde_json::json!({"action":"create","mode":"clean","ui_backend":"pty","cols":40,"rows":12}),
+        )
+        .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let frame = client
+        .call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action":"run",
+                "experiment_id":id,
+                "steps":[{"type":"screen"},{"type":"keys","keys":"iWAITING<Esc>"},{"type":"screen_wait","condition":"text_present","text":"WAITING","timeout_ms":3000}]
+            }),
+        )
+        .await?;
+    assert_eq!(frame["data"]["verdict"], serde_json::json!("pass"));
+    let old_frame_id = frame["data"]["run"]["steps"][0]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Start a long wait on the experiment run lock, then issue independent
+    // observe, recover and destroy requests on the same stdio connection.
+    let wait_id = client
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action":"run",
+                "experiment_id":id,
+                "timeout_ms":5000,
+                "steps":[{"type":"screen_wait","condition":"text_present","text":"NEVER-APPEARS","timeout_ms":4000}]
+            }),
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let observe_id = client
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({"action":"observe_terminal","experiment_id":id}),
+        )
+        .await?;
+    let recover_id = client
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({"action":"recover","experiment_id":id,"control_key":"enter"}),
+        )
+        .await?;
+    let first = client.read_responses(&[observe_id, recover_id]).await?;
+    let observed = parse_tool_response(&first[&observe_id]);
+    assert_eq!(
+        observed["data"]["source"],
+        serde_json::json!("pty"),
+        "{observed}"
+    );
+    assert!(
+        observed["data"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("WAITING")
+    );
+    let recovered = parse_tool_response(&first[&recover_id]);
+    assert_eq!(
+        recovered["data"]["recovered"]["recovered"],
+        serde_json::json!(true)
+    );
+    assert_eq!(recovered["data"]["auto_retry"], serde_json::json!(false));
+    assert_eq!(
+        recovered["data"]["input_replayed"],
+        serde_json::json!(false)
+    );
+
+    let destroy_id = client
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({"action":"destroy","experiment_id":id}),
+        )
+        .await?;
+    let second = client.read_responses(&[wait_id, destroy_id]).await?;
+    let wait_response = parse_tool_response(&second[&wait_id]);
+    assert!(
+        wait_response["data"]["verdict"] == serde_json::json!("invalid"),
+        "{wait_response}"
+    );
+    let step = &wait_response["data"]["run"]["steps"][0];
+    assert_eq!(step["result"]["error_type"], serde_json::json!("cancelled"));
+    let destroyed = parse_tool_response(&second[&destroy_id]);
+    assert_eq!(
+        destroyed["data"]["status"],
+        serde_json::json!("closed"),
+        "{destroyed}"
+    );
+    assert_eq!(
+        destroyed["data"]["cleanup"]["process_reaped"],
+        serde_json::json!(true)
+    );
+    // Old frames are gone with the experiment.
+    let old = client
+        .call_raw(
+            "debug_sandbox",
+            serde_json::json!({
+                "action":"run",
+                "experiment_id":id,
+                "steps":[{"type":"screen","frame_id":old_frame_id}]
+            }),
+        )
+        .await;
+    assert!(old.is_err(), "closed experiment must reject old frames");
+    client.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a8_exited_terminal_input_failure_stops_remaining_steps()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = common::McpSession::start().await?;
+    let created = client
+        .call(
+            "debug_sandbox",
+            serde_json::json!({"action":"create","mode":"clean","ui_backend":"pty","cols":40,"rows":12}),
+        )
+        .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid = created["data"]["pid"].as_u64().unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let report = client
+        .call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action":"run",
+                "experiment_id":id,
+                "steps":[
+                    {"type":"keys","keys":"iX<Esc>"},
+                    {"type":"lua","code":"return 'must not run'"}
+                ]
+            }),
+        )
+        .await?;
+    assert_eq!(report["data"]["verdict"], serde_json::json!("invalid"));
+    assert_eq!(report["data"]["run"]["failed_index"], serde_json::json!(0));
+    assert_eq!(report["data"]["run"]["steps"].as_array().unwrap().len(), 1);
+    let result = &report["data"]["run"]["steps"][0]["result"];
+    assert!(
+        result["error_type"] == serde_json::json!("input_outcome_unknown")
+            || result["error_type"] == serde_json::json!("terminal_unavailable")
+            || result["error_type"] == serde_json::json!("source_lost")
+            || result.get("error_type").is_none(),
+        "unexpected failure evidence: {result}"
+    );
+    let _ = client
+        .call(
+            "debug_sandbox",
+            serde_json::json!({"action":"destroy","experiment_id":id}),
+        )
+        .await;
+    client.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_stress_twenty_create_destroy_rounds_restore_baseline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = common::McpSession::start().await?;
+    let dirs_before = count_private_dirs();
+    let mut pids = Vec::new();
+    for round in 0..20 {
+        let backend = if round % 2 == 0 { "persistent" } else { "pty" };
+        let created = client
+            .call(
+                "debug_sandbox",
+                serde_json::json!({
+                    "action": "create",
+                    "mode": "clean",
+                    "ui_backend": backend,
+                    "cols": 40,
+                    "rows": 12
+                }),
+            )
+            .await?;
+        let id = created["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        pids.push(created["data"]["pid"].as_u64().unwrap() as u32);
+        let destroyed = client
+            .call(
+                "debug_sandbox",
+                serde_json::json!({"action": "destroy", "experiment_id": id}),
+            )
+            .await?;
+        assert_eq!(destroyed["data"]["status"], serde_json::json!("closed"));
+        assert_eq!(
+            destroyed["data"]["cleanup"]["process_reaped"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            destroyed["data"]["cleanup"]["directory_removed"],
+            serde_json::json!(true)
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = pids
+            .iter()
+            .copied()
+            .filter(|pid| process_exists(*pid))
+            .count();
+        let dirs = count_private_dirs();
+        if alive == 0 && dirs <= dirs_before {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("leftover processes={alive}, private dirs before={dirs_before} after={dirs}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let listed = client
+        .call("debug_sandbox", serde_json::json!({"action": "list"}))
+        .await?;
+    assert!(
+        listed["data"]["experiments"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(false),
+        "experiments remained registered: {listed}"
+    );
+    client.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a9_missing_kitty_reports_blocked_without_residue() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dirs_before = count_private_dirs();
+    let mut client =
+        common::McpSession::start_with_env(&[("PATH", "/usr/local/bin:/usr/bin:/bin")]).await?;
+    let error = client
+        .call_raw(
+            "debug_sandbox",
+            serde_json::json!({
+                "action": "create",
+                "mode": "clean",
+                "ui_backend": "kitty",
+                "cols": 40,
+                "rows": 12
+            }),
+        )
+        .await
+        .expect_err("missing kitty must fail");
+    assert!(
+        error.to_ascii_lowercase().contains("kitty"),
+        "unexpected missing-kitty error: {error}"
+    );
+    let listed = client
+        .call("debug_sandbox", serde_json::json!({"action": "list"}))
+        .await?;
+    assert!(
+        listed["data"]["experiments"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(false),
+        "failed kitty create registered an experiment: {listed}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if count_private_dirs() <= dirs_before {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "missing kitty left private directories: before={dirs_before} after={}",
+                count_private_dirs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.close().await;
     Ok(())
 }
 

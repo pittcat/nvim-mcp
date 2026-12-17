@@ -17,11 +17,41 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 
 use super::render::{RenderCell, Rgb, TerminalSnapshot};
+use crate::neovim::ui::grid::Frame;
 
 /// Maximum terminal columns accepted before allocation.
 pub const MAX_TERMINAL_COLS: u16 = 500;
 /// Maximum terminal rows accepted before allocation.
 pub const MAX_TERMINAL_ROWS: u16 = 200;
+
+/// Return the byte index where an incomplete trailing UTF-8 sequence begins.
+fn incomplete_utf8_suffix(data: &[u8]) -> Option<usize> {
+    let len = data.len();
+    if len == 0 {
+        return None;
+    }
+    let max_back = len.min(4);
+    for back in 1..=max_back {
+        let byte = data[len - back];
+        if byte & 0xc0 == 0x80 {
+            continue;
+        }
+        if byte & 0x80 == 0 {
+            return None;
+        }
+        let expected = if byte & 0xe0 == 0xc0 {
+            2
+        } else if byte & 0xf0 == 0xe0 {
+            3
+        } else if byte & 0xf8 == 0xf0 {
+            4
+        } else {
+            return None;
+        };
+        return (back < expected).then_some(len - back);
+    }
+    None
+}
 
 pub fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), String> {
     if cols == 0 || rows == 0 {
@@ -96,13 +126,27 @@ impl TerminalModel {
 
     /// Feed bytes, updating the VT screen. Returns response byte sequences
     /// that must be written back to the terminal (CPR/DA responses).
+    ///
+    /// `output_seq` advances only after a complete output chunk is parsed; a
+    /// chunk that leaves an incomplete escape or UTF-8 sequence pending does
+    /// not count as a refresh (KTD2).
     pub fn process(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        if !bytes.is_empty() {
-            self.output_seq = self.output_seq.saturating_add(1);
-            self.last_output_ms = self.started.elapsed().as_millis() as u64;
-        }
         let mut data = std::mem::take(&mut self.pending);
         data.extend_from_slice(bytes);
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let mut consumed = false;
+        // Hold back an incomplete UTF-8 sequence at the end of this chunk.
+        let mut held_utf8 = Vec::new();
+        if let Some(cut) = incomplete_utf8_suffix(&data) {
+            held_utf8.extend_from_slice(&data[cut..]);
+            data.truncate(cut);
+            if data.is_empty() {
+                self.pending = held_utf8;
+                return Vec::new();
+            }
+        }
         let mut responses = Vec::new();
         let mut index = 0usize;
         while index < data.len() {
@@ -113,6 +157,7 @@ impl TerminalModel {
                     .map(|offset| index + offset)
                     .unwrap_or(data.len());
                 self.feed_sanitized(&data[index..next_escape]);
+                consumed = consumed || next_escape > index;
                 index = next_escape;
                 continue;
             }
@@ -155,6 +200,7 @@ impl TerminalModel {
                     // CSI queries are not screen content; advancing the parser
                     // with the complete sequence keeps its state consistent.
                     self.feed_sanitized(&data[index..=cursor]);
+                    consumed = true;
                     index = cursor + 1;
                 }
                 b']' => {
@@ -196,13 +242,22 @@ impl TerminalModel {
                         self.feed_sanitized(&data[index..next_index]);
                         index = next_index;
                     }
+                    consumed = true;
                 }
                 _ => {
                     // Simple two-byte escape sequence (for example ESC =).
                     self.feed_sanitized(&data[index..index + 2]);
+                    consumed = true;
                     index += 2;
                 }
             }
+        }
+        if !held_utf8.is_empty() {
+            self.pending.extend_from_slice(&held_utf8);
+        }
+        if consumed {
+            self.output_seq = self.output_seq.saturating_add(1);
+            self.last_output_ms = self.started.elapsed().as_millis() as u64;
         }
         responses
     }
@@ -252,6 +307,7 @@ impl TerminalModel {
                     col,
                     RenderCell {
                         text,
+                        continuation: cell.is_wide_continuation(),
                         fg: convert_color(cell.fgcolor()),
                         bg: convert_color(cell.bgcolor()),
                         bold: cell.bold(),
@@ -488,8 +544,8 @@ fn append_key_token(out: &mut Vec<u8>, token: &str) -> Result<(), String> {
         "f4" => Some(b"\x1bOS"),
         "f5" => Some(b"\x1b[15~"),
         "f6" => Some(b"\x1b[17~"),
-        "f7" => Some(b"\x1b[21~"),
-        "f8" => Some(b"\x1b[23~"),
+        "f7" => Some(b"\x1b[18~"),
+        "f8" => Some(b"\x1b[19~"),
         "f9" => Some(b"\x1b[20~"),
         "f10" => Some(b"\x1b[21~"),
         "f11" => Some(b"\x1b[23~"),
@@ -523,6 +579,8 @@ impl TerminalShutdown {
     }
 }
 
+type FrameSink = Arc<dyn Fn(Frame) + Send + Sync>;
+
 pub struct PtySession {
     master: StdMutex<Box<dyn MasterPty + Send>>,
     writer: StdMutex<Option<Box<dyn Write + Send>>>,
@@ -536,6 +594,7 @@ pub struct PtySession {
     shutdown_flag: AtomicBool,
     reader: StdMutex<Option<JoinHandle<()>>>,
     reader_done: StdMutex<Option<mpsc::Receiver<()>>>,
+    frame_sink: StdMutex<Option<FrameSink>>,
 }
 
 impl std::fmt::Debug for PtySession {
@@ -603,6 +662,7 @@ impl PtySession {
             shutdown_flag: AtomicBool::new(false),
             reader: StdMutex::new(None),
             reader_done: StdMutex::new(None),
+            frame_sink: StdMutex::new(None),
         });
         let (done_tx, done_rx) = mpsc::channel();
         let thread_session = Arc::clone(&session);
@@ -640,15 +700,37 @@ impl PtySession {
         Ok(session)
     }
 
+    /// Install a callback invoked with a fresh frame whenever a complete
+    /// output chunk advances the VT model.
+    pub fn set_frame_sink(&self, sink: FrameSink) {
+        *self
+            .frame_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
     fn handle_output(&self, bytes: &[u8]) {
-        let responses = {
+        let (responses, frame) = {
             let mut model = self
                 .model
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = model.output_seq();
             let responses = model.process(bytes);
-            self.output_seq.store(model.output_seq(), Ordering::SeqCst);
-            responses
+            let seq = model.output_seq();
+            self.output_seq.store(seq, Ordering::SeqCst);
+            let frame = if seq != previous {
+                Some(super::frame_from_snapshot(
+                    model.snapshot(),
+                    "pty",
+                    "vt100 parser over managed PTY byte stream",
+                    "vt",
+                    true,
+                ))
+            } else {
+                None
+            };
+            (responses, frame)
         };
         for response in responses {
             // Serialize with input writes; a query response failure is not
@@ -659,6 +741,15 @@ impl PtySession {
                 let _ = writer.write_all(&response);
                 let _ = writer.flush();
             }
+        }
+        if let Some(frame) = frame
+            && let Some(sink) = self
+                .frame_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            sink(frame);
         }
     }
 
@@ -679,6 +770,17 @@ impl PtySession {
 
     pub fn output_seq(&self) -> u64 {
         self.output_seq.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot the current VT screen as a unified frame.
+    pub fn frame(&self) -> Frame {
+        super::frame_from_snapshot(
+            self.snapshot(),
+            "pty",
+            "vt100 parser over managed PTY byte stream",
+            "vt",
+            true,
+        )
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
@@ -739,6 +841,9 @@ impl PtySession {
     pub fn write_bytes(&self, bytes: &[u8]) -> WriteReport {
         if self.closed.load(Ordering::SeqCst) {
             return WriteReport::failed(0, bytes.len(), "terminal is closed");
+        }
+        if self.is_exited() {
+            return WriteReport::failed(0, bytes.len(), "terminal process has exited");
         }
         let mut guard = self
             .writer
@@ -1021,5 +1126,41 @@ mod tests {
         assert_eq!(partial.status, "uncertain");
         assert!(partial.uncertain);
         assert_eq!(partial.to_json()["auto_retry"], json!(false));
+    }
+
+    #[test]
+    fn a2_incomplete_escape_and_utf8_fragments_do_not_advance_refresh() {
+        let mut model = TerminalModel::new(2, 10);
+        model.process(b"\x1b[");
+        assert_eq!(model.output_seq(), 0, "incomplete CSI must not refresh");
+        model.process(b"2J");
+        assert_eq!(model.output_seq(), 1);
+        model.process(&"中".as_bytes()[..2]);
+        assert_eq!(model.output_seq(), 1, "incomplete UTF-8 must not refresh");
+        model.process(&"中".as_bytes()[2..]);
+        assert_eq!(model.output_seq(), 2);
+        assert_eq!(model.snapshot().lines()[0], "中");
+    }
+
+    #[test]
+    fn u1_pty_snapshot_frame_preserves_wide_columns_and_trailing_blanks() {
+        let mut model = TerminalModel::new(2, 10);
+        model.process("中文ABC".as_bytes());
+        let frame = super::super::frame_from_snapshot(model.snapshot(), "pty", "test", "vt", true);
+        assert_eq!(frame.width, 10);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.lines[0], "中文ABC");
+        assert_eq!(frame.cells[0].text, "中");
+        assert!(frame.cells[1].continuation);
+        assert_eq!(frame.cells[2].text, "文");
+        assert!(frame.cells[3].continuation);
+        assert_eq!(frame.cells[4].text, "A");
+        assert_eq!(frame.raw_lines[0].chars().count(), 8);
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(frame.raw_lines[0].as_str()),
+            10
+        );
+        assert!(frame.cursor_available);
+        assert_eq!(frame.columns_source, "vt");
     }
 }

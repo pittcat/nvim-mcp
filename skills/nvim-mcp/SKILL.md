@@ -47,6 +47,33 @@ identification, the resource fallback and the read-only default.
 6. **Continue or hand off.** Point the user to the specific skill for the next
    step instead of doing unrelated reads here.
 
+## Discover UI automation capabilities
+
+Read `references/ui-automation.md` for the shared scenario, parameter, error
+recovery and compatibility contract. Before selecting an automation surface,
+call `debug_sandbox` `action: "plan"` (or inspect an existing experiment) and
+report `ui_backend`, `refresh_basis` and `capabilities.supports`. Route by
+task:
+
+- isolated plugin or config reproduction with batch input, waits, assertions
+  and frame comparisons → `nvim-plugin-dev`;
+- read-only diagnosis on the working instance, moving to a sandbox for
+  reproducible visible faults → `nvim-debug`;
+- configuration copy comparison with before/after evidence → `nvim-config-fix`;
+- `persistent` for normal UI/float geometry, `pty` for no-desktop terminal
+  checks, `kitty` for real rendered windows when a desktop is available.
+  Missing Kitty/desktop is an environment block, never a silent PTY fallback.
+
+The structured debug tools (`debug_sandbox`, `debug_reproduce_issue`,
+`debug_ui`) declare `outputSchema` and return `structuredContent` alongside the
+JSON text block; old text-only clients keep reading `content[0].text`.
+Discover screen resources (`nvim://sandbox/{id}/screen` and
+`nvim://sandbox/{id}/frames/{frame_id}`) and resource templates only for this
+session's active managed experiments. They are read-only, do not renew TTL
+and produce no input; fixed-frame resources are not subscribable. Treat
+authorization failures as JSON-RPC errors with stable `error_type` data and
+never bypass them with `exec_lua`.
+
 ## Resources and subscriptions
 
 For a bound connection, read `nvim-session://{connection_id}`,

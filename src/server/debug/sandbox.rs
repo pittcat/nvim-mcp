@@ -390,6 +390,15 @@ impl SandboxSpec {
                 serde_json::json!("native png"),
             ),
         };
+        let refresh_basis = match backend {
+            UiBackend::Temporary | UiBackend::Persistent => "flush",
+            UiBackend::Pty => "parsed_output",
+            UiBackend::Kitty => "observable_change",
+        };
+        let cursor = match backend {
+            UiBackend::Kitty => "kitty_get_text_cursor_when_available",
+            _ => "available",
+        };
         serde_json::json!({
             "mode": mode,
             "text_source": text_source,
@@ -398,12 +407,23 @@ impl SandboxSpec {
             "image": image,
             "rows": self.rows(),
             "cols": self.cols(),
+            "refresh_basis": refresh_basis,
+            "cursor": cursor,
             "supports": {
                 "temporary_screen": backend == UiBackend::Temporary,
                 "persistent_screen": backend == UiBackend::Persistent,
-                "screen_wait": !backend.is_terminal(),
-                "screen_diff": !backend.is_terminal(),
-                "screen_assert": !backend.is_terminal(),
+                "terminal_frames": backend.is_terminal(),
+                "screen_wait": true,
+                "screen_diff": true,
+                "screen_assert": true,
+                "screen_assert_float_geometry": !backend.is_terminal(),
+                "screen_assert_mode": !backend.is_terminal(),
+                "screen_assert_cursor": backend != UiBackend::Kitty,
+                "screen_assert_cursor_when_available": true,
+                "screen_regions": true,
+                "screen_pattern": true,
+                "screen_text_at": true,
+                "coordinate_text_literal_only": true,
                 "terminal_observe": backend == UiBackend::Pty || backend == UiBackend::Kitty,
                 "terminal_resize": backend == UiBackend::Pty || backend == UiBackend::Kitty,
                 "terminal_input": backend == UiBackend::Pty || backend == UiBackend::Kitty,
@@ -1553,6 +1573,7 @@ fn copy_to_private(
 
 impl Sandbox {
     /// Start an isolated Neovim and wait for its RPC handshake.
+    #[allow(clippy::result_large_err)]
     pub async fn create(
         id: &str,
         spec: &SandboxSpec,
@@ -1571,6 +1592,7 @@ impl Sandbox {
 
     /// Start from inputs that were already resolved and shown in a plan, so
     /// the digest and the launched paths cannot drift apart.
+    #[allow(clippy::result_large_err)]
     pub async fn create_resolved(
         id: &str,
         spec: &SandboxSpec,
@@ -1582,6 +1604,7 @@ impl Sandbox {
 
     /// Start an experiment whose frame references are bound to an explicit
     /// MCP session id.
+    #[allow(clippy::result_large_err)]
     pub async fn create_resolved_with_session(
         id: &str,
         spec: &SandboxSpec,
@@ -2012,6 +2035,10 @@ async fn launch(
         let session = PtySession::spawn(NVIM_BIN, &args, &envs, &work, spec.cols(), spec.rows())
             .map_err(|message| ("spawn", message))?;
         pid = session.pid();
+        let frame_ui = Arc::clone(ui);
+        session.set_frame_sink(Arc::new(move |frame| {
+            let _ = frame_ui.publish_external(frame, true);
+        }));
         pending.terminal = Some(Arc::new(TerminalHandle::pty(session)));
         pending.pid = Some(pid);
     } else if backend == UiBackend::Kitty {

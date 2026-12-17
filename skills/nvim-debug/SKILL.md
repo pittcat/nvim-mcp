@@ -185,3 +185,28 @@ from buffer text alone:
 4. For plugin/config faults use `debug_check_health` summary to distinguish
    missing installation, not-collected probes, partial failure and real
    errors; keep startup messages, provenance and duplicate counts.
+
+Read `references/ui-automation.md` for the shared parameter and recovery
+contract. For visible faults:
+
+- Use `region` (`row`, `col`, `width`, `height`, zero-based right-open) and
+  `text_at` for localized literal checks, and `pattern` for per-line regular
+  expressions inside the screen or region (`pattern` and `text` are mutually
+  exclusive; matching never crosses lines). Wide-character continuation cuts
+  return `region_boundary` / `wide_char_boundary`; never silently widen the
+  check.
+- On terminal backends (`pty`, `kitty`), assert only visible terminal
+  evidence. Float geometry, mode and an unavailable cursor return
+  `unsupported_capability`; a closed terminal while waiting for text absence
+  returns `source_lost`, not absence.
+- Read failure evidence from the same frame (`frame_id`, `backend`, `step`,
+  `position`, `expected`, `actual`, `elapsed_ms`, bounded `excerpt` up to 5
+  lines / 4 KiB). A timeout without any complete frame has
+  `has_evidence: false`. Keep the working instance read-only: verify
+  repeated or invasive UI faults in a sandbox instead of attaching a live UI
+  without explicit approval.
+- Distinguish business failures (`verdict` / step status with stable
+  `error_type`) from JSON-RPC protocol errors (invalid arguments, action-level
+  unsupported capability, authorization refusal). Screen resources are
+  read-only, session-isolated and do not renew TTL; subscribe only to
+  `.../screen` and re-read after each coalesced notification.

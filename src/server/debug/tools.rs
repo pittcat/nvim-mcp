@@ -49,11 +49,17 @@ pub const DEFAULT_TRACE_CAPACITY: usize = 500;
 pub const MAX_TRACE_CAPACITY: usize = 2_000;
 
 fn invalid(message: impl Into<String>) -> McpError {
-    McpError::invalid_request(message.into(), None)
+    McpError::invalid_request(
+        message.into(),
+        Some(json!({ "error_type": "invalid_request" })),
+    )
 }
 
 fn invalid_params(message: impl Into<String>) -> McpError {
-    McpError::invalid_params(message.into(), None)
+    McpError::invalid_params(
+        message.into(),
+        Some(json!({ "error_type": "invalid_params" })),
+    )
 }
 
 fn step_timeout(timeout_ms: Option<u64>) -> Duration {
@@ -1275,6 +1281,7 @@ impl NeovimMcpServer {
     #[tool(
         name = "debug_sandbox",
         description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs adds host data directories to the runtimepath in place (not read-only, isolation_not_guaranteed=true); network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration, and clean/minimal runs with seed_data_from or data_dirs, require confirm_trusted=true plus trust_digest equal to the recomputed plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). The working instance is not modified",
+        output_schema = crate::server::debug::structured_output_schema(),
         annotations(title = "Debug: sandbox", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -1660,7 +1667,7 @@ impl NeovimMcpServer {
                         "observation": observation,
                         "auto_retry": false,
                         "input_replayed": false,
-                        "source": "pty",
+                        "source": terminal.kind.as_str(),
                     }),
                     Vec::new(),
                     None,
@@ -2077,6 +2084,7 @@ impl NeovimMcpServer {
     #[tool(
         name = "debug_reproduce_issue",
         description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Steps include open/lua/command/trigger/wait/query/assert plus reload (controlled module/script reload), keys (nvim_input/normal!/insert), tests (separate-process plenary/mini/lua runner with the same scope/file/project_dir/case_id/line selection as debug_run_tests; non-passing test runs stop the replay) and screen (nvim_ui_attach main text grid). Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
+        output_schema = crate::server::debug::structured_output_schema(),
         annotations(title = "Debug: reproduce issue", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -2176,6 +2184,7 @@ impl NeovimMcpServer {
     #[tool(
         name = "debug_ui",
         description = "Runs configuration: request, attach, observe, wait, diff, assert, input and detach authorized live UI access to a working Neovim instance. Authorization requires an explicit target, permissions (observe and/or input), a finite TTL (default 300000 ms, no implicit renewal) and local confirmation in Neovim through the nvim-mcp.ui plugin; ambiguity, missing plugin, denial, timeout or forged confirmation fields are refused before attaching. Input requires explicit input permission, is never retried, and detach/revoke releases only this server's own UI while preserving the working process, buffers, window size and original UI",
+        output_schema = crate::server::debug::structured_output_schema(),
         annotations(title = "Debug: live UI", read_only_hint = false)
     )]
     #[instrument(skip_all)]

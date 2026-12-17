@@ -12,6 +12,91 @@
 //! character to the reconstructed line, so column positions remain explicit.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Validated zero-based right-open rectangle inside a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRegion {
+    pub row: usize,
+    pub col: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl FrameRegion {
+    pub fn to_json(self) -> Value {
+        serde_json::json!({
+            "row": self.row,
+            "col": self.col,
+            "width": self.width,
+            "height": self.height,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegionError {
+    InvalidDimensions(String),
+    OutOfBounds(String),
+    Boundary(String),
+}
+
+impl RegionError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RegionError::InvalidDimensions(_) => "invalid_region",
+            RegionError::OutOfBounds(_) => "region_out_of_bounds",
+            RegionError::Boundary(_) => "region_boundary",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            RegionError::InvalidDimensions(message)
+            | RegionError::OutOfBounds(message)
+            | RegionError::Boundary(message) => message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextAtError {
+    Boundary(String),
+    OutOfBounds(String),
+    Mismatch { actual: String, reason: String },
+}
+
+impl TextAtError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            TextAtError::Boundary(_) => "wide_char_boundary",
+            TextAtError::OutOfBounds(_) => "text_coordinate_out_of_bounds",
+            TextAtError::Mismatch { .. } => "text_at_mismatch",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            TextAtError::Boundary(message) | TextAtError::OutOfBounds(message) => message.clone(),
+            TextAtError::Mismatch { reason, .. } => reason.clone(),
+        }
+    }
+}
+
+/// Bounded excerpt of a frame (or region) used as failure evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameExcerpt {
+    pub lines: Vec<String>,
+    pub truncated: bool,
+    pub total_lines: usize,
+}
+
+impl FrameExcerpt {
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+}
 
 /// Maximum supported grid width (columns).
 pub const MAX_GRID_COLS: usize = 500;
@@ -21,6 +106,21 @@ pub const MAX_GRID_ROWS: usize = 200;
 pub const PRIMARY_GRID: i64 = 1;
 /// Upper bound for a single notification batch of events (guards allocation).
 pub const MAX_EVENTS_PER_NOTIFICATION: usize = 65_536;
+
+/// Truncate a string to at most `max_bytes` bytes on a UTF-8 boundary.
+pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut end = max_bytes.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
 
 /// One cell of the text grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +190,14 @@ pub struct Frame {
     pub mode: String,
     /// Grid cells row-major. Kept in memory for assertions; not serialized.
     pub cells: Vec<Cell>,
-    /// Source label, for example `observed` or `pty`.
+    /// Source label, for example `observed`, `pty` or `kitty`.
     pub source: String,
     /// Optional basic evidence about the attachment.
     pub basis: String,
+    /// False when the source cannot report a trusted cursor position.
+    pub cursor_available: bool,
+    /// How screen columns were derived: `grid`, `vt` or `text_grapheme_width`.
+    pub columns_source: String,
 }
 
 impl Frame {
@@ -137,6 +241,340 @@ impl Frame {
         !needle.is_empty() && self.lines.iter().any(|line| line.contains(needle))
     }
 
+    /// Validate a zero-based right-open region. Cutting the start or end of a
+    /// wide-character continuation cell is a boundary error, never a silent
+    /// expansion or truncation.
+    pub fn validate_region(
+        &self,
+        row: i64,
+        col: i64,
+        width: i64,
+        height: i64,
+    ) -> Result<FrameRegion, RegionError> {
+        if width <= 0 || height <= 0 {
+            return Err(RegionError::InvalidDimensions(format!(
+                "region width and height must be positive (got {width}x{height})"
+            )));
+        }
+        if row < 0 || col < 0 {
+            return Err(RegionError::OutOfBounds(format!(
+                "region row and col must be non-negative (got row {row}, col {col})"
+            )));
+        }
+        let row_u = usize::try_from(row)
+            .map_err(|_| RegionError::OutOfBounds(format!("region row {row} is out of range")))?;
+        let col_u = usize::try_from(col)
+            .map_err(|_| RegionError::OutOfBounds(format!("region col {col} is out of range")))?;
+        let width_u = usize::try_from(width).map_err(|_| {
+            RegionError::OutOfBounds(format!("region width {width} is out of range"))
+        })?;
+        let height_u = usize::try_from(height).map_err(|_| {
+            RegionError::OutOfBounds(format!("region height {height} is out of range"))
+        })?;
+        let end_row = row_u
+            .checked_add(height_u)
+            .ok_or_else(|| RegionError::OutOfBounds("region row range overflows".to_string()))?;
+        let end_col = col_u
+            .checked_add(width_u)
+            .ok_or_else(|| RegionError::OutOfBounds("region column range overflows".to_string()))?;
+        if end_row > usize::from(self.height) || end_col > usize::from(self.width) {
+            return Err(RegionError::OutOfBounds(format!(
+                "region ({row}+{height}, {col}+{width}) exceeds frame {}x{}",
+                self.width, self.height
+            )));
+        }
+        for current_row in row_u..end_row {
+            if let Some(cell) = self.cell_at(current_row, col_u)
+                && cell.continuation
+            {
+                return Err(RegionError::Boundary(format!(
+                    "region starts inside a wide-character continuation cell at row {current_row}, col {col_u}"
+                )));
+            }
+            if end_col < usize::from(self.width)
+                && let Some(cell) = self.cell_at(current_row, end_col)
+                && cell.continuation
+            {
+                return Err(RegionError::Boundary(format!(
+                    "region ends inside a wide-character continuation cell at row {current_row}, col {end_col}"
+                )));
+            }
+        }
+        Ok(FrameRegion {
+            row: row_u,
+            col: col_u,
+            width: width_u,
+            height: height_u,
+        })
+    }
+
+    /// Exact text rows of a region, preserving spaces inside the rectangle.
+    pub fn region_lines(&self, region: FrameRegion) -> Vec<String> {
+        let mut lines = Vec::with_capacity(region.height);
+        for row in region.row..region.row + region.height {
+            let mut line = String::new();
+            for col in region.col..region.col + region.width {
+                if let Some(cell) = self.cell_at(row, col)
+                    && !cell.continuation
+                {
+                    line.push_str(&cell.text);
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// Collect display columns starting at `col`, skipping continuation cells,
+    /// until the requested number of display columns is reached.
+    pub fn collect_columns(
+        &self,
+        row: usize,
+        start: usize,
+        columns: usize,
+    ) -> Result<String, RegionError> {
+        let mut text = String::new();
+        let mut col = start;
+        let end = start
+            .checked_add(columns)
+            .ok_or_else(|| RegionError::OutOfBounds("column range overflows".to_string()))?;
+        if end > usize::from(self.width) {
+            return Err(RegionError::OutOfBounds(format!(
+                "columns {start}..{end} exceed frame width {}",
+                self.width
+            )));
+        }
+        if let Some(cell) = self.cell_at(row, start)
+            && cell.continuation
+        {
+            return Err(RegionError::Boundary(format!(
+                "column {start} at row {row} is a wide-character continuation cell"
+            )));
+        }
+        while col < end {
+            let Some(cell) = self.cell_at(row, col) else {
+                break;
+            };
+            if cell.continuation {
+                return Err(RegionError::Boundary(format!(
+                    "columns {start}..{end} end inside a wide character at row {row}"
+                )));
+            }
+            text.push_str(&cell.text);
+            col += 1;
+            while col < usize::from(self.width)
+                && self.cell_at(row, col).is_some_and(|cell| cell.continuation)
+            {
+                col += 1;
+            }
+        }
+        Ok(text)
+    }
+
+    fn row_tail(&self, row: usize, start: usize) -> String {
+        let mut text = String::new();
+        if row >= usize::from(self.height) {
+            return text;
+        }
+        for col in start..usize::from(self.width) {
+            if let Some(cell) = self.cell_at(row, col)
+                && !cell.continuation
+            {
+                text.push_str(&cell.text);
+            }
+        }
+        text.trim_end_matches(' ').to_string()
+    }
+
+    /// Literal continuous-text match starting at a display column. Starting or
+    /// ending inside a wide-character continuation cell is a boundary error.
+    pub fn text_at(&self, row: usize, col: usize, expected: &str) -> Result<usize, TextAtError> {
+        if expected.is_empty() {
+            return Err(TextAtError::OutOfBounds(
+                "text_at must not be empty".to_string(),
+            ));
+        }
+        if row >= usize::from(self.height) || col >= usize::from(self.width) {
+            return Err(TextAtError::OutOfBounds(format!(
+                "text_at ({row}, {col}) is outside frame {}x{}",
+                self.width, self.height
+            )));
+        }
+        if let Some(cell) = self.cell_at(row, col)
+            && cell.continuation
+        {
+            return Err(TextAtError::Boundary(format!(
+                "text_at starts inside a wide-character continuation cell at row {row}, col {col}"
+            )));
+        }
+        let mut cursor = col;
+        for grapheme in expected.graphemes(true) {
+            if cursor >= usize::from(self.width) {
+                return Err(TextAtError::Mismatch {
+                    actual: self.row_tail(row, col),
+                    reason: format!(
+                        "row {row} ended before the expected text at display column {cursor}"
+                    ),
+                });
+            }
+            let Some(cell) = self.cell_at(row, cursor) else {
+                return Err(TextAtError::Mismatch {
+                    actual: self.row_tail(row, col),
+                    reason: format!("missing cell at row {row}, col {cursor}"),
+                });
+            };
+            if cell.continuation {
+                return Err(TextAtError::Boundary(format!(
+                    "expected text spans into a wide-character continuation cell at row {row}, col {cursor}"
+                )));
+            }
+            if cell.text != grapheme {
+                return Err(TextAtError::Mismatch {
+                    actual: self.row_tail(row, col),
+                    reason: format!(
+                        "expected {grapheme:?} at row {row}, col {cursor}, found {:?}",
+                        cell.text
+                    ),
+                });
+            }
+            cursor += 1;
+            while cursor < usize::from(self.width)
+                && self
+                    .cell_at(row, cursor)
+                    .is_some_and(|next| next.continuation)
+            {
+                cursor += 1;
+            }
+        }
+        Ok(cursor)
+    }
+
+    /// Bounded excerpt (max lines and bytes) preserving UTF-8 boundaries and
+    /// never including text outside a requested region.
+    pub fn excerpt(
+        &self,
+        region: Option<FrameRegion>,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> FrameExcerpt {
+        let source: Vec<String> = match region {
+            Some(region) => self.region_lines(region),
+            None => self.lines.clone(),
+        };
+        let total_lines = source.len();
+        let mut lines = Vec::new();
+        let mut used = 0usize;
+        let mut truncated = false;
+        for line in source {
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            let cost = line.len() + 1;
+            if used + cost > max_bytes {
+                let remaining = max_bytes.saturating_sub(used);
+                let clipped = truncate_utf8(&line, remaining);
+                truncated = true;
+                if !clipped.is_empty() && lines.len() < max_lines {
+                    lines.push(clipped);
+                }
+                break;
+            }
+            used += cost;
+            lines.push(line);
+        }
+        FrameExcerpt {
+            lines,
+            truncated,
+            total_lines,
+        }
+    }
+
+    /// Region-scoped page payload returned by a `screen` step. Keeps a fixed
+    /// frame reference and includes the validated range.
+    pub fn region_json(
+        &self,
+        region: FrameRegion,
+        cursor: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> Value {
+        let all_lines = self.region_lines(region);
+        let total = all_lines.len();
+        let start = cursor.min(total);
+        let max_lines = limit.unwrap_or(total.saturating_sub(start)).max(1);
+        let mut returned = Vec::new();
+        let mut used = 0usize;
+        let mut next = start;
+        let mut truncated_line = false;
+        while next < total && returned.len() < max_lines {
+            let line = &all_lines[next];
+            let cost = line.len() + 8;
+            if !returned.is_empty() && used + cost > max_bytes {
+                break;
+            }
+            if returned.is_empty() && cost > max_bytes {
+                returned.push(truncate_utf8(line, max_bytes.saturating_sub(32)));
+                truncated_line = true;
+                next += 1;
+                break;
+            }
+            returned.push(line.clone());
+            used += cost;
+            next += 1;
+        }
+        let next_cursor = (next < total).then_some(next);
+        let mut payload = serde_json::json!({
+            "frame_id": self.frame_id,
+            "seq": self.seq,
+            "generation": self.generation,
+            "source": self.source,
+            "basis": self.basis,
+            "backend": self.source,
+            "width": region.width,
+            "height": region.height,
+            "size": { "width": region.width, "height": region.height },
+            "frame_size": self.size_json(),
+            "row_count": region.height,
+            "range": region.to_json(),
+            "region": region.to_json(),
+            "lines": returned,
+            "cursor": if self.cursor_available {
+                serde_json::json!({ "row": self.cursor.row, "col": self.cursor.col })
+            } else {
+                Value::Null
+            },
+            "cursor_available": self.cursor_available,
+            "columns_source": self.columns_source,
+            "mode": self.mode,
+            "page": {
+                "cursor": start,
+                "limit": max_lines,
+                "returned": next - start,
+                "total": total,
+                "next_cursor": next_cursor,
+                "truncated_line": truncated_line,
+            },
+        });
+        if truncated_line {
+            payload["warnings"] = serde_json::json!([
+                "a single region line exceeded the text budget and was shortened on a character boundary"
+            ]);
+        }
+        payload
+    }
+
+    /// True when two frames show the same visible state. Used to avoid
+    /// publishing duplicate frames for repeated static reads.
+    pub fn content_eq(&self, other: &Frame) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.lines == other.lines
+            && self.raw_lines == other.raw_lines
+            && self.mode == other.mode
+            && (!self.cursor_available || !other.cursor_available || self.cursor == other.cursor)
+    }
+
     /// Size summary used in compact frame descriptions.
     pub fn size_json(&self) -> serde_json::Value {
         serde_json::json!({ "width": self.width, "height": self.height })
@@ -151,7 +589,13 @@ impl Frame {
             "source": self.source,
             "width": self.width,
             "height": self.height,
-            "cursor": { "row": self.cursor.row, "col": self.cursor.col },
+            "cursor": if self.cursor_available {
+                serde_json::json!({ "row": self.cursor.row, "col": self.cursor.col })
+            } else {
+                Value::Null
+            },
+            "cursor_available": self.cursor_available,
+            "columns_source": self.columns_source,
             "mode": self.mode,
             "lines": self.lines.iter().take(5).cloned().collect::<Vec<_>>(),
             "truncated_lines": self.lines.len().saturating_sub(5),
@@ -206,7 +650,13 @@ impl Frame {
             "height": self.height,
             "size": self.size_json(),
             "lines": returned,
-            "cursor": { "row": self.cursor.row, "col": self.cursor.col },
+            "cursor": if self.cursor_available {
+                serde_json::json!({ "row": self.cursor.row, "col": self.cursor.col })
+            } else {
+                Value::Null
+            },
+            "cursor_available": self.cursor_available,
+            "columns_source": self.columns_source,
             "mode": self.mode,
             "page": {
                 "cursor": start,
@@ -794,6 +1244,8 @@ impl UiProcessor {
             cells: self.cells.clone(),
             source: "observed".to_string(),
             basis: "nvim_ui_attach ext_linegrid grid_line notifications".to_string(),
+            cursor_available: true,
+            columns_source: "grid".to_string(),
         }
     }
 }
@@ -1223,5 +1675,147 @@ mod tests {
                 "case {case_index} must not recover without baseline"
             );
         }
+    }
+
+    fn frame_from_plain(lines: &[&str], width: u16, height: u16) -> Frame {
+        let mut cells = vec![Cell::blank(0); usize::from(width) * usize::from(height)];
+        for (row, line) in lines.iter().enumerate() {
+            let mut col = 0usize;
+            for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(*line, true) {
+                let cell_width = unicode_width::UnicodeWidthStr::width(grapheme);
+                if cell_width == 0 {
+                    continue;
+                }
+                if col + cell_width > usize::from(width) {
+                    break;
+                }
+                cells[row * usize::from(width) + col] = Cell::glyph(grapheme, 0);
+                for offset in 1..cell_width {
+                    cells[row * usize::from(width) + col + offset] = Cell::continuation(0);
+                }
+                col += cell_width;
+            }
+        }
+        let mut raw_lines = Vec::new();
+        let mut trimmed = Vec::new();
+        for row in 0..usize::from(height) {
+            let mut raw = String::new();
+            for col in 0..usize::from(width) {
+                let cell = &cells[row * usize::from(width) + col];
+                if !cell.continuation {
+                    raw.push_str(&cell.text);
+                }
+            }
+            trimmed.push(raw.trim_end_matches(' ').to_string());
+            raw_lines.push(raw);
+        }
+        Frame {
+            frame_id: "sess:exp:g1:f1".to_string(),
+            seq: 1,
+            generation: 1,
+            width,
+            height,
+            lines: trimmed,
+            raw_lines,
+            cursor: Cursor { row: 0, col: 0 },
+            mode: "normal".to_string(),
+            cells,
+            source: "observed".to_string(),
+            basis: "test".to_string(),
+            cursor_available: true,
+            columns_source: "grid".to_string(),
+        }
+    }
+
+    #[test]
+    fn b1_b2_region_reads_preserve_spaces_and_reject_boundaries() {
+        let frame = frame_from_plain(&["中文ABC  ", "  sentinel"], 12, 2);
+        let region = frame.validate_region(0, 0, 7, 1).unwrap();
+        assert_eq!(frame.region_lines(region), vec!["中文ABC"]);
+        let trailing = frame.validate_region(0, 0, 9, 1).unwrap();
+        assert_eq!(frame.region_lines(trailing), vec!["中文ABC  "]);
+        let bottom_right = frame.validate_region(1, 2, 8, 1).unwrap();
+        assert_eq!(frame.region_lines(bottom_right), vec!["sentinel"]);
+        // Right-open boundary exactly at the frame edge succeeds.
+        assert!(frame.validate_region(0, 0, 12, 2).is_ok());
+        assert_eq!(
+            frame.validate_region(0, 0, 0, 1).unwrap_err().code(),
+            "invalid_region"
+        );
+        assert_eq!(
+            frame.validate_region(0, 0, 1, 0).unwrap_err().code(),
+            "invalid_region"
+        );
+        assert_eq!(
+            frame.validate_region(0, -1, 1, 1).unwrap_err().code(),
+            "region_out_of_bounds"
+        );
+        assert_eq!(
+            frame.validate_region(0, 0, 13, 1).unwrap_err().code(),
+            "region_out_of_bounds"
+        );
+        assert_eq!(
+            frame.validate_region(0, 0, i64::MAX, 1).unwrap_err().code(),
+            "region_out_of_bounds"
+        );
+        // Starting or ending inside a wide-character continuation cell fails.
+        assert_eq!(
+            frame.validate_region(0, 1, 1, 1).unwrap_err().code(),
+            "region_boundary"
+        );
+        assert_eq!(
+            frame.validate_region(0, 0, 1, 1).unwrap_err().code(),
+            "region_boundary"
+        );
+        assert_eq!(
+            frame.validate_region(0, 2, 1, 1).unwrap_err().code(),
+            "region_boundary"
+        );
+    }
+
+    #[test]
+    fn b3_text_at_matches_literal_columns_and_rejects_continuations() {
+        let frame = frame_from_plain(&["中文ABC"], 8, 1);
+        assert!(frame.text_at(0, 0, "中文ABC").is_ok());
+        assert_eq!(frame.text_at(0, 4, "ABC").unwrap(), 7);
+        assert_eq!(frame.text_at(0, 0, "中").unwrap(), 2);
+        assert!(frame.text_at(0, 2, "文AB").is_ok());
+        assert!(matches!(
+            frame.text_at(0, 1, "文"),
+            Err(TextAtError::Boundary(_))
+        ));
+        match frame.text_at(0, 0, "中文AXC") {
+            Err(TextAtError::Mismatch { actual, .. }) => assert!(actual.starts_with("中文ABC")),
+            other => panic!("expected mismatch, got {other:?}"),
+        }
+        // Space preservation is literal.
+        let spaced = frame_from_plain(&["A  B"], 6, 1);
+        assert!(spaced.text_at(0, 0, "A  B").is_ok());
+        assert!(spaced.text_at(0, 0, "A B").is_err());
+    }
+
+    #[test]
+    fn b8_excerpt_is_bounded_utf8_safe_and_region_scoped() {
+        let long_line = "e\u{301}".repeat(500);
+        let frame = frame_from_plain(&[&long_line, &long_line, &long_line], 500, 3);
+        let excerpt = frame.excerpt(None, 5, 4096);
+        assert!(excerpt.truncated);
+        let text = excerpt.text();
+        assert!(text.len() <= 4096);
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+
+        let many: Vec<String> = (0..8).map(|i| format!("row-{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let frame = frame_from_plain(&refs, 8, 8);
+        let excerpt = frame.excerpt(None, 5, 4096);
+        assert_eq!(excerpt.lines.len(), 5);
+        assert!(excerpt.truncated);
+        assert_eq!(excerpt.total_lines, 8);
+
+        let sentinel_frame = frame_from_plain(&["visible", "SENTINEL"], 10, 2);
+        let region = sentinel_frame.validate_region(0, 0, 7, 1).unwrap();
+        let excerpt = sentinel_frame.excerpt(Some(region), 5, 4096);
+        assert!(!excerpt.text().contains("SENTINEL"));
+        assert!(excerpt.text().contains("visible"));
     }
 }

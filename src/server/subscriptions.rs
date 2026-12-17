@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +16,11 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::neovim::client::{NeovimClientTrait, NeovimEvent};
+use crate::neovim::ui::grid::Frame;
+use crate::neovim::ui::{HistoryError, UiRuntime};
 use crate::server::core::SharedNeovimClient;
+use crate::server::debug::sandbox::UiBackend;
+use crate::server::debug::terminal::TerminalHandle;
 
 const EVENTS_LUA: &str = include_str!("../neovim/lua/events.lua");
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
@@ -82,6 +88,116 @@ impl ResourceKind {
         }
         None
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxResourceKind {
+    Screen,
+    Frame(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxResourceUri {
+    pub experiment_id: String,
+    pub kind: SandboxResourceKind,
+}
+
+/// Percent-encode one URI path segment; unreserved characters stay verbatim.
+pub fn encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn sandbox_screen_uri(experiment_id: &str) -> String {
+    format!("nvim://sandbox/{}/screen", encode_segment(experiment_id))
+}
+
+#[allow(dead_code)]
+pub fn sandbox_frame_uri(experiment_id: &str, frame_id: &str) -> String {
+    format!(
+        "nvim://sandbox/{}/frames/{}",
+        encode_segment(experiment_id),
+        encode_segment(frame_id)
+    )
+}
+
+fn decode_segment(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("empty path segment".to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err("truncated percent escape".to_string());
+            }
+            let hi = (bytes[index + 1] as char).to_digit(16);
+            let lo = (bytes[index + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("invalid percent escape".to_string());
+            };
+            decoded.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let text = String::from_utf8(decoded).map_err(|_| "segment is not UTF-8".to_string())?;
+    if text.contains('%')
+        || text.contains('/')
+        || text.contains('\\')
+        || text.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("segment contains a forbidden character after one decode".to_string());
+    }
+    Ok(text)
+}
+
+/// Parse a sandbox screen/frame resource URI. Path segments are decoded
+/// exactly once; extra segments, malformed escapes and double-encoded
+/// segments are rejected.
+pub fn parse_sandbox_uri(uri: &str) -> Result<SandboxResourceUri, String> {
+    let Some(rest) = uri.strip_prefix("nvim://sandbox/") else {
+        return Err("not a sandbox resource URI".to_string());
+    };
+    if rest.is_empty()
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err("malformed sandbox resource URI".to_string());
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    let (id_segment, kind_segments) = match segments.as_slice() {
+        [id, kind] => (*id, vec![*kind]),
+        [id, frames, frame_id] => (*id, vec![*frames, *frame_id]),
+        _ => return Err("unexpected path segment count".to_string()),
+    };
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return Err("empty path segment".to_string());
+    }
+    let experiment_id = decode_segment(id_segment)?;
+    let kind = match kind_segments.as_slice() {
+        [screen] if *screen == "screen" => SandboxResourceKind::Screen,
+        [frames, frame_id] if *frames == "frames" => {
+            SandboxResourceKind::Frame(decode_segment(frame_id)?)
+        }
+        _ => return Err("unknown sandbox resource path".to_string()),
+    };
+    Ok(SandboxResourceUri {
+        experiment_id,
+        kind,
+    })
 }
 
 struct SubscriptionRecord {
@@ -300,6 +416,151 @@ async fn run_subscription_task(
     }
 }
 
+fn frame_signature(frame: &Frame) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&frame.width.to_be_bytes());
+    hasher.update(&frame.height.to_be_bytes());
+    hasher.update(frame.mode.as_bytes());
+    hasher.update(&[u8::from(frame.cursor_available)]);
+    if frame.cursor_available {
+        hasher.update(&frame.cursor.row.to_be_bytes());
+        hasher.update(&frame.cursor.col.to_be_bytes());
+    }
+    for line in &frame.lines {
+        hasher.update(&(line.len() as u64).to_be_bytes());
+        hasher.update(line.as_bytes());
+    }
+    for line in &frame.raw_lines {
+        hasher.update(&(line.len() as u64).to_be_bytes());
+        hasher.update(line.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn latest_ui_signature(ui: &UiRuntime) -> Result<String, HistoryError> {
+    ui.latest().map(|frame| frame_signature(frame.as_ref()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenWatchError {
+    Closed,
+    Unavailable,
+}
+
+async fn current_screen_signature(
+    ui: &UiRuntime,
+    terminal: Option<&Arc<TerminalHandle>>,
+    backend: UiBackend,
+    from_ui_only: bool,
+) -> Result<String, ScreenWatchError> {
+    if from_ui_only || terminal.is_none() || backend == UiBackend::Persistent {
+        return match latest_ui_signature(ui) {
+            Ok(signature) => Ok(signature),
+            Err(HistoryError::Closed) => Err(ScreenWatchError::Closed),
+            Err(_) => Err(ScreenWatchError::Unavailable),
+        };
+    }
+    let terminal = terminal.expect("checked above");
+    if backend == UiBackend::Pty
+        && let Ok(signature) = latest_ui_signature(ui)
+    {
+        return Ok(signature);
+    }
+    match terminal.frame_async(Duration::from_millis(400)).await {
+        Ok(frame) => Ok(frame_signature(&frame)),
+        Err(message) => {
+            if terminal.is_exited()
+                || message.to_ascii_lowercase().contains("closed")
+                || message.to_ascii_lowercase().contains("identity changed")
+            {
+                Err(ScreenWatchError::Closed)
+            } else {
+                Err(ScreenWatchError::Unavailable)
+            }
+        }
+    }
+}
+
+async fn run_sandbox_screen_task(
+    ui: Arc<UiRuntime>,
+    terminal: Option<Arc<TerminalHandle>>,
+    backend: UiBackend,
+    uri: String,
+    peer: Peer<RoleServer>,
+    mut cancel: watch::Receiver<bool>,
+    initial_signature: String,
+) {
+    let mut revision = ui.subscribe_revision();
+    let mut last_signature = initial_signature;
+    let mut latest_signature = last_signature.clone();
+    let sample_interval = if backend == UiBackend::Kitty {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(150)
+    };
+    let mut ticker = tokio::time::interval(sample_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    type NotifyFuture =
+        Pin<Box<dyn Future<Output = Result<(), rmcp::service::ServiceError>> + Send>>;
+    let mut in_flight: Option<NotifyFuture> = None;
+    loop {
+        if *cancel.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    break;
+                }
+            }
+            result = async {
+                match in_flight.as_mut() {
+                    Some(future) => future.await,
+                    None => std::future::pending().await,
+                }
+            }, if in_flight.is_some() => {
+                in_flight = None;
+                if result.is_err() {
+                    break;
+                }
+            }
+            changed = revision.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                match current_screen_signature(&ui, terminal.as_ref(), backend, true).await {
+                    Ok(signature) => latest_signature = signature,
+                    Err(ScreenWatchError::Closed) => break,
+                    Err(ScreenWatchError::Unavailable) => {}
+                }
+            }
+            _ = ticker.tick() => {
+                match current_screen_signature(&ui, terminal.as_ref(), backend, false).await {
+                    Ok(signature) => latest_signature = signature,
+                    Err(ScreenWatchError::Closed) => break,
+                    Err(ScreenWatchError::Unavailable) => {
+                        if terminal.as_ref().is_some_and(|terminal| terminal.is_exited()) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if in_flight.is_none() && latest_signature != last_signature {
+            last_signature = latest_signature.clone();
+            let peer = peer.clone();
+            let task_uri = uri.clone();
+            in_flight = Some(Box::pin(async move {
+                peer.notify_resource_updated(ResourceUpdatedNotificationParam { uri: task_uri })
+                    .await
+                    .map(|_| ())
+            }));
+        }
+    }
+}
+
 impl SubscriptionManager {
     pub fn new() -> Self {
         Self::default()
@@ -408,11 +669,94 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Subscribe to a sandbox screen resource. The watcher compares visible
+    /// content signatures so static screens produce no duplicate updates and
+    /// at most one update is in flight per subscription.
+    pub async fn subscribe_sandbox_screen(
+        &self,
+        uri: String,
+        context: RequestContext<RoleServer>,
+        ui: Arc<UiRuntime>,
+        terminal: Option<Arc<TerminalHandle>>,
+        backend: UiBackend,
+    ) -> Result<(), McpError> {
+        {
+            let entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if entries.contains_key(&uri) {
+                return Ok(());
+            }
+        }
+        let initial_signature = current_screen_signature(&ui, terminal.as_ref(), backend, false)
+            .await
+            .map_err(|_| {
+                McpError::resource_not_found(
+                    "sandbox_screen_unavailable",
+                    Some(json!({ "error_type": "source_lost" })),
+                )
+            })?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let peer = context.peer.clone();
+        let task_uri = uri.clone();
+        let task_ui = ui;
+        let task_terminal = terminal;
+        let handle = tokio::spawn(async move {
+            run_sandbox_screen_task(
+                task_ui,
+                task_terminal,
+                backend,
+                task_uri,
+                peer,
+                cancel_rx,
+                initial_signature,
+            )
+            .await;
+        });
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                uri.clone(),
+                SubscriptionRecord {
+                    connection_id: String::new(),
+                    generation: 0,
+                    kind: ResourceKind::Session,
+                    cancel: cancel_tx,
+                    force: Arc::new(Notify::new()),
+                    handle,
+                },
+            );
+        Ok(())
+    }
+
     pub async fn unsubscribe(
         &self,
         request: UnsubscribeRequestParams,
         connection: Option<(u64, SharedNeovimClient)>,
     ) -> Result<(), McpError> {
+        if parse_sandbox_uri(&request.uri).is_ok() {
+            let record = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request.uri);
+            if let Some(record) = record {
+                let _ = record.cancel.send(true);
+                let mut handle = record.handle;
+                if timeout(Duration::from_millis(500), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                }
+            }
+            return Ok(());
+        }
         let Some((kind, _)) = ResourceKind::parse_uri(&request.uri) else {
             return Ok(());
         };
@@ -513,5 +857,43 @@ impl SubscriptionManager {
                 record.force.notify_one();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_uri_segments_are_encoded_once_and_extra_paths_rejected() {
+        let frame_id = "sess:exp-0001:g1:f2";
+        let uri = sandbox_frame_uri("exp-0001", frame_id);
+        assert_eq!(
+            uri,
+            "nvim://sandbox/exp-0001/frames/sess%3Aexp-0001%3Ag1%3Af2"
+        );
+        let parsed = parse_sandbox_uri(&uri).unwrap();
+        assert_eq!(parsed.experiment_id, "exp-0001");
+        assert_eq!(
+            parsed.kind,
+            SandboxResourceKind::Frame(frame_id.to_string())
+        );
+        let screen = parse_sandbox_uri(&sandbox_screen_uri("exp-0001")).unwrap();
+        assert_eq!(screen.kind, SandboxResourceKind::Screen);
+
+        for bad in [
+            "nvim://sandbox/exp-0001/screen/extra",
+            "nvim://sandbox/exp-0001/frames/sess%3Aexp%253Ag1%253Af2",
+            "nvim://sandbox/exp-0001/frames/%2",
+            "nvim://sandbox/exp-0001/frames/%ZZ",
+            "nvim://sandbox//screen",
+            "nvim://sandbox/exp-0001/screen?x=1",
+            "nvim://sandbox/exp-0001/screen#frag",
+            "nvim://sandbox/exp-0001/frames/a%2Fb",
+            "nvim://sandbox/exp-0001/other",
+        ] {
+            assert!(parse_sandbox_uri(bad).is_err(), "accepted bad URI {bad}");
+        }
+        assert!(parse_sandbox_uri("nvim-session://abc").is_err());
     }
 }

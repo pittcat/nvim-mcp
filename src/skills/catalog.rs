@@ -14,6 +14,8 @@ pub struct Skill {
 
 const CONNECTION_SAFETY: &str = include_str!("../../skills/shared/connection-safety.md");
 const CONNECTION_SAFETY_PATH: &str = "references/connection-safety.md";
+const UI_AUTOMATION: &str = include_str!("../../skills/shared/ui-automation.md");
+const UI_AUTOMATION_PATH: &str = "references/ui-automation.md";
 
 pub const SKILLS: &[Skill] = &[
     Skill {
@@ -27,6 +29,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: UI_AUTOMATION_PATH,
+                contents: UI_AUTOMATION,
             },
         ],
     },
@@ -60,6 +66,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
+            SkillFile {
+                relative_path: UI_AUTOMATION_PATH,
+                contents: UI_AUTOMATION,
+            },
         ],
     },
     Skill {
@@ -71,8 +81,20 @@ pub const SKILLS: &[Skill] = &[
                 contents: include_str!("../../skills/nvim-plugin-dev/SKILL.md"),
             },
             SkillFile {
+                relative_path: "references/exploration.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/exploration.md"),
+            },
+            SkillFile {
+                relative_path: "references/ui-testing.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/ui-testing.md"),
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: UI_AUTOMATION_PATH,
+                contents: UI_AUTOMATION,
             },
         ],
     },
@@ -87,6 +109,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: UI_AUTOMATION_PATH,
+                contents: UI_AUTOMATION,
             },
         ],
     },

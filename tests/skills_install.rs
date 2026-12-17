@@ -97,6 +97,19 @@ fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
             source_root().join("shared").join("connection-safety.md"),
         ));
     }
+    if [
+        "nvim-mcp",
+        "nvim-debug",
+        "nvim-plugin-dev",
+        "nvim-config-fix",
+    ]
+    .contains(&skill)
+    {
+        files.push((
+            PathBuf::from("references/ui-automation.md"),
+            source_root().join("shared").join("ui-automation.md"),
+        ));
+    }
     files
 }
 
@@ -451,6 +464,29 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
         );
         if skill == "nvim-debug" {
             assert!(skill_dir.join("references").join("symptoms.md").is_file());
+        }
+        let ui_automation = skill_dir.join("references").join("ui-automation.md");
+        if [
+            "nvim-mcp",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-config-fix",
+        ]
+        .contains(&skill)
+        {
+            assert!(
+                ui_automation.is_file(),
+                "{skill} lacks standalone ui-automation reference"
+            );
+            assert!(
+                skill_md.contains("references/ui-automation.md"),
+                "{skill} does not reference ui-automation"
+            );
+        } else {
+            assert!(
+                !ui_automation.exists(),
+                "{skill} should not install ui-automation"
+            );
         }
         let entries: Vec<_> = fs::read_dir(&target)
             .unwrap()

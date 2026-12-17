@@ -134,6 +134,18 @@ async fn t089_schema_exposes_new_fields_and_actions_over_stdio()
     let tools = listed["result"]["tools"].as_array().unwrap();
     let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
     let sandbox = find("debug_sandbox");
+    assert!(
+        sandbox.get("outputSchema").is_some(),
+        "debug_sandbox must declare outputSchema"
+    );
+    for name in ["debug_reproduce_issue", "debug_ui"] {
+        if let Some(tool) = tools.iter().find(|tool| tool["name"] == name) {
+            assert!(
+                tool.get("outputSchema").is_some(),
+                "{name} must declare outputSchema"
+            );
+        }
+    }
     let sandbox_props = &sandbox["inputSchema"]["properties"];
     for field in [
         "ui_backend",
@@ -181,6 +193,70 @@ async fn t089_schema_exposes_new_fields_and_actions_over_stdio()
                 "debug_ui schema lacks {field}"
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn t089_capability_declarations_match_backend_semantics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let responses = exchange(&[
+        (
+            2,
+            serde_json::json!({
+                "name": "debug_sandbox",
+                "arguments": {"action": "plan", "mode": "clean", "ui_backend": "persistent"}
+            }),
+        ),
+        (
+            3,
+            serde_json::json!({
+                "name": "debug_sandbox",
+                "arguments": {"action": "plan", "mode": "clean", "ui_backend": "pty"}
+            }),
+        ),
+        (
+            4,
+            serde_json::json!({
+                "name": "debug_sandbox",
+                "arguments": {"action": "plan", "mode": "clean", "ui_backend": "kitty"}
+            }),
+        ),
+    ])
+    .await;
+    let expected = [
+        ("flush", false, true),
+        ("parsed_output", true, false),
+        ("observable_change", true, false),
+    ];
+    for (index, (basis, terminal, float_geometry)) in expected.into_iter().enumerate() {
+        let caps = &payload(&responses[index])["data"]["plan"]["capabilities"];
+        assert_eq!(caps["refresh_basis"], serde_json::json!(basis), "{caps}");
+        for field in [
+            "screen_wait",
+            "screen_diff",
+            "screen_assert",
+            "screen_regions",
+            "screen_pattern",
+            "screen_text_at",
+            "coordinate_text_literal_only",
+        ] {
+            assert_eq!(
+                caps["supports"][field],
+                serde_json::json!(true),
+                "backend {index} {field}: {caps}"
+            );
+        }
+        assert_eq!(
+            caps["supports"]["screen_assert_float_geometry"],
+            serde_json::json!(float_geometry),
+            "{caps}"
+        );
+        assert_eq!(
+            caps["supports"]["terminal_frames"],
+            serde_json::json!(terminal),
+            "{caps}"
+        );
     }
     Ok(())
 }

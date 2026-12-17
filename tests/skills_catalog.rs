@@ -124,6 +124,11 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                             .join("shared")
                             .join("connection-safety.md")
                             .is_file()
+                    } else if relative == "references/ui-automation.md" {
+                        source_root()
+                            .join("shared")
+                            .join("ui-automation.md")
+                            .is_file()
                     } else {
                         skill_dir.join(relative).is_file()
                     };
@@ -132,6 +137,50 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                 rest = &after[end.max(1)..];
             }
         }
+    }
+}
+
+#[test]
+fn ui_automation_reference_is_distributed_to_the_four_role_skills() {
+    let shared = fs::read_to_string(source_root().join("shared").join("ui-automation.md")).unwrap();
+    for needle in [
+        "refresh_basis",
+        "text_at",
+        "pattern",
+        "has_evidence",
+        "structuredContent",
+        "nvim://sandbox/",
+        "not subscribable",
+    ] {
+        assert!(
+            shared.contains(needle),
+            "shared ui-automation lacks: {needle}"
+        );
+    }
+    for name in [
+        "nvim-mcp",
+        "nvim-debug",
+        "nvim-plugin-dev",
+        "nvim-config-fix",
+    ] {
+        let contents = fs::read_to_string(source_root().join(name).join("SKILL.md")).unwrap();
+        assert!(
+            contents.contains("references/ui-automation.md"),
+            "{name} must reference the shared UI automation guide"
+        );
+    }
+    for name in [
+        "nvim-context",
+        "nvim-lsp-debug",
+        "nvim-performance",
+        "generate-safe-nvim-lua",
+        "rewrite-unsafe-nvim-lua",
+    ] {
+        let contents = fs::read_to_string(source_root().join(name).join("SKILL.md")).unwrap();
+        assert!(
+            !contents.contains("references/ui-automation.md"),
+            "{name} should not carry the UI automation guide"
+        );
     }
 }
 

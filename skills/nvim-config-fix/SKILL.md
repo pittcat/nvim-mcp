@@ -113,6 +113,20 @@ Read `references/connection-safety.md` first. The default is read-only.
 - The symptom does not reproduce in the sandbox: report the difference
   between sandbox and live environment (config copy, data directory,
   runtimepath order, startup timing); do not fabricate a fix.
+- A rendering/layout difference between copies: capture the same fixed frame
+  from each experiment (or read each experiment's own screen resource) and
+  use region/`text_at`/per-line `pattern` evidence to separate a rendering
+  problem from a configuration problem before proposing a change.
+
+Read `references/ui-automation.md` for shared backend, region, evidence and
+recovery rules. Reproduce the copy's visible behavior with batch steps
+(`screen_wait` instead of fixed delays, explicit `since`/`frame_id`
+baselines), compare before/after with `screen_diff` or `compare`, and cite the
+same-frame failure evidence (`frame_id`, `position`, `expected`, `actual`,
+bounded `excerpt`). Use structured `structuredContent` when present, keep old
+text parsing compatible, and read screen resources per experiment without
+renewing TTL or crossing sessions. Only submit the diff suggestion; never
+write the user's real configuration.
 
 ## Output
 

@@ -420,6 +420,28 @@ pub async fn run_probe(
     Ok((data, warnings))
 }
 
+/// Output schema shared by the debug tools that emit structured content.
+/// Every response is the fitted evidence envelope object; `data` is
+/// action-specific and documented by each tool description.
+pub fn structured_output_schema() -> std::sync::Arc<serde_json::Map<String, Value>> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "target": { "type": "object" },
+            "collected_at": { "type": "string" },
+            "data": { "type": "object" },
+            "warnings": {
+                "type": "array",
+                "items": { "type": "string" }
+            },
+            "page": { "type": ["object", "null"] }
+        },
+        "required": ["target", "collected_at", "data", "warnings", "page"],
+        "additionalProperties": true
+    });
+    std::sync::Arc::new(schema.as_object().cloned().unwrap_or_default())
+}
+
 /// Turn an envelope into the MCP tool result, enforcing the response size
 /// limit on every debug response.
 pub fn tool_result(envelope: Value) -> Result<CallToolResult, McpError> {

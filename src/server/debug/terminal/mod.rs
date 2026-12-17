@@ -13,12 +13,71 @@ pub mod pty;
 pub mod render;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::artifacts::{ArtifactError, ArtifactStore, ImageArtifact};
+use crate::neovim::ui::UiRuntime;
+use crate::neovim::ui::grid::{Cell, Cursor, Frame};
 use pty::{PtySession, TerminalShutdown, WriteReport};
 use render::{RenderReceipt, TerminalSnapshot, render_snapshot};
+
+/// Convert a terminal snapshot into the shared immutable frame model. Blank
+/// cells become spaces, continuation cells stay continuation cells, and the
+/// line view trims trailing blanks while `raw_lines` keeps the full width.
+pub fn frame_from_snapshot(
+    snapshot: TerminalSnapshot,
+    source: &str,
+    basis: &str,
+    columns_source: &str,
+    cursor_available: bool,
+) -> Frame {
+    let width = snapshot.cols.max(1);
+    let height = snapshot.rows.max(1);
+    let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
+    let mut lines = Vec::with_capacity(usize::from(height));
+    let mut raw_lines = Vec::with_capacity(usize::from(height));
+    for row in 0..height {
+        let mut raw = String::new();
+        for col in 0..width {
+            let cell = snapshot.cell(row, col);
+            let (text, continuation) = match cell {
+                Some(cell) if cell.continuation => (String::new(), true),
+                Some(cell) if cell.text.is_empty() => (" ".to_string(), false),
+                Some(cell) => (cell.text.clone(), false),
+                None => (" ".to_string(), false),
+            };
+            if continuation {
+                cells.push(Cell::continuation(0));
+            } else {
+                raw.push_str(&text);
+                cells.push(Cell::glyph(text, 0));
+            }
+        }
+        let trimmed = raw.trim_end_matches(' ').to_string();
+        lines.push(trimmed);
+        raw_lines.push(raw);
+    }
+    let cursor_known = cursor_available && snapshot.cursor.is_some();
+    let (row, col) = snapshot.cursor.unwrap_or((0, 0));
+    Frame {
+        frame_id: String::new(),
+        seq: 0,
+        generation: 0,
+        width,
+        height,
+        lines,
+        raw_lines,
+        cursor: Cursor { row, col },
+        mode: "normal".to_string(),
+        cells,
+        source: source.to_string(),
+        basis: basis.to_string(),
+        cursor_available: cursor_known,
+        columns_source: columns_source.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -108,6 +167,57 @@ impl TerminalHandle {
             TerminalInner::Pty(session) => Some(session.snapshot()),
             TerminalInner::Kitty(_) => None,
         }
+    }
+
+    pub fn is_kitty(&self) -> bool {
+        self.kind == TerminalKind::Kitty
+    }
+
+    /// Capture the current terminal screen as a unified frame (blocking).
+    pub fn frame(&self) -> Result<Frame, String> {
+        match &self.inner {
+            TerminalInner::Pty(session) => {
+                if session.is_closed() {
+                    return Err("terminal is closed".to_string());
+                }
+                Ok(session.frame())
+            }
+            TerminalInner::Kitty(session) => session.screen_frame(),
+        }
+    }
+
+    /// Capture the current terminal screen without blocking the async
+    /// executor. Kitty reads run in a blocking task with a bounded timeout.
+    pub async fn frame_async(&self, timeout: Duration) -> Result<Frame, String> {
+        match &self.inner {
+            TerminalInner::Pty(session) => {
+                if session.is_closed() {
+                    return Err("terminal is closed".to_string());
+                }
+                Ok(session.frame())
+            }
+            TerminalInner::Kitty(session) => session.screen_frame_async(timeout).await,
+        }
+    }
+
+    /// Capture and publish the current frame into the shared history. When
+    /// `force` is false an identical frame reuses the existing reference.
+    pub async fn sync_frame(
+        &self,
+        ui: &Arc<UiRuntime>,
+        force: bool,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, String> {
+        if self.is_exited() {
+            ui.mark_source_lost("managed terminal window or process is gone");
+            return Err("managed terminal window or process is gone".to_string());
+        }
+        let frame = self.frame_async(timeout).await?;
+        let (published, changed) = ui
+            .publish_external(frame, force)
+            .map_err(|error| error.message())?;
+        let _ = changed;
+        Ok(published)
     }
 
     pub fn observation(&self) -> Result<Value, String> {

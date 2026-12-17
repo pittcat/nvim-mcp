@@ -256,3 +256,27 @@ frames rather than a fixed delay:
 4. Use `debug_check_health` summary to locate plugin loading, messages and
    real report errors; missing lazy.nvim or deferred loading is not reported
    as a load failure.
+
+Read `references/ui-automation.md` for the shared scenario and recovery
+contract. When driving the UI:
+
+- Choose the backend from the task and capability declaration: `persistent`
+  for grid/floating windows, `pty` for no-desktop terminal behavior, `kitty`
+  only when real window rendering is required and available. A missing Kitty
+  or desktop is reported as blocked; do not substitute PTY and claim native
+  rendering passed.
+- Prefer one `run` with ordered `keys`, `screen_wait`, `screen_diff` and
+  `screen_assert` steps; stop at the first failure (`failed_index`) and never
+  replace conditional waits with fixed sleeps. Use `step:N` references for
+  frames produced earlier in the same run; forward, non-frame and cross-batch
+  references are rejected.
+- Verify wide characters, combining marks, emoji and Nerd Font icons with
+  `region` reads and literal `text_at` at preset display columns, and dynamic
+  text with per-line `pattern` waits/assertions. Keep the legacy single-cell
+  `line`/`col` semantics intact.
+- Read structured results from `structuredContent` (same object as the JSON
+  text block) when available; old clients keep parsing text. Subscribe to
+  `nvim://sandbox/{id}/screen` on demand, re-read after each coalesced
+  notification, keep a fixed failed frame via its `frames/{frame_id}` URI, and
+  unsubscribe/cleanup experiments after the verification. Fixed frames are not
+  subscribable.

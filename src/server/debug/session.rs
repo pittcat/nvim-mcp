@@ -20,7 +20,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::artifacts::ArtifactStore;
 use super::bisect::BisectJob;
 use super::live::LiveGrant;
-use super::sandbox::{CleanupReport, Sandbox, SandboxSpec};
+use super::sandbox::{CleanupReport, Sandbox, SandboxSpec, UiBackend};
 use super::snapshot::Snapshot;
 use super::terminal::TerminalHandle;
 use crate::neovim::ui::UiRuntime;
@@ -430,6 +430,63 @@ impl DebugSession {
         self.sandboxes
             .get(experiment_id)
             .map(|entry| Arc::clone(entry.value()))
+    }
+
+    /// Return an active sandbox whose backend exposes screen resources.
+    /// Temporary experiments and closed/expired records are excluded.
+    pub fn managed_sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
+        let handle = self.sandbox(experiment_id)?;
+        if !matches!(
+            handle.spec.ui_backend(),
+            UiBackend::Persistent | UiBackend::Pty | UiBackend::Kitty
+        ) {
+            return None;
+        }
+        let alive = match handle.inner.try_lock() {
+            Ok(inner) => {
+                inner.sandbox.is_some()
+                    && matches!(
+                        inner.status,
+                        SandboxStatus::Starting | SandboxStatus::Ready | SandboxStatus::Running
+                    )
+            }
+            // A running tool call holds the lock; the sandbox is still alive.
+            Err(_) => true,
+        };
+        alive.then_some(handle)
+    }
+
+    /// Describe active managed experiments for resource listing/templates.
+    pub fn managed_sandbox_ids(&self) -> Vec<(String, UiBackend)> {
+        let mut ids: Vec<(String, UiBackend)> = self
+            .sandboxes
+            .iter()
+            .filter_map(|entry| {
+                let handle = entry.value();
+                let backend = handle.spec.ui_backend();
+                if !matches!(
+                    backend,
+                    UiBackend::Persistent | UiBackend::Pty | UiBackend::Kitty
+                ) {
+                    return None;
+                }
+                let alive = match handle.inner.try_lock() {
+                    Ok(inner) => {
+                        inner.sandbox.is_some()
+                            && matches!(
+                                inner.status,
+                                SandboxStatus::Starting
+                                    | SandboxStatus::Ready
+                                    | SandboxStatus::Running
+                            )
+                    }
+                    Err(_) => true,
+                };
+                alive.then(|| (handle.id.clone(), backend))
+            })
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        ids
     }
 
     pub fn remove_sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
