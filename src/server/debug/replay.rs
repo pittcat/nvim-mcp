@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::sandbox::{ResolvedInput, Sandbox, SandboxError, SandboxSpec, UiBackend, resolve};
-use super::tests::{TestRunner, run_tests};
+use super::tests::{TestRunRequest, TestRunner, TestScope, run_tests};
 use super::{
     LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_OBSERVE, LUA_RELOAD,
     LUA_RUNTIME, bound_records, now_rfc3339, page_size,
@@ -121,7 +121,16 @@ pub enum Step {
     Tests {
         #[serde(default)]
         runner: TestRunner,
-        file: String,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        scope: Option<TestScope>,
+        #[serde(default)]
+        project_dir: Option<String>,
+        #[serde(default)]
+        case_id: Option<String>,
+        #[serde(default)]
+        line: Option<usize>,
         #[serde(default)]
         timeout_ms: Option<u64>,
         #[serde(default)]
@@ -2477,51 +2486,78 @@ async fn execute_step(
         Step::Tests {
             runner,
             file,
+            scope,
+            project_dir,
+            case_id,
+            line,
             timeout_ms: tests_timeout_ms,
             cursor,
             limit,
-        } => match run_tests(sandbox, *runner, file, *tests_timeout_ms).await {
-            Ok(report) => {
-                let records = report.failure_records();
-                let cursor = cursor.unwrap_or(0);
-                let limit = page_size(*limit);
-                let page = bound_records(&records, cursor, limit);
-                let mut data = report.summary_json();
-                if let Some(object) = data.as_object_mut() {
-                    object.insert("failures".to_string(), Value::Array(page.records.clone()));
-                    object.insert(
-                        "page".to_string(),
-                        page.page_info(cursor, limit, records.len()),
-                    );
+        } => {
+            let request = TestRunRequest {
+                runner: *runner,
+                file: file.clone(),
+                scope: scope.unwrap_or_default(),
+                project_dir: project_dir.clone(),
+                case_id: case_id.clone(),
+                line: *line,
+                timeout_ms: *tests_timeout_ms,
+            };
+            match run_tests(sandbox, &request).await {
+                Ok(report) => {
+                    let records = report.failure_records();
+                    let cursor = cursor.unwrap_or(0);
+                    let limit = page_size(*limit);
+                    let page = bound_records(&records, cursor, limit);
+                    let mut data = report.summary_json();
+                    if let Some(object) = data.as_object_mut() {
+                        object.insert("failures".to_string(), Value::Array(page.records.clone()));
+                        object.insert(
+                            "page".to_string(),
+                            page.page_info(cursor, limit, records.len()),
+                        );
+                    }
+                    outcome.result = Some(data.clone());
+                    let status = report.status();
+                    if report.timed_out {
+                        Err((
+                            StepStatus::Timeout,
+                            format!(
+                                "test run timed out after {} ms; completed cases were kept in result",
+                                report.timeout_ms
+                            ),
+                        ))
+                    } else if status == "error" || !report.parsed {
+                        Err((
+                            StepStatus::Error,
+                            format!(
+                                "test run ended with status {status}: {}; see result for details",
+                                report.reason
+                            ),
+                        ))
+                    } else if status == "failed" {
+                        Err((
+                            StepStatus::Failed,
+                            format!(
+                                "tests failed: {} failed, {} errors; see result.failures",
+                                report.counts.fail, report.counts.error
+                            ),
+                        ))
+                    } else if status != "passed" {
+                        Err((
+                            StepStatus::Failed,
+                            format!(
+                                "test run did not pass (status {status}, reason {}); {} pass, {} skip",
+                                report.reason, report.counts.pass, report.counts.skip
+                            ),
+                        ))
+                    } else {
+                        Ok(Value::Null)
+                    }
                 }
-                outcome.result = Some(data.clone());
-                if report.timed_out {
-                    Err((
-                        StepStatus::Timeout,
-                        format!(
-                            "test run timed out after {} ms; completed cases were kept in result",
-                            report.timeout_ms
-                        ),
-                    ))
-                } else if !report.parsed {
-                    Err((
-                        StepStatus::Error,
-                        "test output could not be parsed; raw output is in result".to_string(),
-                    ))
-                } else if report.status() == "failed" {
-                    Err((
-                        StepStatus::Failed,
-                        format!(
-                            "tests failed: {} failed, {} errors; see result.failures",
-                            report.counts.fail, report.counts.error
-                        ),
-                    ))
-                } else {
-                    Ok(Value::Null)
-                }
+                Err(error) => Err((StepStatus::Error, error.message())),
             }
-            Err(error) => Err((StepStatus::Error, error.message())),
-        },
+        }
         Step::Screen {
             width,
             height,

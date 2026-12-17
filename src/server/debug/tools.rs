@@ -361,7 +361,19 @@ pub struct RunTestsRequest {
     #[serde(default)]
     pub runner: super::tests::TestRunner,
     /// Test file inside the experiment's private working directory or a plugin directory
-    pub file: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Selection scope: default/file, suite, case or at_location
+    #[serde(default)]
+    pub scope: Option<super::tests::TestScope>,
+    /// Project root for scope suite (inside the private or declared plugin dirs)
+    pub project_dir: Option<String>,
+    /// Exact case id for scope case
+    pub case_id: Option<String>,
+    /// 1-based location line for scope at_location
+    pub line: Option<usize>,
+    /// Stored run id for read-only failure pagination (no test execution)
+    pub run_id: Option<String>,
     /// Test budget in milliseconds (default 120000, maximum 600000)
     pub timeout_ms: Option<u64>,
     /// Position in the failure list; use `page.next_cursor`
@@ -1934,7 +1946,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_run_tests",
-        description = "Runs configuration: run a plenary/busted, mini.test or bare Lua test file in a separate nvim --headless child process using the experiment's XDG environment and runtimepath. Returns structured counts, failed case names with output snippets, the exit code and a report path; budget defaults to 120000 ms (maximum 600000 ms), output is paged with page.cursor/returned/total/next_cursor, and a missing runner is reported as runner_missing rather than zero passing",
+        description = "Runs configuration: run a plenary/busted, mini.test or bare Lua test file in a separate nvim --headless child process using the experiment's XDG environment and runtimepath. Selection scope defaults to file; explicit runner mini also supports suite (project_dir, tests/**/test_*.lua), case (file + case_id) and at_location (file + 1-based line). Returns counts (pass/fail/error/skip), status, complete, reason, incomplete_reasons, skips, notes, cases, failed names with snippets, exit code, report_path and run_id; budget defaults to 120000 ms (maximum 600000 ms); output is paged with page.cursor/returned/total/next_cursor; pass run_id with cursor/limit for read-only pagination without rerunning (never combined with execution selectors); a missing runner is runner_missing, an untrusted mini.test stand-in is runner_invalid, and zero cases/all skipped are not reported as passing",
         annotations(title = "Debug: run tests", read_only_hint = false)
     )]
     #[instrument(skip_all)]
@@ -1944,6 +1956,11 @@ impl NeovimMcpServer {
             experiment_id,
             runner,
             file,
+            scope,
+            project_dir,
+            case_id,
+            line,
+            run_id,
             timeout_ms,
             cursor,
             limit,
@@ -1959,11 +1976,63 @@ impl NeovimMcpServer {
         if inner.sandbox.is_none() {
             return Err(invalid(format!("experiment {experiment_id} is closed")));
         }
+        if let Some(run_id) = run_id {
+            // Read-only continuation: only the stored report is read. Any
+            // execution selector mixed with run_id is rejected.
+            if file.is_some()
+                || scope.is_some()
+                || project_dir.is_some()
+                || case_id.is_some()
+                || line.is_some()
+                || runner != super::tests::TestRunner::Auto
+            {
+                return Err(invalid_params(
+                    "run_id is a read-only continuation selector and cannot be combined with runner, file, scope, project_dir, case_id or line",
+                ));
+            }
+            let sandbox = inner.sandbox.as_ref().expect("checked above");
+            let target = sandbox.target_value();
+            let (mut summary, records) = match super::tests::read_run_report(sandbox, &run_id) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(McpError::invalid_request(
+                        error.message(),
+                        Some(json!({
+                            "error_type": error.kind(),
+                            "experiment_id": experiment_id,
+                            "run_id": run_id,
+                        })),
+                    ));
+                }
+            };
+            if let Some(object) = summary.as_object_mut() {
+                object.insert("read_only".to_string(), json!(true));
+            }
+            handle.touch(self.debug_session.now_ms());
+            return tool_result(super::paged_envelope(
+                target,
+                "failures",
+                &records,
+                cursor.unwrap_or(0),
+                limit.unwrap_or(super::DEFAULT_PAGE_SIZE),
+                Vec::new(),
+                summary,
+            ));
+        }
         inner.status = SandboxStatus::Running;
+        let request = super::tests::TestRunRequest {
+            runner,
+            file,
+            scope: scope.unwrap_or_default(),
+            project_dir,
+            case_id,
+            line,
+            timeout_ms,
+        };
         let (target, result) = {
             let sandbox = inner.sandbox.as_ref().expect("checked above");
             let target = sandbox.target_value();
-            let result = super::tests::run_tests(sandbox, runner, &file, timeout_ms).await;
+            let result = super::tests::run_tests(sandbox, &request).await;
             (target, result)
         };
         handle.touch(self.debug_session.now_ms());
@@ -1992,6 +2061,7 @@ impl NeovimMcpServer {
         if !report.parsed {
             warnings.push("test output could not be parsed; raw tails are included".to_string());
         }
+        warnings.extend(report.warnings.clone());
         let extra = report.summary_json();
         tool_result(super::paged_envelope(
             target,
@@ -2006,7 +2076,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_reproduce_issue",
-        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Steps include open/lua/command/trigger/wait/query/assert plus reload (controlled module/script reload), keys (nvim_input/normal!/insert), tests (separate-process plenary/mini/lua runner) and screen (nvim_ui_attach main text grid). Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
+        description = "Runs configuration: replay fixed steps in an experiment, compare the configuration before and after, and report step numbers, messages, snapshot differences and failure reasons. Steps include open/lua/command/trigger/wait/query/assert plus reload (controlled module/script reload), keys (nvim_input/normal!/insert), tests (separate-process plenary/mini/lua runner with the same scope/file/project_dir/case_id/line selection as debug_run_tests; non-passing test runs stop the replay) and screen (nvim_ui_attach main text grid). Lua and Ex steps execute arbitrary code with your user permissions and side effects inside the isolated instance; only use trusted steps. The working instance is not modified",
         annotations(title = "Debug: reproduce issue", read_only_hint = false)
     )]
     #[instrument(skip_all)]

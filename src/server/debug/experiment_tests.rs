@@ -3411,7 +3411,11 @@ async fn test_debug_run_tests_plenary_mini_and_step_tests() -> TestResult {
     assert_eq!(mini["data"]["counts"]["fail"], json!(1), "{mini}");
     assert_eq!(mini["data"]["status"], json!("failed"), "{mini}");
     let failures = array(&mini["data"]["failures"]);
-    assert_eq!(failures[0]["name"], json!("fails"), "{mini}");
+    assert_eq!(
+        failures[0]["name"],
+        json!("test_real_mini.lua | fails"),
+        "{mini}"
+    );
     let output = failures[0]["output"].as_str().unwrap();
     assert!(
         output.contains("Left:  1") && output.contains("Right: 2"),
@@ -5182,5 +5186,802 @@ async fn test_u1_real_upstream_mini_test_native_collection_failure_and_child() -
     assert!(!stub.contains("MiniTest.new_child_neovim"));
     let upstream = std::fs::read_to_string(std::path::Path::new(&plugin).join("UPSTREAM.md"))?;
     assert!(upstream.contains("40384662369322a4f7dfa9323f91e8b0b17b33f0"));
+    Ok(())
+}
+
+// =============================================================================
+// U2: mini execution, selection and event protocol (M06-M17, P01-P25)
+// =============================================================================
+
+fn u2_project() -> std::result::Result<(tempfile::TempDir, String), Box<dyn std::error::Error>> {
+    let project = token_dir("u2-mini-project");
+    let root = project.path();
+    let tests = root.join("tests");
+    std::fs::create_dir_all(tests.join("nested"))?;
+    std::fs::write(
+        tests.join("test_behavior.lua"),
+        r#"local T = MiniTest.new_set()
+local Left = MiniTest.new_set()
+local Right = MiniTest.new_set()
+Left['leaf'] = function() MiniTest.expect.equality(1, 1) end
+Right['leaf'] = function() MiniTest.expect.equality(2, 2) end
+T['left'] = Left
+T['right'] = Right
+local pre_once_count = 0
+local once = MiniTest.new_set({ hooks = { pre_once = function() pre_once_count = pre_once_count + 1 end } })
+once['first sees once'] = function() MiniTest.expect.equality(pre_once_count, 1) end
+once['second sees once'] = function() MiniTest.expect.equality(pre_once_count, 1) end
+T['once hooks'] = once
+local state = 7
+local reset = MiniTest.new_set({ hooks = { pre_case = function() state = 0 end } })
+reset['first changes'] = function() state = 99; MiniTest.expect.equality(state, 99) end
+reset['second sees reset'] = function() MiniTest.expect.equality(state, 0) end
+T['pre_case'] = reset
+local opened = true
+local cleanup = MiniTest.new_set({ hooks = { post_case = function() opened = false end } })
+cleanup['first fails'] = function() opened = true; error('first fails') end
+cleanup['second is clean'] = function() MiniTest.expect.equality(opened, false) end
+T['post_case'] = cleanup
+local once_post = MiniTest.new_set({ hooks = { post_once = function()
+  local file = io.open('m11_post_once.txt', 'a')
+  if file then file:write('x'); file:close() end
+end } })
+once_post['a'] = function() MiniTest.expect.equality(1, 1) end
+once_post['b'] = function() MiniTest.expect.equality(2, 2) end
+T['post_once'] = once_post
+local skipping = MiniTest.new_set()
+skipping['skip body'] = function()
+  MiniTest.skip('skip reason body')
+  local file = io.open('m12_after_skip.txt', 'w')
+  if file then file:write('ran'); file:close() end
+end
+T['skip body'] = skipping
+local hook_skip = MiniTest.new_set({ hooks = { pre_case = function() MiniTest.skip('skip reason hook') end } })
+hook_skip['body'] = function()
+  local file = io.open('m13_body.txt', 'w')
+  if file then file:write('ran'); file:close() end
+end
+T['hook skip'] = hook_skip
+T['ordinary note'] = function()
+  MiniTest.add_note('Skip test')
+  MiniTest.expect.equality(1, 1)
+end
+T['async wait'] = function()
+  local done, value = false, nil
+  vim.schedule(function() value = 41; done = true end)
+  MiniTest.expect.equality(vim.wait(2000, function() return done end, 10), true)
+  MiniTest.expect.equality(value + 1, 42)
+end
+local attempts = {}
+local retrying = MiniTest.new_set({ parametrize = { { 'x' } }, n_retry = 2 })
+retrying['retry'] = function(key)
+  attempts[key] = (attempts[key] or 0) + 1
+  if attempts[key] == 1 then error('first attempt') end
+  MiniTest.expect.equality(attempts[key], 2)
+end
+T['retry'] = retrying
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_params.lua"),
+        r#"local T = MiniTest.new_set()
+local P1 = MiniTest.new_set({ parametrize = { { 1 }, { 2 } } })
+P1['second fails'] = function(value)
+  if value == 2 then error('param 2 failed') end
+end
+T['params'] = P1
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_dup.lua"),
+        r#"local T = MiniTest.new_set()
+local P = MiniTest.new_set({ parametrize = { { 1 }, { 1 } } })
+P['same'] = function() end
+T['group'] = P
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_location.lua"),
+        r#"local T = MiniTest.new_set()
+T['loc pass'] = function()
+  local value = 7
+  MiniTest.expect.equality(value, 7)
+end
+
+local P = MiniTest.new_set({ parametrize = { { 1 }, { 2 } } })
+P['loc params'] = function(value)
+  MiniTest.expect.equality(value, value)
+end
+T['params'] = P
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_mixed.lua"),
+        r#"local T = MiniTest.new_set()
+T['one pass'] = function() MiniTest.expect.equality(1, 1) end
+T['two fail'] = function() MiniTest.expect.equality(1, 2) end
+T['three skip'] = function() MiniTest.skip('not now') end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_all_skip.lua"),
+        r#"local T = MiniTest.new_set()
+T['skips'] = function() MiniTest.skip('all skipped') end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_noise.lua"),
+        r#"local T = MiniTest.new_set()
+T['noisy fail'] = function()
+  print('\27[1mSuccess: 1\27[0m')
+  print('{"pass":1,"fail":0}')
+  error('real failure wins')
+end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_names.lua"),
+        "local T = MiniTest.new_set()\nT['用例\"引号\"\\n换行'] = function() error('名称失败') end\nreturn T\n",
+    )?;
+    std::fs::write(
+        tests.join("test_conflict.lua"),
+        r#"local real_cmd = vim.cmd
+vim.cmd = function(...)
+  local args = { ... }
+  local first = tostring(args[1] or '')
+  if first:find('cquit 1', 1, true) then return real_cmd('qa!') end
+  return real_cmd(...)
+end
+local T = MiniTest.new_set()
+T['fails with zero exit'] = function() error('conflict fail') end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_three_fails.lua"),
+        r#"local T = MiniTest.new_set()
+local function fail(name)
+  local file = io.open('p24_count.txt', 'a')
+  if file then file:write('x\n'); file:close() end
+  error(name)
+end
+T['fail one'] = function() fail('one') end
+T['fail two'] = function() fail('two') end
+T['fail three'] = function() fail('three') end
+return T
+"#,
+    )?;
+    std::fs::write(tests.join("test_load_error.lua"), "error('u2 load boom')\n")?;
+    std::fs::write(tests.join("helper.lua"), "return { helper = true }\n")?;
+    std::fs::write(
+        tests.join("test_one.lua"),
+        "local T = MiniTest.new_set()\nT['one'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+    std::fs::write(
+        tests.join("nested/test_two.lua"),
+        "local T = MiniTest.new_set()\nT['two'] = function() MiniTest.expect.equality(2, 2) end\nreturn T\n",
+    )?;
+    let project_path = root.display().to_string();
+    Ok((project, project_path))
+}
+
+#[tokio::test]
+async fn test_u2_mini_events_hooks_and_selection() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let (project, project_path) = u2_project()?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream"), project_path],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // M06-M15, M16: hook behavior, skips, notes, async wait and retries.
+    let behavior = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_behavior.lua" }),
+    )
+    .await?;
+    let data = &behavior["data"];
+    assert_eq!(data["runner"], json!("mini"), "{behavior}");
+    assert_eq!(data["complete"], json!(true), "{behavior}");
+    assert_eq!(data["counts"]["fail"], json!(1), "{behavior}");
+    assert_eq!(data["counts"]["skip"], json!(2), "{behavior}");
+    assert_eq!(data["counts"]["pass"], json!(12), "{behavior}");
+    let cases = array(&data["cases"]);
+    assert_eq!(cases.len(), 15, "{behavior}");
+    let ids: std::collections::HashSet<_> = cases
+        .iter()
+        .filter_map(|case| case["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        cases.len(),
+        "case ids must be unique: {behavior}"
+    );
+    for needle in ["left | leaf", "right | leaf", "ordinary note", "retry"] {
+        assert!(
+            cases
+                .iter()
+                .any(|case| case["id"].as_str().is_some_and(|id| id.contains(needle))),
+            "missing case {needle}: {behavior}"
+        );
+    }
+    let failures = array(&data["failures"]);
+    assert_eq!(failures.len(), 1, "{behavior}");
+    assert!(
+        failures[0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("first fails")
+    );
+    let skips = array(&data["skips"]);
+    let reasons: Vec<&str> = skips
+        .iter()
+        .filter_map(|skip| skip["reason"].as_str())
+        .collect();
+    assert!(reasons.contains(&"skip reason body"), "{behavior}");
+    assert!(reasons.contains(&"skip reason hook"), "{behavior}");
+    let notes = array(&data["notes"]);
+    assert!(
+        notes.iter().any(|note| note["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("ordinary note"))
+            && note["notes"] == json!(["Skip test"])),
+        "{behavior}"
+    );
+
+    // Check markers left by skipped tests and post_once exactly once.
+    let markers = run(
+        &service,
+        &id,
+        json!([
+            { "type": "assert", "lua": "vim.fn.filereadable('m12_after_skip.txt') == 0", "op": "eq", "value": true },
+            { "type": "assert", "lua": "vim.fn.filereadable('m13_body.txt') == 0", "op": "eq", "value": true },
+            { "type": "assert", "lua": "vim.fn.filereadable('m11_post_once.txt') == 1 and #vim.fn.readfile('m11_post_once.txt') == 1", "op": "eq", "value": true }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        markers["data"]["run"]["completed"],
+        json!(true),
+        "{markers}"
+    );
+
+    // M17: load error reports source file and message.
+    let load_error = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "runner": "mini", "file": "tests/test_load_error.lua" }),
+    )
+    .await?;
+    assert_eq!(load_error["data"]["status"], json!("error"), "{load_error}");
+    assert_eq!(
+        load_error["data"]["reason"],
+        json!("load_error"),
+        "{load_error}"
+    );
+    assert_eq!(load_error["data"]["counts"]["error"], json!(1));
+    let failure = &array(&load_error["data"]["failures"])[0];
+    assert!(
+        failure["name"]
+            .as_str()
+            .unwrap()
+            .contains("test_load_error.lua")
+    );
+    assert!(failure["output"].as_str().unwrap().contains("u2 load boom"));
+
+    // P05: suite collects tests/**/test_*.lua and excludes helper files.
+    let suite_project = token_dir("u2-suite-project");
+    let suite_tests = suite_project.path().join("tests");
+    std::fs::create_dir_all(suite_tests.join("nested"))?;
+    std::fs::write(
+        suite_tests.join("test_one.lua"),
+        "local T = MiniTest.new_set()\nT['one'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+    std::fs::write(
+        suite_tests.join("nested/test_two.lua"),
+        "local T = MiniTest.new_set()\nT['two'] = function() MiniTest.expect.equality(2, 2) end\nreturn T\n",
+    )?;
+    std::fs::write(suite_tests.join("helper.lua"), "return { helper = true }\n")?;
+    let suite_path = suite_project.path().display().to_string();
+    let suite_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream"), suite_path],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let suite_id = suite_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let suite = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": suite_id,
+            "runner": "mini",
+            "scope": "suite",
+            "project_dir": suite_path
+        }),
+    )
+    .await?;
+    let suite_cases = array(&suite["data"]["cases"]);
+    let suite_names: Vec<&str> = suite_cases
+        .iter()
+        .filter_map(|case| case["id"].as_str())
+        .collect();
+    assert_eq!(suite_names.len(), 2, "{suite}");
+    assert_eq!(suite["data"]["counts"]["pass"], json!(2), "{suite}");
+    assert!(
+        suite_names.iter().any(|id| id.contains("test_one.lua")),
+        "{suite}"
+    );
+    assert!(
+        suite_names.iter().any(|id| id.contains("test_two.lua")),
+        "{suite}"
+    );
+    assert!(
+        !suite_names.iter().any(|id| id.contains("helper.lua")),
+        "{suite}"
+    );
+    assert_eq!(suite["data"]["counts"]["total"], json!(suite_names.len()));
+    destroy(&service, &suite_id).await?;
+
+    // P04: specifying one file only runs that file.
+    let single = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_one.lua" }),
+    )
+    .await?;
+    assert_eq!(single["data"]["counts"]["pass"], json!(1), "{single}");
+    assert_eq!(array(&single["data"]["cases"]).len(), 1);
+
+    // P06: select exactly the second parametrized case by id.
+    let params = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_params.lua" }),
+    )
+    .await?;
+    assert_eq!(params["data"]["counts"]["pass"], json!(1), "{params}");
+    assert_eq!(params["data"]["counts"]["fail"], json!(1), "{params}");
+    let param_cases = array(&params["data"]["cases"]);
+    assert_eq!(param_cases.len(), 2, "{params}");
+    assert_ne!(param_cases[0]["id"], param_cases[1]["id"], "{params}");
+    let second_id = param_cases
+        .iter()
+        .find(|case| {
+            case["id"]
+                .as_str()
+                .is_some_and(|id| id.contains("args") && id.contains("2"))
+        })
+        .and_then(|case| case["id"].as_str())
+        .expect("second parametrized id")
+        .to_string();
+    let selected = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "case",
+            "file": "tests/test_params.lua",
+            "case_id": second_id
+        }),
+    )
+    .await?;
+    assert_eq!(selected["data"]["counts"]["total"], json!(1), "{selected}");
+    assert_eq!(selected["data"]["counts"]["fail"], json!(1), "{selected}");
+    assert_eq!(selected["data"]["counts"]["pass"], json!(0), "{selected}");
+    assert!(
+        array(&selected["data"]["failures"])[0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("args")
+    );
+
+    // P07: duplicate id is rejected with candidate list.
+    let dup_run = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_dup.lua" }),
+    )
+    .await?;
+    let dup_id = array(&dup_run["data"]["cases"])[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ambiguous = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "case",
+            "file": "tests/test_dup.lua",
+            "case_id": dup_id
+        }),
+    )
+    .await?;
+    assert_eq!(ambiguous["data"]["status"], json!("error"), "{ambiguous}");
+    assert_eq!(
+        ambiguous["data"]["reason"],
+        json!("selection_error"),
+        "{ambiguous}"
+    );
+    assert_eq!(
+        array(&ambiguous["data"]["selection"]["candidates"]).len(),
+        2,
+        "{ambiguous}"
+    );
+
+    // P08: missing case id is zero matches, never a full-suite fallback.
+    let missing = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "case",
+            "file": "tests/test_params.lua",
+            "case_id": "does-not-exist"
+        }),
+    )
+    .await?;
+    assert_eq!(missing["data"]["status"], json!("empty"), "{missing}");
+    assert_eq!(missing["data"]["reason"], json!("no_match"), "{missing}");
+    assert_eq!(missing["data"]["counts"]["total"], json!(0), "{missing}");
+
+    // P09-P12: at_location on a function body span, parameters, blank line
+    // and line zero validation.
+    let location_source = std::fs::read_to_string(project.path().join("tests/test_location.lua"))?;
+    let location_lines: Vec<&str> = location_source.lines().collect();
+    let body_line = location_lines
+        .iter()
+        .position(|line| line.contains("local value = 7"))
+        .unwrap()
+        + 1;
+    let params_line = location_lines
+        .iter()
+        .position(|line| line.contains("MiniTest.expect.equality(value, value)"))
+        .unwrap()
+        + 1;
+    let blank_line = location_lines
+        .iter()
+        .position(|line| line.trim().is_empty())
+        .unwrap()
+        + 1;
+    let at_body = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "at_location",
+            "file": "tests/test_location.lua",
+            "line": body_line
+        }),
+    )
+    .await?;
+    assert_eq!(at_body["data"]["counts"]["pass"], json!(1), "{at_body}");
+    assert_eq!(at_body["data"]["counts"]["total"], json!(1), "{at_body}");
+    let at_params = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "at_location",
+            "file": "tests/test_location.lua",
+            "line": params_line
+        }),
+    )
+    .await?;
+    assert_eq!(at_params["data"]["counts"]["pass"], json!(2), "{at_params}");
+    assert_eq!(
+        at_params["data"]["counts"]["total"],
+        json!(2),
+        "{at_params}"
+    );
+    let at_blank = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "at_location",
+            "file": "tests/test_location.lua",
+            "line": blank_line
+        }),
+    )
+    .await?;
+    assert_eq!(at_blank["data"]["status"], json!("empty"), "{at_blank}");
+    assert_eq!(at_blank["data"]["reason"], json!("no_match"), "{at_blank}");
+    let at_zero = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "mini",
+            "scope": "at_location",
+            "file": "tests/test_location.lua",
+            "line": 0
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        at_zero.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("invalid_test_request")),
+        "{at_zero}"
+    );
+    assert!(at_zero.message.contains("line must be 1 or greater"));
+
+    // P13: old request without file fails explicitly.
+    let no_file = call(&service, "debug_run_tests", json!({ "experiment_id": id }))
+        .await
+        .unwrap_err();
+    assert!(
+        no_file.message.contains("file is required"),
+        "{}",
+        no_file.message
+    );
+
+    // P14: non-mini suite step is rejected and later steps do not execute.
+    let rejected = run(
+        &service,
+        &id,
+        json!([
+            { "type": "tests", "runner": "lua", "scope": "suite", "project_dir": "." },
+            { "type": "lua", "code": "local f = io.open('p14_sentinel.txt', 'w'); if f then f:write('ran'); f:close() end; return true" }
+        ]),
+    )
+    .await?;
+    assert_eq!(rejected["data"]["run"]["completed"], json!(false));
+    assert_eq!(rejected["data"]["run"]["failed_index"], json!(0));
+    assert_eq!(step_status(&rejected["data"]["run"], 0), "error");
+    let sentinel = run(
+        &service,
+        &id,
+        json!([{ "type": "assert", "lua": "vim.fn.filereadable('p14_sentinel.txt') == 0", "op": "eq", "value": true }]),
+    )
+    .await?;
+    assert_eq!(sentinel["data"]["run"]["completed"], json!(true));
+
+    // P15/P22: mixed pass/fail/skip and all-skip.
+    let mixed = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_mixed.lua" }),
+    )
+    .await?;
+    assert_eq!(mixed["data"]["counts"]["total"], json!(3), "{mixed}");
+    assert_eq!(mixed["data"]["counts"]["pass"], json!(1));
+    assert_eq!(mixed["data"]["counts"]["fail"], json!(1));
+    assert_eq!(mixed["data"]["counts"]["skip"], json!(1));
+    assert_eq!(mixed["data"]["status"], json!("failed"), "{mixed}");
+    let mixed_step = run(
+        &service,
+        &id,
+        json!([{ "type": "tests", "file": "tests/test_mixed.lua" }]),
+    )
+    .await?;
+    assert_eq!(step_status(&mixed_step["data"]["run"], 0), "failed");
+    assert_eq!(
+        mixed_step["data"]["run"]["steps"][0]["result"]["counts"]["total"],
+        json!(3)
+    );
+    let all_skip = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_all_skip.lua" }),
+    )
+    .await?;
+    assert_eq!(all_skip["data"]["counts"]["pass"], json!(0), "{all_skip}");
+    assert_eq!(all_skip["data"]["status"], json!("skipped"), "{all_skip}");
+    assert_eq!(
+        all_skip["data"]["reason"],
+        json!("all_skipped"),
+        "{all_skip}"
+    );
+    let all_skip_step = run(
+        &service,
+        &id,
+        json!([{ "type": "tests", "file": "tests/test_all_skip.lua" }]),
+    )
+    .await?;
+    assert_eq!(step_status(&all_skip_step["data"]["run"], 0), "failed");
+
+    // P16/P17: stdout noise and special case names do not corrupt events.
+    let noise = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_noise.lua" }),
+    )
+    .await?;
+    assert_eq!(noise["data"]["counts"]["fail"], json!(1), "{noise}");
+    assert_eq!(noise["data"]["counts"]["pass"], json!(0), "{noise}");
+    assert_eq!(noise["data"]["status"], json!("failed"), "{noise}");
+    let names = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_names.lua" }),
+    )
+    .await?;
+    let name = array(&names["data"]["failures"])[0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(name.contains("用例") && name.contains("引号"), "{name}");
+    assert!(name.contains("\\n"), "{name}");
+
+    // P25: failure summary with exit code 0 stays failed and records conflict
+    // in both the direct tool and a replay tests step.
+    let conflict_zero = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_conflict.lua" }),
+    )
+    .await?;
+    assert_eq!(
+        conflict_zero["data"]["exit_code"],
+        json!(0),
+        "{conflict_zero}"
+    );
+    assert_eq!(conflict_zero["data"]["counts"]["fail"], json!(1));
+    assert_eq!(conflict_zero["data"]["status"], json!("failed"));
+    assert_eq!(
+        conflict_zero["data"]["exit_code_conflict"],
+        json!(true),
+        "{conflict_zero}"
+    );
+    let conflict_step = run(
+        &service,
+        &id,
+        json!([{ "type": "tests", "file": "tests/test_conflict.lua" }]),
+    )
+    .await?;
+    assert_eq!(step_status(&conflict_step["data"]["run"], 0), "failed");
+    assert_eq!(
+        conflict_step["data"]["run"]["steps"][0]["result"]["exit_code_conflict"],
+        json!(true),
+        "{conflict_step}"
+    );
+
+    // P23: empty suite is explicit zero cases and not a success.
+    let empty_project = token_dir("u2-empty-project");
+    std::fs::create_dir_all(empty_project.path().join("tests"))?;
+    let empty_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                empty_project.path().display().to_string()
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let empty_id = empty_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let empty = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": empty_id,
+            "runner": "mini",
+            "scope": "suite",
+            "project_dir": empty_project.path().display().to_string()
+        }),
+    )
+    .await?;
+    assert_eq!(empty["data"]["counts"]["total"], json!(0), "{empty}");
+    assert_eq!(empty["data"]["status"], json!("empty"), "{empty}");
+    assert_eq!(empty["data"]["reason"], json!("zero_cases"), "{empty}");
+    destroy(&service, &empty_id).await?;
+
+    // P24: read-only run_id pagination does not execute tests.
+    let paged_run = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "file": "tests/test_three_fails.lua",
+            "limit": 2
+        }),
+    )
+    .await?;
+    let run_id = paged_run["data"]["run_id"].as_str().unwrap().to_string();
+    assert_eq!(paged_run["page"]["returned"], json!(2), "{paged_run}");
+    assert_eq!(paged_run["page"]["total"], json!(3), "{paged_run}");
+    assert_eq!(paged_run["page"]["next_cursor"], json!(2), "{paged_run}");
+    let next = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "run_id": run_id,
+            "cursor": 2,
+            "limit": 2
+        }),
+    )
+    .await?;
+    assert_eq!(next["data"]["read_only"], json!(true), "{next}");
+    assert_eq!(next["page"]["returned"], json!(1), "{next}");
+    assert!(
+        array(&next["data"]["failures"])[0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("fail three"),
+        "{next}"
+    );
+    assert_eq!(next["data"]["counts"]["total"], json!(3), "{next}");
+    let rejected_combo = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "run_id": run_id,
+            "file": "tests/test_three_fails.lua"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rejected_combo.message.contains("read-only"),
+        "{}",
+        rejected_combo.message
+    );
+    let counter = run(
+        &service,
+        &id,
+        json!([{ "type": "assert", "lua": "#vim.fn.readfile('p24_count.txt') == 3", "op": "eq", "value": true }]),
+    )
+    .await?;
+    assert_eq!(
+        counter["data"]["run"]["completed"],
+        json!(true),
+        "{counter}"
+    );
+
+    // P01/P02/P03: old file-only requests preserve auto detection and
+    // existing lua/plenary behavior.
+    let auto_mini = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_one.lua" }),
+    )
+    .await?;
+    assert_eq!(auto_mini["data"]["runner"], json!("mini"), "{auto_mini}");
+    assert_eq!(auto_mini["data"]["scope"], json!("file"));
+    assert!(auto_mini["data"]["counts"].is_object());
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    drop(project);
     Ok(())
 }

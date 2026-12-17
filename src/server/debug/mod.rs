@@ -58,6 +58,7 @@ pub const LUA_HIGHLIGHTS: &str = include_str!("../lua/debug/highlights.lua");
 pub const LUA_PROFILE: &str = include_str!("../lua/debug/profile.lua");
 pub const LUA_RELOAD: &str = include_str!("../lua/debug/reload.lua");
 pub const LUA_OBSERVE: &str = include_str!("../lua/debug/observe.lua");
+pub const LUA_MINI_RUNNER: &str = include_str!("../lua/debug/mini_runner.lua");
 
 /// Clamp a requested page size into the supported range.
 pub fn page_size(limit: Option<usize>) -> usize {
