@@ -16,6 +16,22 @@ Use `nix develop .` for the pinned toolchain and test dependencies.
 ## Coding Style & Naming Conventions
 Follow Rust 2024 idioms and keep `cargo fmt`/`rustfmt` output authoritative. The repo enforces `clippy --all-targets --all-features -D warnings`, so treat warnings as failures. Use `snake_case` for functions, modules, and test names; `CamelCase` for types; and keep tool parameter structs descriptive, for example `ReadDocumentRequest`. Lua files are formatted with StyLua using 4-space indentation and a 120-column width.
 
+## Skill compatibility
+
+- **Planning** — Assess every change against the bundled Skills in `skills/`.
+  Record affected workflows, files, and acceptance scenarios in the plan.
+  If no Skill is affected, give a brief reason.
+- **Development** — Recheck that assessment against the actual changes in
+  each iteration. Update affected `SKILL.md` files, shared references, and
+  examples alongside changes to tools, resources, CLI behavior, permissions,
+  defaults, or error handling. Preserve each Skill's scope and safety rules.
+  Include new assets in `src/skills/catalog.rs` and installation tests.
+- **Verification** — Check affected Skills after isolated CLI installation
+  and upgrade. Verify references and examples against the shipped interface.
+  For workflow changes, exercise both success and failure with the installed
+  Skill. Report evidence and blocked checks in the handoff or PR, or explain
+  why the change has no Skill impact.
+
 ## Testing Guidelines
 Integration coverage lives mainly in `src/server/integration_tests.rs` and `src/neovim/integration_tests.rs`. Prefer focused unit tests beside the code for pure logic, and add integration tests when changing MCP tools, Neovim RPC behavior, or connection management. Name tests after the observed behavior, such as `test_tcp_connection_lifecycle`.
 
