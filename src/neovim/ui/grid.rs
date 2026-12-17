@@ -572,7 +572,9 @@ impl Frame {
             && self.lines == other.lines
             && self.raw_lines == other.raw_lines
             && self.mode == other.mode
-            && (!self.cursor_available || !other.cursor_available || self.cursor == other.cursor)
+            && self.cursor_available == other.cursor_available
+            && self.columns_source == other.columns_source
+            && (!self.cursor_available || self.cursor == other.cursor)
     }
 
     /// Size summary used in compact frame descriptions.
@@ -625,8 +627,7 @@ impl Frame {
                 break;
             }
             if returned.is_empty() && cost > max_bytes {
-                let clipped: String = line.chars().take(max_bytes.saturating_sub(32)).collect();
-                returned.push(clipped);
+                returned.push(truncate_utf8(line, max_bytes.saturating_sub(32)));
                 truncated_line = true;
                 next += 1;
                 break;
@@ -1792,6 +1793,41 @@ mod tests {
         let spaced = frame_from_plain(&["A  B"], 6, 1);
         assert!(spaced.text_at(0, 0, "A  B").is_ok());
         assert!(spaced.text_at(0, 0, "A B").is_err());
+    }
+
+    #[test]
+    fn content_eq_distinguishes_cursor_availability_and_column_source() {
+        let base = frame_from_plain(&["same"], 8, 1);
+        let mut untrusted = base.clone();
+        untrusted.cursor_available = false;
+        assert!(!base.content_eq(&untrusted));
+        assert!(!untrusted.content_eq(&base));
+        let mut other_source = base.clone();
+        other_source.columns_source = "other".to_string();
+        assert!(!base.content_eq(&other_source));
+        let mut moved = base.clone();
+        moved.cursor.col = 1;
+        assert!(!base.content_eq(&moved));
+        assert!(base.content_eq(&base.clone()));
+    }
+
+    #[test]
+    fn page_json_long_multibyte_line_respects_byte_budget() {
+        let long_line = "中".repeat(200);
+        let frame = frame_from_plain(&[&long_line], 400, 1);
+        // 64 bytes must not become 32 chars = 96 UTF-8 bytes.
+        let page = frame.page_json(0, None, 64, None);
+        let line = page["lines"][0].as_str().unwrap();
+        assert!(line.len() <= 64, "line bytes {}", line.len());
+        assert!(std::str::from_utf8(line.as_bytes()).is_ok());
+        assert_eq!(page["page"]["truncated_line"], serde_json::json!(true));
+        assert_eq!(page["warnings"].as_array().unwrap().len(), 1);
+
+        let region = frame.validate_region(0, 0, 400, 1).unwrap();
+        let region_page = frame.region_json(region, 0, None, 64);
+        let line = region_page["lines"][0].as_str().unwrap();
+        assert!(line.len() <= 64, "region line bytes {}", line.len());
+        assert!(std::str::from_utf8(line.as_bytes()).is_ok());
     }
 
     #[test]

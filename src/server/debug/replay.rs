@@ -1415,18 +1415,18 @@ fn augment_wait_evidence(
     let frame = frame_id
         .as_deref()
         .and_then(|frame_id| sandbox.ui.get(frame_id).ok());
-    let validated_region = match frame.as_ref() {
-        Some(frame) => validate_region_for_frame(frame, region, index)
-            .ok()
-            .flatten(),
-        None => None,
-    };
-    let excerpt = excerpt_json(frame.as_deref(), validated_region);
-    let excerpt_text = if frame.is_some() {
+    let excerpt = region_scoped_excerpt(frame.as_deref(), region);
+    let excerpt_text = if frame.is_some() && !excerpt.is_null() {
         excerpt.get("text").cloned().unwrap_or(Value::Null)
     } else {
         Value::Null
     };
+    let last_frame_id = data
+        .get("last_frame")
+        .and_then(|value| value.get("frame_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| frame_id.clone());
     if let Some(map) = data.as_object_mut() {
         map.insert("step".to_string(), json!(index));
         map.insert(
@@ -1446,6 +1446,15 @@ fn augment_wait_evidence(
         map.insert("excerpt".to_string(), excerpt);
         if !map.contains_key("actual") || map.get("actual").is_some_and(Value::is_null) {
             map.insert("actual".to_string(), excerpt_text);
+        }
+        if let Some(region) = region
+            && let Some(last_id) = last_frame_id.as_deref()
+            && let Ok(frame) = sandbox.ui.get(last_id)
+        {
+            map.insert(
+                "last_frame".to_string(),
+                region_scoped_summary(&frame, Some(region)),
+            );
         }
     }
 }
@@ -1710,7 +1719,26 @@ async fn terminal_wait_step(
     };
     let refresh_basis = terminal_refresh_basis(&terminal, condition);
     let initial =
-        sync_terminal_frame(sandbox, Duration::from_millis(wait_ms.clamp(100, 5000))).await?;
+        match sync_terminal_frame(sandbox, Duration::from_millis(wait_ms.clamp(100, 5000))).await {
+            Ok(frame) => frame,
+            Err((status, message, result)) => {
+                let result = result.map(|data| {
+                    let mut data =
+                        terminal_wait_evidence(data, condition, condition_raw, wait_ms, idle, text);
+                    if let Some(map) = data.as_object_mut() {
+                        map.entry("matched".to_string())
+                            .or_insert_with(|| json!(false));
+                        map.insert(
+                            "backend".to_string(),
+                            json!(sandbox.spec.ui_backend().as_str()),
+                        );
+                        map.insert("refresh_basis".to_string(), json!(refresh_basis));
+                    }
+                    data
+                });
+                return Err((status, message, result));
+            }
+        };
     let _validated_region = validate_region_for_frame(&initial, region.as_ref(), index)?;
     let generation = initial.generation;
     let started = Instant::now();
@@ -2436,6 +2464,41 @@ fn region_lines_for(frame: &Frame, region: Option<FrameRegion>) -> Vec<String> {
     }
 }
 
+fn region_scoped_summary(frame: &Frame, region: Option<&Region>) -> Value {
+    let Some(region) = region else {
+        return frame.summary_json();
+    };
+    let mut summary = frame.summary_json();
+    if let Some(map) = summary.as_object_mut() {
+        let lines = match frame.validate_region(region.row, region.col, region.width, region.height)
+        {
+            Ok(validated) => frame.region_lines(validated),
+            Err(_) => Vec::new(),
+        };
+        map.insert("lines".to_string(), json!(lines));
+        map.insert("truncated_lines".to_string(), json!(0));
+    }
+    summary
+}
+
+fn region_scoped_excerpt(frame: Option<&Frame>, region: Option<&Region>) -> Value {
+    match (frame, region) {
+        (Some(frame), Some(spec)) => {
+            match frame.validate_region(spec.row, spec.col, spec.width, spec.height) {
+                Ok(validated) => excerpt_json(Some(frame), Some(validated)),
+                Err(_) => {
+                    // The requested region no longer fits the frame (for example
+                    // after a resize). Never fall back to a whole-frame excerpt,
+                    // which would expose text outside the requested region.
+                    Value::Null
+                }
+            }
+        }
+        (Some(frame), None) => excerpt_json(Some(frame), None),
+        (None, _) => Value::Null,
+    }
+}
+
 fn excerpt_json(frame: Option<&Frame>, region: Option<FrameRegion>) -> Value {
     match frame {
         Some(frame) => {
@@ -2517,10 +2580,9 @@ async fn screen_wait_step(
         0
     });
     let latest_before = sandbox.ui.latest().ok();
-    let validated_region = match latest_before.as_ref() {
-        Some(frame) => validate_region_for_frame(frame, region.as_ref(), index)?,
-        None => None,
-    };
+    if let Some(frame) = latest_before.as_ref() {
+        let _ = validate_region_for_frame(frame, region.as_ref(), index)?;
+    }
     let event = if wants_text {
         let matcher = matcher.clone().expect("checked above");
         let region_spec = region;
@@ -2609,23 +2671,20 @@ async fn screen_wait_step(
             elapsed_ms,
             last_frame,
         } => {
-            let frame_region = match last_frame.as_ref() {
-                Some(frame) => validate_region_for_frame(frame, region.as_ref(), index)
-                    .ok()
-                    .flatten(),
-                None => validated_region,
+            let excerpt = region_scoped_excerpt(last_frame.as_deref(), region.as_ref());
+            let actual = if excerpt.is_null() {
+                Value::Null
+            } else {
+                excerpt.get("text").cloned().unwrap_or(Value::Null)
             };
-            let excerpt = excerpt_json(last_frame.as_deref(), frame_region);
-            let actual = last_frame
-                .as_ref()
-                .map(|frame| excerpt_json(Some(frame), frame_region)["text"].clone())
-                .unwrap_or(Value::Null);
             let data = wait_evidence(json!({
                 "matched": false,
                 "error_type": "wait_timeout",
                 "condition": timed_out.as_str(),
                 "elapsed_ms": elapsed_ms,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "has_evidence": last_frame.is_some(),
@@ -2655,22 +2714,18 @@ async fn screen_wait_step(
             last_frame,
             reason,
         } => {
-            let frame_region = match last_frame.as_ref() {
-                Some(frame) => validate_region_for_frame(frame, region.as_ref(), index)
-                    .ok()
-                    .flatten(),
-                None => validated_region,
-            };
             let data = wait_evidence(json!({
                 "matched": false,
                 "condition": current.as_str(),
                 "error_type": "resync_required",
                 "resync_required": true,
                 "reason": reason,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "has_evidence": last_frame.is_some(),
-                "excerpt": excerpt_json(last_frame.as_deref(), frame_region),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
             }));
             Err((
                 StepStatus::Error,
@@ -2682,21 +2737,17 @@ async fn screen_wait_step(
             condition: current,
             last_frame,
         } => {
-            let frame_region = match last_frame.as_ref() {
-                Some(frame) => validate_region_for_frame(frame, region.as_ref(), index)
-                    .ok()
-                    .flatten(),
-                None => validated_region,
-            };
             let data = wait_evidence(json!({
                 "matched": false,
                 "condition": current.as_str(),
                 "error_type": "cancelled",
                 "cancelled": true,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "has_evidence": last_frame.is_some(),
-                "excerpt": excerpt_json(last_frame.as_deref(), frame_region),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
             }));
             Err((
                 StepStatus::Error,
@@ -2709,22 +2760,18 @@ async fn screen_wait_step(
             last_frame,
             reason,
         } => {
-            let frame_region = match last_frame.as_ref() {
-                Some(frame) => validate_region_for_frame(frame, region.as_ref(), index)
-                    .ok()
-                    .flatten(),
-                None => validated_region,
-            };
             let data = wait_evidence(json!({
                 "matched": false,
                 "condition": current.as_str(),
                 "error_type": "source_lost",
                 "source_lost": true,
                 "reason": reason,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "has_evidence": last_frame.is_some(),
-                "excerpt": excerpt_json(last_frame.as_deref(), frame_region),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
             }));
             Err((
                 StepStatus::Error,

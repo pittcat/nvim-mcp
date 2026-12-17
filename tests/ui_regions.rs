@@ -376,6 +376,111 @@ async fn b3_b4_display_columns_text_at_and_stacked_graphemes()
 }
 
 #[tokio::test]
+async fn b4_grapheme_matrix_and_cursor_columns_persistent_and_pty()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = McpSession::start().await?;
+    let line = "e\u{301}😀👨‍👩‍👧‍👦\u{e0b0}\u{f000}中  X";
+    for backend in ["persistent", "pty"] {
+        let id = create(&mut session, backend, 60, 8).await?;
+        let report = run(
+            &mut session,
+            &id,
+            serde_json::json!([
+                {"type": "keys", "keys": format!("i{line}<Esc>")},
+                {"type": "lua", "code": "return 'sync'"},
+                {"type": "screen_wait", "condition": "text_present", "text": "X", "timeout_ms": 3000},
+                {"type": "screen_wait", "condition": "idle", "idle_ms": 80, "timeout_ms": 1500},
+                {"type": "screen"},
+                {"type": "screen_assert", "line": 0, "col": 0, "text_at": line},
+                {"type": "screen_assert", "line": 0, "col": 11, "text_at": "X"},
+                {"type": "screen_assert", "line": 0, "col": 9, "text_at": "  X"},
+                {"type": "screen_assert", "cursor_row": 0, "cursor_col": 11}
+            ]),
+        )
+        .await?;
+        assert_eq!(
+            report["data"]["verdict"],
+            serde_json::json!("pass"),
+            "{backend}: {report}"
+        );
+        let wrong = run(
+            &mut session,
+            &id,
+            serde_json::json!([
+                {"type": "screen_assert", "line": 0, "col": 10, "text_at": "X"}
+            ]),
+        )
+        .await?;
+        assert_eq!(
+            wrong["data"]["verdict"],
+            serde_json::json!("fail"),
+            "{backend}: {wrong}"
+        );
+        let boundary = run(
+            &mut session,
+            &id,
+            serde_json::json!([
+                {"type": "screen_assert", "line": 0, "col": 2, "text_at": "👨‍👩‍👧‍👦"}
+            ]),
+        )
+        .await?;
+        assert_eq!(
+            boundary["data"]["run"]["steps"][0]["result"]["error_type"],
+            serde_json::json!("wide_char_boundary"),
+            "{backend}: {boundary}"
+        );
+        destroy(&mut session, &id).await?;
+    }
+    session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session with Kitty; run on the controlled desktop runners"]
+async fn b4_grapheme_matrix_and_cursor_columns_kitty() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = McpSession::start().await?;
+    let line = "e\u{301}😀👨‍👩‍👧‍👦\u{e0b0}\u{f000}中  X";
+    let id = create(&mut session, "kitty", 60, 8).await?;
+    let report = run(
+        &mut session,
+        &id,
+        serde_json::json!([
+            {"type": "keys", "keys": format!("i{line}<Esc>")},
+            {"type": "lua", "code": "return 'sync'"},
+            {"type": "screen_wait", "condition": "text_present", "text": "X", "timeout_ms": 3000},
+            {"type": "screen_wait", "condition": "idle", "idle_ms": 80, "timeout_ms": 1500},
+            {"type": "screen"},
+            {"type": "screen_assert", "line": 0, "col": 0, "text_at": line},
+            {"type": "screen_assert", "line": 0, "col": 11, "text_at": "X"},
+            {"type": "screen_assert", "line": 0, "col": 9, "text_at": "  X"},
+            {"type": "screen_assert", "cursor_row": 0, "cursor_col": 11}
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        report["data"]["verdict"],
+        serde_json::json!("pass"),
+        "kitty: {report}"
+    );
+    let wrong = run(
+        &mut session,
+        &id,
+        serde_json::json!([
+            {"type": "screen_assert", "line": 0, "col": 10, "text_at": "X"}
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        wrong["data"]["verdict"],
+        serde_json::json!("fail"),
+        "{wrong}"
+    );
+    destroy(&mut session, &id).await?;
+    session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn b5_b6_b7_b8_matching_evidence_and_pattern_validation()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut session = McpSession::start().await?;
@@ -676,6 +781,89 @@ async fn b5_b6_b7_b8_matching_evidence_and_pattern_validation()
     assert!(std::str::from_utf8(rendered.as_bytes()).is_ok());
     assert_eq!(excerpt["truncated"], serde_json::json!(true));
     destroy(&mut session, &long_frame).await?;
+
+    destroy(&mut session, &id).await?;
+    session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b8_region_wait_timeout_after_resize_never_leaks_outside_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = McpSession::start().await?;
+    let id = create(&mut session, "pty", 60, 12).await?;
+    let line = format!("INSIDE{}OUTSIDE-SENTINEL", " ".repeat(20));
+    let setup = run(
+        &mut session,
+        &id,
+        serde_json::json!([
+            set_lines_command(&[serde_json::json!(line)]),
+            {"type": "screen_wait", "condition": "text_present", "text": "INSIDE", "timeout_ms": 3000},
+            {"type": "screen"}
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        setup["data"]["verdict"],
+        serde_json::json!("pass"),
+        "{setup}"
+    );
+
+    let wait_id = session
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action": "run",
+                "experiment_id": id,
+                "steps": [{
+                    "type": "screen_wait",
+                    "condition": "text_present",
+                    "text": "NEVER-APPEARS",
+                    "region": {"row": 0, "col": 0, "width": 20, "height": 1},
+                    "timeout_ms": 500
+                }]
+            }),
+        )
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let resize_id = session
+        .send_call(
+            "debug_sandbox",
+            serde_json::json!({
+                "action": "resize",
+                "experiment_id": id,
+                "cols": 10,
+                "rows": 12
+            }),
+        )
+        .await?;
+    let responses = session.read_responses(&[wait_id, resize_id]).await?;
+    let wait_envelope = &responses[&wait_id];
+    let wait_text = wait_envelope["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let wait_report: serde_json::Value = serde_json::from_str(wait_text)?;
+    let step = &wait_report["data"]["run"]["steps"][0];
+    assert_eq!(
+        step["status"],
+        serde_json::json!("timeout"),
+        "{wait_report}"
+    );
+    assert!(
+        !wait_text.contains("OUTSIDE-SENTINEL"),
+        "region-scoped timeout leaked outside text: {wait_report}"
+    );
+    assert_eq!(
+        step["result"]["excerpt"],
+        serde_json::Value::Null,
+        "invalid region must not fall back to whole-frame excerpt: {wait_report}"
+    );
+    assert_eq!(step["result"]["last_frame"]["lines"], serde_json::json!([]));
+    assert!(
+        responses[&resize_id].get("error").is_none(),
+        "resize failed: {}",
+        responses[&resize_id]
+    );
 
     destroy(&mut session, &id).await?;
     session.close().await;

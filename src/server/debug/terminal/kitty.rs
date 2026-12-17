@@ -159,6 +159,9 @@ pub struct ParsedKittyScreen {
 type CursorBlock = (Option<(u16, u16)>, Option<bool>);
 
 fn parse_cursor_block(block: &str) -> Option<CursorBlock> {
+    // Kitty appends a trailing newline after the cursor block in get-text
+    // output; tolerate line terminators without weakening tail validation.
+    let block = block.trim_end_matches(['\r', '\n']);
     let mut rest = block.strip_prefix("\x1b[?25")?;
     let visible = if let Some(after) = rest.strip_prefix('h') {
         rest = after;
@@ -1077,6 +1080,13 @@ mod tests {
         let parsed = parse_get_text_output(shape, 4, 1).unwrap();
         assert_eq!(parsed.lines, vec!["abc"]);
         assert_eq!(parsed.cursor, Some((0, 1)));
+
+        // Real kitty output ends the cursor block with a newline.
+        let real = b"abc\x1b[?25h\x1b[1;2H\x1b[2 q\n";
+        let parsed = parse_get_text_output(real, 4, 1).unwrap();
+        assert_eq!(parsed.lines, vec!["abc"]);
+        assert_eq!(parsed.cursor, Some((0, 1)));
+        assert!(parsed.columns_trustworthy);
     }
 
     #[test]
