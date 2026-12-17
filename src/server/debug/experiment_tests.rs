@@ -7354,3 +7354,96 @@ return {
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// U5: portable regression templates (G01-G25)
+// =============================================================================
+
+fn write_template_project(
+    root: &std::path::Path,
+    insert_bug: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let templates =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/nvim-plugin-dev/templates");
+    std::fs::create_dir_all(root.join("tests"))?;
+    std::fs::create_dir_all(root.join("plugin"))?;
+    std::fs::create_dir_all(root.join("lua/sample"))?;
+    std::fs::copy(
+        templates.join("minimal_init.lua"),
+        root.join("tests/minimal_init.lua"),
+    )?;
+    std::fs::write(
+        root.join("plugin/sample.lua"),
+        r#"if vim.g.loaded_sample then return end
+vim.g.loaded_sample = true
+vim.api.nvim_create_user_command('SampleInsert', function(opts)
+  require('sample').insert(opts.args)
+end, { nargs = '*' })
+"#,
+    )?;
+    let insert = if insert_bug { "text:sub(2)" } else { "text" };
+    std::fs::write(
+        root.join("lua/sample/init.lua"),
+        format!(
+            "local M = {{}}\nfunction M.insert(text)\n  local value = {insert}\n  vim.api.nvim_buf_set_lines(0, 0, -1, false, {{ value }})\nend\nreturn M\n"
+        ),
+    )?;
+    let template = std::fs::read_to_string(templates.join("test_plugin.lua"))?;
+    let body = r#"  child.lua([==[vim.api.nvim_cmd({ cmd = 'SampleInsert', args = { [[中文 "引号" \ backslash]] } }, {})]==])
+  local lines = child.api.nvim_buf_get_lines(0, 0, -1, false)
+  MiniTest.expect.equality(lines, { [[中文 "引号" \ backslash]] })"#;
+    let placeholder = "  -- @PROJECT_TEST_BODY@\n  error('replace @PROJECT_TEST_BODY@ before running this template')";
+    let instantiated = template.replace(placeholder, body);
+    assert!(instantiated.contains("SampleInsert"));
+    std::fs::write(root.join("tests/test_regression.lua"), instantiated)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_u5_templates_reproduce_old_failure_and_fixed_pass() -> TestResult {
+    let _serial = serial();
+    let old_dir = token_dir("u5-old");
+    let fixed_dir = token_dir("u5-fixed");
+    write_template_project(old_dir.path(), true)?;
+    write_template_project(fixed_dir.path(), false)?;
+    let deps = fixture("debug/plugins/mini-test-upstream");
+    let run = |root: &std::path::Path| -> std::process::Output {
+        let lua = "lua local ok, err = pcall(function() require('mini.test').run_file('tests/test_regression.lua') end); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end";
+        std::process::Command::new(super::sandbox::NVIM_BIN)
+            .args(["--headless", "-n", "-i", "NONE", "-u"])
+            .arg(root.join("tests/minimal_init.lua"))
+            .arg("-c")
+            .arg(lua)
+            .current_dir(root)
+            .env("NVIM_PLUGIN_DEPS", &deps)
+            .env_remove("NVIM")
+            .env_remove("NVIM_LISTEN_ADDRESS")
+            .env_remove("NVIM_APPNAME")
+            .output()
+            .expect("run template project")
+    };
+    let old = run(old_dir.path());
+    let old_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&old.stdout),
+        String::from_utf8_lossy(&old.stderr)
+    );
+    assert!(!old.status.success(), "old tree must fail: {old_text}");
+    assert!(
+        old_text.contains("Fails (1)") && old_text.contains("project regression"),
+        "old failure must come from the target assertion: {old_text}"
+    );
+    let fixed = run(fixed_dir.path());
+    let fixed_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert!(fixed.status.success(), "fixed tree must pass: {fixed_text}");
+    assert!(fixed_text.contains("Fails (0)"), "{fixed_text}");
+    assert!(
+        fixed_text.contains("Total number of cases:"),
+        "{fixed_text}"
+    );
+    Ok(())
+}

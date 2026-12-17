@@ -176,9 +176,12 @@ is an open question, not a confirmed fix.
 ## Regression tests
 
 After a confirmed fix, convert the minimal reproduction into a project-owned
-`mini.test` test that runs without MCP or the agent. It must fail on the
-old version for the original reason and pass on the fixed version in a fresh
-process, and the full existing suite must show no new failures.
+`mini.test` test that runs without MCP or the agent (see
+`references/mini-test.md` and `references/regression.md`). Instantiate the
+templates under `templates/` on demand without overwriting existing files. It
+must fail on the old version for the original reason and pass on the fixed
+version in a fresh process, and the full existing suite must show no new
+failures.
 
 ## Failure branches
 

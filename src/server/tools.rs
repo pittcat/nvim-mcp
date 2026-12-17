@@ -1298,6 +1298,7 @@ mod tests {
             "references/ui-testing.md",
             "references/mini-test.md",
             "references/regression.md",
+            "templates/",
             "scope",
             "project_dir",
             "case_id",

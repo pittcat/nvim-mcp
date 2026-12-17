@@ -71,6 +71,34 @@ pub const SKILLS: &[Skill] = &[
                 contents: include_str!("../../skills/nvim-plugin-dev/SKILL.md"),
             },
             SkillFile {
+                relative_path: "references/exploration.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/exploration.md"),
+            },
+            SkillFile {
+                relative_path: "references/ui-testing.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/ui-testing.md"),
+            },
+            SkillFile {
+                relative_path: "references/mini-test.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/mini-test.md"),
+            },
+            SkillFile {
+                relative_path: "references/regression.md",
+                contents: include_str!("../../skills/nvim-plugin-dev/references/regression.md"),
+            },
+            SkillFile {
+                relative_path: "templates/minimal_init.lua",
+                contents: include_str!("../../skills/nvim-plugin-dev/templates/minimal_init.lua"),
+            },
+            SkillFile {
+                relative_path: "templates/test_plugin.lua",
+                contents: include_str!("../../skills/nvim-plugin-dev/templates/test_plugin.lua"),
+            },
+            SkillFile {
+                relative_path: "templates/test_ui.lua",
+                contents: include_str!("../../skills/nvim-plugin-dev/templates/test_ui.lua"),
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
