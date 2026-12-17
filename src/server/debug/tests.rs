@@ -29,6 +29,23 @@ const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAILURE_SNIPPET_BYTES: usize = 1024;
 /// Tail of raw output kept when a run cannot be parsed.
 pub const RAW_TAIL_BYTES: usize = 2048;
+/// Pinned upstream `lua/mini/test.lua` checksum (mini.nvim commit
+/// 40384662369322a4f7dfa9323f91e8b0b17b33f0).
+pub const MINI_UPSTREAM_BLAKE3: &str =
+    "d34743e60908a0ea1de461316ae739ea60bb1d01fb7a74c537ba5771e6379a9f";
+
+/// Reject a simplified or modified mini.test stand-in on the real mini path.
+pub fn verify_mini_upstream(path: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let actual = blake3::hash(&bytes).to_hex().to_string();
+    if actual != MINI_UPSTREAM_BLAKE3 {
+        return Err(format!(
+            "mini.test at {} does not match the pinned upstream file (blake3 {actual})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Test runners supported by the sandbox (R10).
 #[derive(
@@ -160,6 +177,11 @@ pub enum TestRunError {
         runner: String,
         detail: String,
     },
+    /// A runner file exists but is not the pinned upstream source.
+    RunnerInvalid {
+        runner: String,
+        detail: String,
+    },
     Invalid {
         message: String,
     },
@@ -172,6 +194,7 @@ impl TestRunError {
     pub fn kind(&self) -> &'static str {
         match self {
             TestRunError::RunnerMissing { .. } => "runner_missing",
+            TestRunError::RunnerInvalid { .. } => "runner_invalid",
             TestRunError::Invalid { .. } => "invalid_test_request",
             TestRunError::Execution { .. } => "test_run_failed",
         }
@@ -181,6 +204,9 @@ impl TestRunError {
         match self {
             TestRunError::RunnerMissing { runner, detail } => {
                 format!("runner_missing: {runner} is not available in the sandbox ({detail})")
+            }
+            TestRunError::RunnerInvalid { runner, detail } => {
+                format!("runner_invalid: {runner} source verification failed ({detail})")
             }
             TestRunError::Invalid { message } => message.clone(),
             TestRunError::Execution { message } => message.clone(),
@@ -207,7 +233,7 @@ return { data = { available = #files > 0, path = path, files = files } }
 
 const PLENARY_LAUNCH: &str = "lua local ok, err = pcall(function() local loaded, loaderr = pcall(require, 'plenary.busted'); if not loaded then error('require plenary.busted failed: ' .. tostring(loaderr)) end; vim.cmd('PlenaryBustedFile ' .. vim.fn.fnameescape(vim.env.NVIM_MCP_TEST_FILE)) end); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end vim.cmd('qa!')";
 
-const MINI_LAUNCH: &str = "lua local ok, err = pcall(function() local mt = require('mini.test'); if type(mt.run_file) ~= 'function' then error('mini.test has no run_file') end return mt.run_file(vim.env.NVIM_MCP_TEST_FILE) end); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end vim.cmd('qa!')";
+const MINI_LAUNCH: &str = "lua local ok, err = pcall(function() local mt = require('mini.test'); if type(mt.run_file) ~= 'function' then error('mini.test has no run_file') end; if _G.MiniTest == nil then mt.setup({}) end; return mt.run_file(vim.env.NVIM_MCP_TEST_FILE) end); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end vim.cmd('qa!')";
 
 const LUA_LAUNCH: &str = "lua local ok, err = pcall(dofile, vim.env.NVIM_MCP_TEST_FILE); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end vim.cmd('qa!')";
 
@@ -325,9 +351,32 @@ pub fn parse_plenary(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
     (counts, failures, parsed)
 }
 
-/// Parse mini.test output (KTD4).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Parse mini.test output (KTD4). Handles the simplified fixture summary and
+/// the real upstream stdout reporter (`Total number of cases`, `Fails (N)`).
 pub fn parse_mini(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
+    let text = strip_ansi(text);
     let mut counts = TestCounts::default();
+    let mut total_cases: Option<usize> = None;
     let mut failures: Vec<TestFailure> = Vec::new();
     let mut summary_seen = false;
     let mut current: Option<TestFailure> = None;
@@ -368,6 +417,26 @@ pub fn parse_mini(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
+        if let Some(rest) = trimmed.strip_prefix("Total number of cases:") {
+            if let Ok(value) = rest.trim().parse::<usize>() {
+                total_cases = Some(value);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Fails (") {
+            if let Some(number) = rest
+                .split(')')
+                .next()
+                .and_then(|n| n.trim().parse::<usize>().ok())
+            {
+                counts.fail = number;
+                if let Some(total) = total_cases {
+                    counts.pass = total.saturating_sub(number);
+                }
+                summary_seen = true;
+                continue;
+            }
+        }
         let is_summary = trimmed.contains("Tests finished")
             || trimmed.starts_with('-')
             || lower.contains(" pass")
@@ -400,12 +469,20 @@ pub fn parse_mini(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
             }
         }
         if (starts_with_marker(trimmed, "FAIL") || starts_with_marker(trimmed, "Fail |||"))
-            && let Some(name) = after_separator(trimmed).or_else(|| {
-                trimmed
-                    .strip_prefix("FAIL")
-                    .map(|rest| rest.trim_start_matches(':').trim().to_string())
-                    .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
-            })
+            && let Some(name) = after_separator(trimmed)
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("FAIL in ")
+                        .and_then(|rest| rest.rsplit_once('|'))
+                        .map(|(_, name)| name.trim().trim_end_matches(':').to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("FAIL")
+                        .map(|rest| rest.trim_start_matches(':').trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                })
         {
             if let Some(failure) = current.take() {
                 failures.push(failure);
@@ -425,6 +502,13 @@ pub fn parse_mini(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
     }
     if let Some(failure) = current.take() {
         failures.push(failure);
+    }
+    if let Some(total) = total_cases
+        && !summary_seen
+    {
+        counts.pass = total.saturating_sub(failures.len());
+        counts.fail = failures.len();
+        summary_seen = true;
     }
     if !summary_seen {
         counts.fail = failures.len();
@@ -603,6 +687,23 @@ async fn ensure_runner_available(
                 .unwrap_or("module not found on runtimepath")
                 .to_string(),
         });
+    }
+    if runner == TestRunner::Mini {
+        let first = data
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| files.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| TestRunError::RunnerInvalid {
+                runner: "mini".to_string(),
+                detail: "runtimepath returned no mini.test file".to_string(),
+            })?;
+        verify_mini_upstream(std::path::Path::new(first)).map_err(|detail| {
+            TestRunError::RunnerInvalid {
+                runner: "mini".to_string(),
+                detail,
+            }
+        })?;
     }
     Ok(())
 }
@@ -877,5 +978,15 @@ FAIL ||| mini case fails
         assert!(output.len() <= FAILURE_SNIPPET_BYTES + 64);
         assert!(output.contains("truncated"));
         assert_eq!(record["output_truncated"], json!(true));
+    }
+
+    #[test]
+    fn mini_upstream_fixture_matches_pinned_checksum_and_rejects_stub() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let upstream = root.join("src/testdata/debug/plugins/mini-test-upstream/lua/mini/test.lua");
+        verify_mini_upstream(&upstream).expect("vendored upstream must match");
+        let stub = root.join("src/testdata/debug/plugins/test-fixture/lua/mini/test.lua");
+        let error = verify_mini_upstream(&stub).expect_err("stub must be rejected");
+        assert!(error.contains("does not match"), "{error}");
     }
 }

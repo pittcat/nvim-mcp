@@ -3356,10 +3356,13 @@ async fn test_debug_run_tests_plenary_mini_and_step_tests() -> TestResult {
         &service,
         json!({
             "mode": "custom",
-            "plugin_dirs": [fixture("debug/plugins/test-fixture")],
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                fixture("debug/plugins/test-fixture")
+            ],
             "files": [
                 fixture("debug/tests/plenary_basic_spec.lua"),
-                fixture("debug/tests/mini_basic_spec.lua")
+                fixture("debug/tests/test_real_mini.lua")
             ],
             "confirm_trusted": true
         }),
@@ -3400,19 +3403,19 @@ async fn test_debug_run_tests_plenary_mini_and_step_tests() -> TestResult {
     let mini = call(
         &service,
         "debug_run_tests",
-        json!({ "experiment_id": id, "file": "mini_basic_spec.lua" }),
+        json!({ "experiment_id": id, "file": "test_real_mini.lua" }),
     )
     .await?;
     assert_eq!(mini["data"]["runner"], json!("mini"), "{mini}");
-    assert_eq!(mini["data"]["counts"]["pass"], json!(1));
-    assert_eq!(mini["data"]["counts"]["fail"], json!(1));
+    assert_eq!(mini["data"]["counts"]["pass"], json!(2), "{mini}");
+    assert_eq!(mini["data"]["counts"]["fail"], json!(1), "{mini}");
+    assert_eq!(mini["data"]["status"], json!("failed"), "{mini}");
     let failures = array(&mini["data"]["failures"]);
-    assert_eq!(failures[0]["name"], json!("mini fails"));
+    assert_eq!(failures[0]["name"], json!("fails"), "{mini}");
+    let output = failures[0]["output"].as_str().unwrap();
     assert!(
-        failures[0]["output"]
-            .as_str()
-            .unwrap()
-            .contains("mini assertion failed")
+        output.contains("Left:  1") && output.contains("Right: 2"),
+        "{output}"
     );
 
     // The same runner is available as a step inside a step sequence.
@@ -3627,7 +3630,54 @@ end
         "{missing}"
     );
     assert!(missing.message.contains("runner_missing"));
+
+    // M18: mini.test missing in the sandbox is runner_missing.
+    let missing_mini = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": minimal_id, "runner": "mini", "file": "env_check.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        missing_mini.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("runner_missing")),
+        "{missing_mini}"
+    );
     destroy(&service, &minimal_id).await?;
+
+    // M19: the simplified stand-in is rejected on the real mini path.
+    let stub_experiment = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/test-fixture")],
+            "files": [fixture("debug/tests/mini_basic_spec.lua")],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let stub_id = stub_experiment["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stub = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": stub_id, "runner": "mini", "file": "mini_basic_spec.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stub.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("runner_invalid")),
+        "{stub}"
+    );
+    assert!(
+        stub.message.contains("source verification failed"),
+        "{stub}"
+    );
+    destroy(&service, &stub_id).await?;
     service.cancel().await?;
     Ok(())
 }
@@ -4974,5 +5024,163 @@ return { a = vim.g.win_a, b = vim.g.win_b }
 
     destroy(&service, &id).await?;
     service.cancel().await?;
+    Ok(())
+}
+
+// =============================================================================
+// U1: real upstream mini.test fixture (M01-M05, M20)
+// =============================================================================
+
+fn run_native_mini(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(super::sandbox::NVIM_BIN)
+        .args(["--headless", "-n", "-i", "NONE"])
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("NVIM")
+        .env_remove("NVIM_LISTEN_ADDRESS")
+        .env_remove("NVIM_APPNAME")
+        .output()
+        .expect("run nvim")
+}
+
+#[tokio::test]
+async fn test_u1_real_upstream_mini_test_native_collection_failure_and_child() -> TestResult {
+    let _serial = serial();
+    let dir = token_dir("mini-upstream-u1");
+    let root = dir.path();
+    let plugin = fixture("debug/plugins/mini-test-upstream");
+    let module_dir = root.join("work");
+    std::fs::create_dir_all(module_dir.join("lua"))?;
+    std::fs::write(module_dir.join("lua/u1_mod.lua"), "return { value = 41 }\n")?;
+
+    let init = root.join("init.lua");
+    std::fs::write(
+        &init,
+        format!(
+            "vim.opt.runtimepath:prepend('{}')\nvim.opt.runtimepath:append('{}')\nlocal mt = require('mini.test')\nmt.setup({{ silent = true }})\n",
+            plugin.replace('\\', "/"),
+            module_dir.display().to_string().replace('\\', "/")
+        ),
+    )?;
+
+    // M01 + M03: a file using MiniTest.new_set() collects one passing case
+    // that requires a local module from the experiment runtimepath.
+    let one = root.join("one_pass.lua");
+    std::fs::write(
+        &one,
+        "local T = MiniTest.new_set()\nT['passes with local module'] = function()\n  MiniTest.expect.equality(MiniTest.config.silent, true)\n  local mod = require('u1_mod')\n  MiniTest.expect.equality(mod.value + 1, 42)\nend\nreturn T\n",
+    )?;
+    let output = run_native_mini(
+        &[
+            "-u",
+            init.to_str().unwrap(),
+            "-c",
+            &format!(
+                "lua require('mini.test').run_file('{}')",
+                one.display().to_string().replace('\\', "/")
+            ),
+        ],
+        root,
+    );
+    assert!(
+        output.status.success(),
+        "M01/M03 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Total number of cases:") || stdout.contains("1 case"));
+    assert!(stdout.contains("Fails (0)"), "{stdout}");
+
+    // M04: equality failure includes both values.
+    let fail = root.join("fail.lua");
+    std::fs::write(
+        &fail,
+        "local T = MiniTest.new_set()\nT['fails'] = function()\n  MiniTest.expect.equality(1, 2)\nend\nreturn T\n",
+    )?;
+    let output = run_native_mini(
+        &[
+            "-u",
+            init.to_str().unwrap(),
+            "-c",
+            &format!(
+                "lua require('mini.test').run_file('{}')",
+                fail.display().to_string().replace('\\', "/")
+            ),
+        ],
+        root,
+    );
+    assert!(!output.status.success(), "M04 must exit non-zero");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Left:  1") && stdout.contains("Right: 2"),
+        "{stdout}"
+    );
+
+    // M05: a child Neovim has a different PID and stops cleanly.
+    let child_spec = root.join("child.lua");
+    std::fs::write(
+        &child_spec,
+        "local T = MiniTest.new_set()\nT['child'] = function()\n  local child = MiniTest.new_child_neovim()\n  child.start()\n  local pid = child.lua_get('vim.fn.getpid()')\n  child.stop()\n  MiniTest.expect.equality(type(pid), 'number')\n  MiniTest.expect.equality(pid ~= vim.fn.getpid(), true)\nend\nreturn T\n",
+    )?;
+    let output = run_native_mini(
+        &[
+            "-u",
+            init.to_str().unwrap(),
+            "-c",
+            &format!(
+                "lua require('mini.test').run_file('{}')",
+                child_spec.display().to_string().replace('\\', "/")
+            ),
+        ],
+        root,
+    );
+    assert!(
+        output.status.success(),
+        "M05 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // M20: native multi-file suite with one pass and one failure exits
+    // non-zero and names the failing case.
+    let tests_dir = root.join("suite").join("tests");
+    std::fs::create_dir_all(&tests_dir)?;
+    std::fs::write(
+        tests_dir.join("test_a.lua"),
+        "local T = MiniTest.new_set()\nT['alpha passes'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+    std::fs::write(
+        tests_dir.join("test_b.lua"),
+        "local T = MiniTest.new_set()\nT['beta fails'] = function() MiniTest.expect.equality(1, 2) end\nreturn T\n",
+    )?;
+    let suite_init = root.join("suite_init.lua");
+    std::fs::write(
+        &suite_init,
+        format!(
+            "vim.opt.runtimepath:prepend('{}')\nlocal mt = require('mini.test')\nmt.setup({{ silent = true }})\nmt.run()\n",
+            plugin.replace('\\', "/")
+        ),
+    )?;
+    let output = run_native_mini(&["-u", suite_init.to_str().unwrap()], &root.join("suite"));
+    assert!(!output.status.success(), "M20 requires non-zero exit");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(combined.contains("beta fails"), "{combined}");
+    assert!(combined.contains("Total number of cases:"), "{combined}");
+
+    // The vendored source is the fixed upstream commit, not the simplified
+    // test-fixture stub.
+    let vendored =
+        std::fs::read_to_string(std::path::Path::new(&plugin).join("lua/mini/test.lua"))?;
+    assert!(vendored.contains("*mini.test* Test Neovim plugins"));
+    assert!(vendored.contains("MiniTest.new_child_neovim = function"));
+    let stub = std::fs::read_to_string(fixture("debug/plugins/test-fixture/lua/mini/test.lua"))?;
+    assert!(!stub.contains("MiniTest.new_child_neovim"));
+    let upstream = std::fs::read_to_string(std::path::Path::new(&plugin).join("UPSTREAM.md"))?;
+    assert!(upstream.contains("40384662369322a4f7dfa9323f91e8b0b17b33f0"));
     Ok(())
 }
