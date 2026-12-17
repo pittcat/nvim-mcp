@@ -10,7 +10,9 @@ server. The working instance is not modified. The sandbox runs with the
 current user's permissions, so process isolation is not permission isolation.
 
 Read `references/connection-safety.md` first, especially the trusted
-configuration rule.
+configuration rule. For open-ended discovery and anomaly minimization read
+`references/exploration.md`; for screen/floating-window assertions read
+`references/ui-testing.md`.
 
 ## User instance and sandbox
 
@@ -56,25 +58,40 @@ it; do not substitute tools that do not exist.
    call renews the idle lifetime and `action: "list"` reports
    `remaining_ms` and `expired`.
 4. **Establish the baseline.** Call `debug_run_tests` with `experiment_id`,
-   `runner` (`auto` default, `plenary`, `mini` or `lua`), `file` and
-   optional `timeout_ms` (default 120000, maximum 600000), `cursor`,
-   `limit`. The response has structured `counts` (`pass`, `fail`, `error`,
-   `skip`), `failure_names`, per-failure snippets in `failures`,
+   `runner` (`auto` default, `plenary`, `mini` or `lua`), selection fields,
+   `timeout_ms` (default 120000, maximum 600000), `cursor` and `limit`. The
+   response has structured `counts` (`pass`, `fail`, `error`, `skip`),
+   `status`, `complete`, `reason`, `incomplete_reasons`, `skips`, `notes`,
+   `cases`, `failure_names`, per-failure snippets in `failures`,
    `report_path` (complete report on disk), `exit_code`, `timed_out`,
-   `parsed` and `page` fields (`page.cursor`, `page.returned`,
-   `page.total`, `page.next_cursor`). The same runner is available as a
-   `tests` step in `debug_sandbox` `action: "run"` or
-   `debug_reproduce_issue`.
+   `parsed`, `exit_code_conflict`, `run_id` and `page` fields
+   (`page.cursor`, `page.returned`, `page.total`, `page.next_cursor`). The
+   same runner and selection are available as a `tests` step in
+   `debug_sandbox` `action: "run"` or `debug_reproduce_issue`; any non-passing
+   test run stops the replay.
+   - Selection: the default `scope` is a single `file`. With explicit
+     `runner: "mini"`, `scope: "suite"` collects `tests/**/test_*.lua` under
+     `project_dir` (declared plugin roots may be passed; copy mode maps them
+     to the private copy); `scope: "case"` uses `file` plus `case_id`;
+     `scope: "at_location"` uses `file` plus 1-based `line`. Ambiguous or
+     unmatched selections are not silently widened to the full suite.
    - Prerequisites: `plenary` needs `lua/plenary/busted.lua` on the
-     experiment runtimepath (plenary.nvim); `mini` needs
-     `lua/mini/test.lua` (mini.nvim); `lua` needs no plugin and uses the
-     contract "first stdout line is a JSON object with pass/fail/error/skip
-     and optional failures".
+     experiment runtimepath (plenary.nvim); `mini` needs the pinned upstream
+     `lua/mini/test.lua` (a simplified stand-in is rejected as
+     `runner_invalid`); `lua` needs no plugin and uses the contract "first
+     stdout line is a JSON object with pass/fail/error/skip and optional
+     failures".
    - Missing runner: the call fails with `error_type: "runner_missing"`.
      Never report that as zero passing tests. Degrade by writing a minimal
      `command` or `lua` step sequence that exercises the specific behavior
      and state explicitly in the report that full-suite coverage is not
      available.
+   - Verdict order is timeout, protocol/startup error, incomplete or empty
+     set, case failure, all skipped, then pass. A failed summary with exit
+     code zero or a passing summary with abnormal exit is reported as such.
+     Completed cases are kept on timeout. For a stored run, pass `run_id`
+     with `cursor`/`limit` for read-only pagination; never combine `run_id`
+     with execution selectors.
 5. **Edit the plugin.**
    - `link`: the original directory is placed on `runtimepath`; edits are
      visible immediately. The plan marks `隔离不成立`
@@ -143,6 +160,26 @@ it; do not substitute tools that do not exist.
    `cleanup.directory_removed`. `action: "list"` must not show a live
    experiment. If cleanup fails, report the remaining PID and directory.
 
+## Exploratory verification
+
+When no specific defect is known, follow `references/exploration.md`:
+read the public contract and record a baseline first; keep an explicit budget
+and planned coverage (normal, boundary, error, lifecycle); use a persistent
+UI with `screen_wait` and probes rather than fixed delays; replay every
+suspected anomaly twice from a clean instance and minimize steps while
+re-verifying the original assertions; merge triggers that share one root
+cause; trust cold start over reload; preserve unrelated baseline failures;
+and report remaining untested behavior and cleanup. A visual preference
+without a contract basis is not a defect, and a one-off unreproduced flicker
+is an open question, not a confirmed fix.
+
+## Regression tests
+
+After a confirmed fix, convert the minimal reproduction into a project-owned
+`mini.test` test that runs without MCP or the agent. It must fail on the
+old version for the original reason and pass on the fixed version in a fresh
+process, and the full existing suite must show no new failures.
+
 ## Failure branches
 
 - `confirmation_required`: stop after showing the new plan, report
@@ -156,6 +193,12 @@ it; do not substitute tools that do not exist.
   coverage gap.
 - Test `timeout`: completed cases are kept in `counts`; the run is
   incomplete and must be reported as such.
+- Incomplete/empty/skipped run: `complete: false` or `status` of `incomplete`,
+  `empty` or `skipped` is never a passing verification; report the reason and
+  incomplete reasons, and keep partial skips separate from passes.
+- `runner_invalid`: a mini.test stand-in failed the pinned source check; use
+  the real upstream file instead of treating it as a missing runner or zero
+  passes.
 - Reload `errors`: fix or report the failing script; other modules and
   scripts still reloaded.
 - Invalid key sequence: the step fails with the original sequence and later
@@ -166,7 +209,8 @@ it; do not substitute tools that do not exist.
 - Experiment ID, mode, plugin source (`copy` or `link`), PID, private root
   and `isolation_not_guaranteed`.
 - Plugin revision (commit or diff summary) before and after.
-- Test counts, failure names, exit code, report path and any timeout.
+- Test counts, failure names, exit code, report path, `run_id`, `status`,
+  `complete`, `reason`, incomplete reasons, skips, notes and any timeout.
 - Reload `reloaded`, `skipped` and `errors`.
 - Assertions with expected and actual values.
 - Cleanup result and residual processes/directories.

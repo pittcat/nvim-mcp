@@ -6600,3 +6600,757 @@ return T
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// U4: PickerDemo normal control (V01-V30)
+// =============================================================================
+
+async fn picker_create(
+    service: &Mcp,
+    cols: u16,
+    rows: u16,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let created = create(
+        service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/picker-demo")],
+            "ui_backend": "persistent",
+            "cols": cols,
+            "rows": rows,
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    assert_eq!(created["data"]["status"], json!("ready"), "{created}");
+    Ok(created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string())
+}
+
+const PICKER_OBSERVE_LUA: &str = r#"
+local p = require('picker')
+local s = p.state()
+local win = vim.api.nvim_get_current_win()
+local buf = nil
+local mark_row, mark_hl = nil, nil
+local lines = {}
+if vim.api.nvim_win_is_valid(win) and vim.bo[vim.api.nvim_win_get_buf(win)].filetype == 'picker' then
+  buf = vim.api.nvim_win_get_buf(win)
+  lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local marks = vim.api.nvim_buf_get_extmarks(buf, -1, {0, 0}, {-1, -1}, {details = true})
+  for _, m in ipairs(marks) do
+    local d = m[4] or {}
+    if d.hl_group == 'PickerDemoSelection' then
+      mark_row = m[2]
+      mark_hl = d.hl_group
+    end
+  end
+end
+return {
+  open = s.open,
+  mode = s.mode,
+  query = s.query,
+  selected = s.selected,
+  filtered = s.filtered,
+  lines = lines,
+  mark_row = mark_row,
+  mark_hl = mark_hl,
+  chosen = _G.picker_selected or {},
+  closed = _G.picker_closed or 0,
+  current_win = win,
+  errmsg = vim.v.errmsg,
+}
+"#;
+
+fn picker_setup_lua(items_lua: &str) -> String {
+    format!(
+        r#"_G.picker_selected = {{}}
+_G.picker_closed = 0
+require('picker').setup({{
+  items = {items_lua},
+  on_select = function(item) table.insert(_G.picker_selected, item) end,
+  on_close = function() _G.picker_closed = _G.picker_closed + 1 end,
+}})
+return true"#
+    )
+}
+
+fn picker_observe_step() -> Value {
+    json!({ "type": "lua", "code": PICKER_OBSERVE_LUA })
+}
+
+fn picker_wait_step(condition: &str) -> Value {
+    json!({
+        "type": "lua",
+        "code": format!(
+            "local ok = vim.wait(2000, function() local s = require('picker').state(); return {condition} end, 10); return ok"
+        )
+    })
+}
+
+fn picker_lua_returned(report: &Value, index: usize) -> Value {
+    report["steps"][index]["result"]["returned"].clone()
+}
+
+#[tokio::test]
+async fn test_u4_picker_v01_v18_ui_contract() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    // V01/V02/V07-V10: default window content, geometry, single float and
+    // highlight movement with edge clamping.
+    let id = picker_create(&service, 80, 24).await?;
+    let report = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "query", "probe": "floats" },
+            { "type": "keys", "keys": "j", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "j", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "j", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "j", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "k", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "k", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "k", "mode": "input" },
+            picker_observe_step(),
+            { "type": "keys", "keys": "k", "mode": "input" },
+            picker_observe_step(),
+        ]),
+    )
+    .await?;
+    assert_eq!(report["data"]["run"]["completed"], json!(true), "{report}");
+    let floats1 = &report["data"]["run"]["steps"][2]["result"];
+    assert_eq!(floats1["count"], json!(1), "{floats1}");
+    let float1 = &floats1["floats"][0];
+    assert!(
+        float1["border"]
+            .as_array()
+            .is_some_and(|border| border.len() == 8
+                && border
+                    .iter()
+                    .all(|cell| cell.as_str().is_some_and(|text| !text.is_empty()))),
+        "expected resolved single border: {float1}"
+    );
+    assert_eq!(float1["relative"], json!("editor"), "{float1}");
+    assert_eq!(
+        float1["lines"],
+        json!(["alpha", "beta", "中文", "🙂"]),
+        "{float1}"
+    );
+    assert!(float1["screen"]["outer_row"].as_i64().unwrap() >= 0);
+    assert!(float1["screen"]["outer_col"].as_i64().unwrap() >= 0);
+    assert!(
+        float1["screen"]["outer_row"].as_i64().unwrap()
+            + float1["screen"]["outer_height"].as_i64().unwrap()
+            <= 24,
+        "{float1}"
+    );
+    assert!(
+        float1["screen"]["outer_col"].as_i64().unwrap()
+            + float1["screen"]["outer_width"].as_i64().unwrap()
+            <= 80,
+        "{float1}"
+    );
+    let observe1 = picker_lua_returned(&report["data"]["run"], 3);
+    assert_eq!(observe1["mark_row"], json!(0), "{observe1}");
+    assert_eq!(
+        observe1["mark_hl"],
+        json!("PickerDemoSelection"),
+        "{observe1}"
+    );
+    assert_eq!(observe1["selected"], json!(1), "{observe1}");
+    assert_eq!(observe1["lines"], json!(["alpha", "beta", "中文", "🙂"]));
+    let floats2 = &report["data"]["run"]["steps"][5]["result"];
+    assert_eq!(
+        floats2["count"],
+        json!(1),
+        "re-open must keep one float: {floats2}"
+    );
+    assert_eq!(floats2["floats"][0]["win"], float1["win"]);
+    let expected_selected = [(7usize, 2i64, 1i64), (9, 3, 2), (11, 4, 3), (13, 4, 3)];
+    for (step, selected, row) in expected_selected {
+        let observe = picker_lua_returned(&report["data"]["run"], step);
+        assert_eq!(observe["selected"], json!(selected), "{observe}");
+        assert_eq!(observe["mark_row"], json!(row), "{observe}");
+        assert_eq!(
+            observe["lines"][row as usize].as_str(),
+            observe["filtered"][selected as usize - 1].as_str(),
+            "{observe}"
+        );
+    }
+    let expected_back = [(15usize, 3i64, 2i64), (17, 2, 1), (19, 1, 0), (21, 1, 0)];
+    for (step, selected, row) in expected_back {
+        let observe = picker_lua_returned(&report["data"]["run"], step);
+        assert_eq!(observe["selected"], json!(selected), "{observe}");
+        assert_eq!(observe["mark_row"], json!(row), "{observe}");
+    }
+    destroy(&service, &id).await?;
+
+    // V03/V04/V05: q and Esc close, PickerClose twice is silent.
+    let id = picker_create(&service, 80, 24).await?;
+    let closed = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "q", "mode": "input" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "<Esc>", "mode": "input" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+            { "type": "command", "command": "PickerClose" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+        ]),
+    )
+    .await?;
+    assert_eq!(closed["data"]["run"]["completed"], json!(true), "{closed}");
+    assert_eq!(
+        closed["data"]["run"]["steps"][3]["result"]["count"],
+        json!(0)
+    );
+    let after_q = picker_lua_returned(&closed["data"]["run"], 4);
+    assert_eq!(after_q["closed"], json!(1), "{after_q}");
+    assert_eq!(
+        closed["data"]["run"]["steps"][7]["result"]["count"],
+        json!(0)
+    );
+    let after_esc = picker_lua_returned(&closed["data"]["run"], 8);
+    assert_eq!(after_esc["closed"], json!(2), "{after_esc}");
+    assert_eq!(
+        closed["data"]["run"]["steps"][11]["result"]["count"],
+        json!(0)
+    );
+    let after_twice = picker_lua_returned(&closed["data"]["run"], 12);
+    assert_eq!(after_twice["errmsg"], json!(""), "{after_twice}");
+    assert_eq!(after_twice["closed"], json!(2), "{after_twice}");
+    destroy(&service, &id).await?;
+
+    // V12/V13/V14/V18/V17: filter, empty state, clear restores items, Esc
+    // returns to list mode, q is a query character while filtering.
+    let id = picker_create(&service, 80, 24).await?;
+    let filter = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "beta", "mode": "input" },
+            picker_wait_step("s.query == 'beta' and #s.filtered == 1"),
+            picker_observe_step(),
+            { "type": "keys", "keys": "<CR>", "mode": "input" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "zzz", "mode": "input" },
+            picker_wait_step("s.query == 'zzz' and #s.filtered == 0"),
+            picker_observe_step(),
+            { "type": "keys", "keys": "<BS><BS><BS>", "mode": "input" },
+            picker_wait_step("s.query == '' and #s.filtered == 4"),
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "beta", "mode": "input" },
+            picker_wait_step("s.query == 'beta' and #s.filtered == 1"),
+            { "type": "keys", "keys": "<Esc>", "mode": "input" },
+            picker_wait_step("s.mode == 'list'"),
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "q", "mode": "input" },
+            picker_wait_step("s.query == 'q'"),
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+        ]),
+    )
+    .await?;
+    assert_eq!(filter["data"]["run"]["completed"], json!(true), "{filter}");
+    let filtering = picker_lua_returned(&filter["data"]["run"], 5);
+    assert_eq!(filtering["mode"], json!("filter"), "{filtering}");
+    assert_eq!(filtering["query"], json!("beta"), "{filtering}");
+    assert_eq!(filtering["filtered"], json!(["beta"]), "{filtering}");
+    assert_eq!(filtering["lines"], json!(["beta", "beta"]), "{filtering}");
+    assert_eq!(filtering["mark_row"], json!(1), "{filtering}");
+    let chosen = picker_lua_returned(&filter["data"]["run"], 7);
+    assert_eq!(chosen["chosen"], json!(["beta"]), "{chosen}");
+    assert_eq!(chosen["open"], json!(false), "{chosen}");
+    let empty = picker_lua_returned(&filter["data"]["run"], 12);
+    assert_eq!(empty["lines"], json!(["zzz", "No matches"]), "{empty}");
+    assert_eq!(empty["selected"], json!(0), "{empty}");
+    assert_eq!(empty["mark_row"], Value::Null, "{empty}");
+    let restored = picker_lua_returned(&filter["data"]["run"], 15);
+    assert_eq!(
+        restored["lines"],
+        json!(["", "alpha", "beta", "中文", "🙂"]),
+        "{restored}"
+    );
+    assert_eq!(restored["selected"], json!(1), "{restored}");
+    assert_eq!(restored["filtered"], json!(["alpha", "beta", "中文", "🙂"]));
+    let escaped = picker_lua_returned(&filter["data"]["run"], 24);
+    assert_eq!(
+        filter["data"]["run"]["steps"][23]["result"]["count"],
+        json!(1)
+    );
+    assert_eq!(escaped["mode"], json!("list"), "{escaped}");
+    assert_eq!(escaped["query"], json!("beta"), "{escaped}");
+    assert_eq!(escaped["lines"], json!(["beta"]), "{escaped}");
+    assert_eq!(escaped["mark_row"], json!(0), "{escaped}");
+    let q_in_filter = picker_lua_returned(&filter["data"]["run"], 31);
+    assert_eq!(
+        filter["data"]["run"]["steps"][30]["result"]["count"],
+        json!(1)
+    );
+    assert_eq!(q_in_filter["query"], json!("q"), "{q_in_filter}");
+    assert_eq!(
+        q_in_filter["lines"],
+        json!(["q", "No matches"]),
+        "{q_in_filter}"
+    );
+    destroy(&service, &id).await?;
+
+    // V11: empty dataset shows No matches and Enter does not submit.
+    let id = picker_create(&service, 80, 24).await?;
+    let empty = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "query", "probe": "floats" },
+            { "type": "keys", "keys": "<CR>", "mode": "input" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+        ]),
+    )
+    .await?;
+    assert_eq!(empty["data"]["run"]["completed"], json!(true), "{empty}");
+    assert_eq!(
+        empty["data"]["run"]["steps"][2]["result"]["floats"][0]["lines"],
+        json!(["No matches"])
+    );
+    assert_eq!(
+        empty["data"]["run"]["steps"][4]["result"]["count"],
+        json!(1)
+    );
+    let empty_obs = picker_lua_returned(&empty["data"]["run"], 5);
+    assert_eq!(empty_obs["chosen"], json!([]), "{empty_obs}");
+    assert_eq!(empty_obs["selected"], json!(0));
+    destroy(&service, &id).await?;
+
+    // V15/V16: Chinese rendering and Emoji round trip.
+    let id = picker_create(&service, 80, 24).await?;
+    let special = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "中文", "mode": "input" },
+            picker_wait_step("s.query == '中文' and #s.filtered == 1"),
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "🙂", "mode": "input" },
+            picker_wait_step("s.query == '🙂' and #s.filtered == 1"),
+            { "type": "keys", "keys": "<CR>", "mode": "input" },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        special["data"]["run"]["completed"],
+        json!(true),
+        "{special}"
+    );
+    let chinese_float = &special["data"]["run"]["steps"][5]["result"]["floats"][0];
+    assert_eq!(
+        chinese_float["lines"],
+        json!(["中文", "中文"]),
+        "{chinese_float}"
+    );
+    assert!(
+        chinese_float["border"]
+            .as_array()
+            .is_some_and(|border| border.len() == 8
+                && border
+                    .iter()
+                    .all(|cell| cell.as_str().is_some_and(|text| !text.is_empty()))),
+        "expected resolved single border: {chinese_float}"
+    );
+    assert!(chinese_float["screen"]["outer_width"].as_i64().unwrap() >= 6);
+    let chinese_obs = picker_lua_returned(&special["data"]["run"], 6);
+    assert_eq!(chinese_obs["lines"], json!(["中文", "中文"]));
+    assert_eq!(chinese_obs["mark_row"], json!(1));
+    assert_eq!(
+        special["data"]["run"]["steps"][13]["result"]["count"],
+        json!(0)
+    );
+    let emoji_obs = picker_lua_returned(&special["data"]["run"], 14);
+    assert_eq!(emoji_obs["chosen"], json!(["🙂"]), "{emoji_obs}");
+    destroy(&service, &id).await?;
+
+    // V06: closing returns focus to the original right-hand split.
+    let id = picker_create(&service, 80, 24).await?;
+    let focus = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "lua", "code": "vim.cmd('vsplit'); vim.g.picker_right_win = vim.api.nvim_get_current_win(); return vim.g.picker_right_win" },
+            { "type": "command", "command": "PickerOpen" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+            { "type": "lua", "code": "return { current = vim.api.nvim_get_current_win(), right = vim.g.picker_right_win }" },
+            { "type": "query", "probe": "floats" },
+        ]),
+    )
+    .await?;
+    assert_eq!(focus["data"]["run"]["completed"], json!(true), "{focus}");
+    let after_focus = picker_lua_returned(&focus["data"]["run"], 5);
+    assert_eq!(
+        after_focus["current"], after_focus["right"],
+        "{after_focus}"
+    );
+    assert_eq!(
+        focus["data"]["run"]["steps"][6]["result"]["count"],
+        json!(0)
+    );
+    destroy(&service, &id).await?;
+
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_u4_picker_v19_v30_async_resize_lifecycle() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    // V19/V20: out-of-order async fetch keeps the latest query; a pending
+    // callback after close is ignored without errors.
+    let id = picker_create(&service, 80, 24).await?;
+    let async_run = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": r#"_G.picker_selected = {}
+_G.picker_closed = 0
+_G.picker_pending = {}
+require('picker').setup({
+  items = {'alpha','beta','中文','🙂'},
+  on_select = function(item) table.insert(_G.picker_selected, item) end,
+  on_close = function() _G.picker_closed = _G.picker_closed + 1 end,
+  fetch = function(query, cb) table.insert(_G.picker_pending, { query = query, cb = cb }) end,
+})
+return true"# },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "lua", "code": "local p = require('picker'); p.set_query('alpha'); p.set_query('beta'); return #_G.picker_pending" },
+            { "type": "lua", "code": r#"local beta_cb, alpha_cb
+for _, entry in ipairs(_G.picker_pending) do
+  if entry.query == 'beta' then beta_cb = entry.cb
+  elseif entry.query == 'alpha' then alpha_cb = entry.cb end
+end
+beta_cb({ 'beta' })
+vim.wait(300, function() local s = require('picker').state(); return #s.filtered == 1 and s.filtered[1] == 'beta' end)
+alpha_cb({ 'alpha' })
+vim.wait(100, function() return true end)
+local s = require('picker').state()
+return { pending = #_G.picker_pending, filtered = s.filtered, selected = s.selected, query = s.query, open = s.open }"# },
+            { "type": "lua", "code": r#"local p = require('picker')
+p.set_query('gamma')
+local entry = _G.picker_pending[#_G.picker_pending]
+p.close()
+entry.cb({ 'gamma' })
+vim.wait(100, function() return true end)
+local s = p.state()
+return { query = entry.query, open = s.open, filtered = s.filtered, errmsg = vim.v.errmsg, closed = _G.picker_closed }"# },
+            { "type": "query", "probe": "floats" },
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        async_run["data"]["run"]["completed"],
+        json!(true),
+        "{async_run}"
+    );
+    let pending_count = picker_lua_returned(&async_run["data"]["run"], 2);
+    assert_eq!(pending_count, json!(2), "{pending_count}");
+    let async_obs = picker_lua_returned(&async_run["data"]["run"], 3);
+    assert_eq!(async_obs["filtered"], json!(["beta"]), "{async_obs}");
+    assert_eq!(async_obs["selected"], json!(1), "{async_obs}");
+    assert_eq!(async_obs["query"], json!("beta"), "{async_obs}");
+    assert_eq!(async_obs["open"], json!(true), "{async_obs}");
+    let late_obs = picker_lua_returned(&async_run["data"]["run"], 4);
+    assert_eq!(late_obs["query"], json!("gamma"), "{late_obs}");
+    assert_eq!(late_obs["open"], json!(false), "{late_obs}");
+    assert_eq!(late_obs["filtered"], json!([]), "{late_obs}");
+    assert_eq!(late_obs["errmsg"], json!(""), "{late_obs}");
+    assert_eq!(
+        async_run["data"]["run"]["steps"][5]["result"]["count"],
+        json!(0)
+    );
+    destroy(&service, &id).await?;
+
+    // V22/V23: resizing keeps the border inside 32x10 and preserves filter
+    // query and selection through shrink and restore.
+    let id = picker_create(&service, 80, 24).await?;
+    let lua_geometric_fit = |cols: u32, rows: u32| -> String {
+        format!(
+            r#"local ok = vim.wait(2000, function()
+  local win = nil
+  for _, id in ipairs(vim.api.nvim_list_wins()) do
+    local ok_buf, buf = pcall(vim.api.nvim_win_get_buf, id)
+    if ok_buf and vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == 'picker' then win = id end
+  end
+  if not win then return false end
+  local cfg = vim.api.nvim_win_get_config(win)
+  local pos = vim.api.nvim_win_get_position(win)
+  return pos[1] >= 0 and pos[2] >= 0
+    and pos[1] + (cfg.height or 0) + 2 <= {rows}
+    and pos[2] + (cfg.width or 0) + 2 <= {cols}
+end)
+return ok"#
+        )
+    };
+    let resize_run = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua("{'alpha','beta','中文','🙂'}") },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "/", "mode": "input" },
+            { "type": "keys", "keys": "a", "mode": "input" },
+            picker_wait_step("s.query == 'a' and #s.filtered == 2"),
+            { "type": "resize", "width": 32, "height": 10 },
+            { "type": "lua", "code": lua_geometric_fit(32, 10) },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "resize", "width": 80, "height": 24 },
+            { "type": "lua", "code": lua_geometric_fit(80, 24) },
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+            { "type": "command", "command": "PickerClose" },
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        resize_run["data"]["run"]["completed"],
+        json!(true),
+        "{resize_run}"
+    );
+    assert_eq!(
+        picker_lua_returned(&resize_run["data"]["run"], 6),
+        json!(true),
+        "window must fit 32x10: {resize_run}"
+    );
+    let narrow = &resize_run["data"]["run"]["steps"][7]["result"]["floats"][0];
+    assert!(narrow["screen"]["outer_row"].as_i64().unwrap() >= 0);
+    assert!(narrow["screen"]["outer_col"].as_i64().unwrap() >= 0);
+    assert!(
+        narrow["screen"]["outer_row"].as_i64().unwrap()
+            + narrow["screen"]["outer_height"].as_i64().unwrap()
+            <= 10,
+        "{narrow}"
+    );
+    assert!(
+        narrow["screen"]["outer_col"].as_i64().unwrap()
+            + narrow["screen"]["outer_width"].as_i64().unwrap()
+            <= 32,
+        "{narrow}"
+    );
+    let narrow_obs = picker_lua_returned(&resize_run["data"]["run"], 8);
+    assert_eq!(narrow_obs["query"], json!("a"), "{narrow_obs}");
+    assert_eq!(narrow_obs["selected"], json!(1), "{narrow_obs}");
+    assert_eq!(
+        narrow_obs["filtered"],
+        json!(["alpha", "beta"]),
+        "{narrow_obs}"
+    );
+    assert_eq!(
+        picker_lua_returned(&resize_run["data"]["run"], 10),
+        json!(true),
+        "window must fit 80x24 again: {resize_run}"
+    );
+    let big_obs = picker_lua_returned(&resize_run["data"]["run"], 12);
+    assert_eq!(big_obs["query"], json!("a"), "{big_obs}");
+    assert_eq!(big_obs["selected"], json!(1), "{big_obs}");
+    assert_eq!(big_obs["filtered"], json!(["alpha", "beta"]), "{big_obs}");
+    destroy(&service, &id).await?;
+
+    // V24: a hundred-item list scrolls so the 90th selection stays visible
+    // and keeps its index.
+    let items: Vec<String> = (1..=100)
+        .map(|index| format!("'item-{index:03}'"))
+        .collect();
+    let items_lua = format!("{{{}}}", items.join(","));
+    let id = picker_create(&service, 80, 24).await?;
+    let many = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": picker_setup_lua(&items_lua) },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "j".repeat(89), "mode": "input" },
+            picker_wait_step("s.selected == 90"),
+            { "type": "query", "probe": "floats" },
+            picker_observe_step(),
+        ]),
+    )
+    .await?;
+    assert_eq!(many["data"]["run"]["completed"], json!(true), "{many}");
+    let many_obs = picker_lua_returned(&many["data"]["run"], 5);
+    assert_eq!(many_obs["selected"], json!(90), "{many_obs}");
+    let lines = array(&many_obs["lines"]);
+    assert!(lines.len() <= 8, "window view is bounded: {many_obs}");
+    assert!(
+        lines.iter().all(|line| line.as_str() != Some("item-001")),
+        "scrolled past the start: {many_obs}"
+    );
+    assert_eq!(
+        lines.as_slice()[many_obs["mark_row"].as_u64().unwrap() as usize],
+        json!("item-090"),
+        "{many_obs}"
+    );
+    let many_float = &many["data"]["run"]["steps"][4]["result"]["floats"][0];
+    assert!(
+        many_float["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "item-090"),
+        "{many_float}"
+    );
+    destroy(&service, &id).await?;
+
+    // V25-V30: lifecycle leaves no buffers/autocmds, preserves host mapping,
+    // other namespace marks and unrelated floats, and selects once.
+    let id = picker_create(&service, 80, 24).await?;
+    let lifecycle = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": r#"_G.picker_selected = {}
+_G.picker_closed = 0
+require('picker').setup({
+  items = {'alpha','beta','中文','🙂'},
+  on_select = function(item) table.insert(_G.picker_selected, item) end,
+  on_close = function() _G.picker_closed = _G.picker_closed + 1 end,
+})
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'HOST', 'TEXT' })
+vim.keymap.set('n', 'q', '<cmd>let g:host_q = 1<CR>', { buffer = 0 })
+_G.other_ns = vim.api.nvim_create_namespace('OtherNs')
+vim.api.nvim_buf_set_extmark(0, _G.other_ns, 0, 0, { end_row = 0, end_col = 4 })
+local obuf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(obuf, 0, -1, false, { 'OTHER FLOAT' })
+_G.other_win = vim.api.nvim_open_win(obuf, false, {
+  relative = 'editor', anchor = 'NW', row = 0, col = 60, width = 12, height = 1, border = 'single'
+})
+_G.baseline_buffers = #vim.api.nvim_list_bufs()
+local ok_group, group_events = pcall(vim.api.nvim_get_autocmds, { group = 'PickerDemo' })
+_G.baseline_autocmds = ok_group and #group_events or 0
+_G.baseline_mapping = vim.fn.maparg('q', 'n', false, true).rhs
+return { buffers = _G.baseline_buffers, autocmds = _G.baseline_autocmds, mapping = _G.baseline_mapping }"# },
+            { "type": "lua", "code": r#"for _ = 1, 10 do
+  vim.cmd('PickerOpen')
+  vim.cmd('PickerClose')
+end
+local marks = vim.api.nvim_buf_get_extmarks(0, _G.other_ns, {0, 0}, {-1, -1}, {details = false})
+local other_valid = vim.api.nvim_win_is_valid(_G.other_win)
+local other_lines = {}
+if other_valid then
+  other_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(_G.other_win), 0, -1, false)
+end
+local ok_group, group_events = pcall(vim.api.nvim_get_autocmds, { group = 'PickerDemo' })
+return {
+  buffers = #vim.api.nvim_list_bufs(),
+  autocmds = ok_group and #group_events or 0,
+  mapping = vim.fn.maparg('q', 'n', false, true).rhs,
+  marks = #marks,
+  other_valid = other_valid,
+  other_lines = other_lines,
+  closed = _G.picker_closed,
+}"# },
+            { "type": "command", "command": "PickerOpen" },
+            { "type": "keys", "keys": "j", "mode": "input" },
+            { "type": "keys", "keys": "<CR>", "mode": "input" },
+            { "type": "lua", "code": r#"local marks = vim.api.nvim_buf_get_extmarks(0, _G.other_ns, {0, 0}, {-1, -1}, {details = false})
+local other_valid = vim.api.nvim_win_is_valid(_G.other_win)
+local other_lines = {}
+if other_valid then
+  other_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(_G.other_win), 0, -1, false)
+end
+return {
+  chosen = _G.picker_selected,
+  marks = #marks,
+  other_valid = other_valid,
+  other_lines = other_lines,
+  closed = _G.picker_closed,
+  mapping = vim.fn.maparg('q', 'n', false, true).rhs,
+}"# },
+            { "type": "query", "probe": "floats" },
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        lifecycle["data"]["run"]["completed"],
+        json!(true),
+        "{lifecycle}"
+    );
+    let baseline = picker_lua_returned(&lifecycle["data"]["run"], 0);
+    let after_loops = picker_lua_returned(&lifecycle["data"]["run"], 1);
+    assert_eq!(after_loops["buffers"], baseline["buffers"], "{after_loops}");
+    assert_eq!(
+        after_loops["autocmds"], baseline["autocmds"],
+        "{after_loops}"
+    );
+    assert_eq!(after_loops["mapping"], baseline["mapping"], "{after_loops}");
+    assert_eq!(after_loops["marks"], json!(1), "{after_loops}");
+    assert_eq!(after_loops["other_valid"], json!(true), "{after_loops}");
+    assert_eq!(after_loops["other_lines"], json!(["OTHER FLOAT"]));
+    assert_eq!(after_loops["closed"], json!(10), "{after_loops}");
+    let selected_once = picker_lua_returned(&lifecycle["data"]["run"], 5);
+    assert_eq!(selected_once["chosen"], json!(["beta"]), "{selected_once}");
+    assert_eq!(selected_once["closed"], json!(11), "{selected_once}");
+    assert_eq!(selected_once["marks"], json!(1), "{selected_once}");
+    assert_eq!(selected_once["other_valid"], json!(true), "{selected_once}");
+    assert_eq!(selected_once["other_lines"], json!(["OTHER FLOAT"]));
+    assert_eq!(selected_once["mapping"], baseline["mapping"]);
+    let remaining_floats = &lifecycle["data"]["run"]["steps"][6]["result"];
+    assert_eq!(remaining_floats["count"], json!(1), "{remaining_floats}");
+    assert_eq!(
+        remaining_floats["floats"][0]["lines"],
+        json!(["OTHER FLOAT"]),
+        "{remaining_floats}"
+    );
+    destroy(&service, &id).await?;
+
+    service.cancel().await?;
+    Ok(())
+}
