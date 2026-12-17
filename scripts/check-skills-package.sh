@@ -16,6 +16,13 @@ expected=(
   "skills/nvim-debug/SKILL.md"
   "skills/nvim-debug/references/symptoms.md"
   "skills/nvim-plugin-dev/SKILL.md"
+  "skills/nvim-plugin-dev/references/exploration.md"
+  "skills/nvim-plugin-dev/references/ui-testing.md"
+  "skills/nvim-plugin-dev/references/mini-test.md"
+  "skills/nvim-plugin-dev/references/regression.md"
+  "skills/nvim-plugin-dev/templates/minimal_init.lua"
+  "skills/nvim-plugin-dev/templates/test_plugin.lua"
+  "skills/nvim-plugin-dev/templates/test_ui.lua"
   "skills/nvim-config-fix/SKILL.md"
   "skills/nvim-lsp-debug/SKILL.md"
   "skills/nvim-performance/SKILL.md"
@@ -55,11 +62,17 @@ check_binary() {
   local label="$2"
   local run_dir="$work/run-$label"
 
-  mkdir -p "$run_dir/bin" "$run_dir/home" "$run_dir/skills"
+  mkdir -p "$run_dir/bin" "$run_dir/home" "$run_dir/skills" "$run_dir/no-nvim"
   cp "$source_bin" "$run_dir/bin/nvim-mcp"
+  # Make sure the install path never launches an editor: any accidental nvim
+  # invocation fails fast.
+  printf '#!/bin/sh\nexit 99\n' >"$run_dir/no-nvim/nvim"
+  chmod +x "$run_dir/no-nvim/nvim"
 
   (
     cd "$run_dir"
+    saved_path="$PATH"
+    export PATH="$run_dir/no-nvim:$PATH"
     export HOME="$run_dir/home"
     export XDG_CONFIG_HOME="$run_dir/home/config"
     export XDG_DATA_HOME="$run_dir/home/data"
@@ -84,8 +97,17 @@ check_binary() {
     done
     test -s "$run_dir/skills/nvim-debug/references/symptoms.md"
     test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
-
-    python3 "$repo_root/tests/skills_lua.py" "$run_dir/skills"
+    for rel in \
+      nvim-plugin-dev/references/exploration.md \
+      nvim-plugin-dev/references/ui-testing.md \
+      nvim-plugin-dev/references/mini-test.md \
+      nvim-plugin-dev/references/regression.md \
+      nvim-plugin-dev/templates/minimal_init.lua \
+      nvim-plugin-dev/templates/test_plugin.lua \
+      nvim-plugin-dev/templates/test_ui.lua; do
+      test -s "$run_dir/skills/$rel"
+      cmp -s "$repo_root/skills/$rel" "$run_dir/skills/$rel"
+    done
 
     "$bin" skills install --dir "$run_dir/skills" --dry-run >reinstall.txt
     grep -q "0 create" reinstall.txt
@@ -99,6 +121,10 @@ check_binary() {
 
     "$bin" skills install --dir "$run_dir/skills" --force >force.txt
     grep -q "^name: nvim-mcp$" "$run_dir/skills/nvim-mcp/SKILL.md"
+
+    # The Lua skill checks legitimately run Neovim; restore the real PATH.
+    export PATH="$saved_path"
+    python3 "$repo_root/tests/skills_lua.py" "$run_dir/skills"
 
     say "offline list/install checks verified for $label"
   )

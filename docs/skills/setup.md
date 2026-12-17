@@ -25,8 +25,22 @@ nvim-mcp skills install nvim-debug --dir "$HOME/.claude/skills" --dry-run
 ```
 
 Remove `--dry-run` to write. Each entry is installed as
-`DIR/<name>/SKILL.md` plus its `references/`. Omit the names to install all
-nine.
+`DIR/<name>/SKILL.md` plus its `references/` (and `templates/` for
+`nvim-plugin-dev`). Omit the names to install all nine. Installing
+`nvim-plugin-dev` alone provides the main guide, five references
+(`connection-safety.md`, `exploration.md`, `ui-testing.md`, `mini-test.md`,
+`regression.md`) and three regression templates (`minimal_init.lua`,
+`test_plugin.lua`, `test_ui.lua`). All of it is embedded in the binary and
+needs neither the source tree nor Neovim.
+
+The skill is documentation plus templates. It does not bundle mini.test or
+any Neovim plugin dependency: the target project must provide `mini.test`
+(for example from a local mini.nvim checkout on `runtimepath`). The standalone
+test entry documents the offline convention with `NVIM_PLUGIN_DEPS`: pass a
+comma-separated list of local dependency directories (no download step), or
+add the dependency to the project's own test entry. When mini.test is not
+installed in an experiment, `debug_run_tests` reports `runner_missing`
+instead of zero passing tests.
 
 Rules:
 

@@ -355,3 +355,23 @@ window capture with a live Kitty display, and the long-running stress gates
 (S1-S8) require dedicated desktop/Agent runners and are recorded as unverified
 in `docs/reports/neovim-ui-terminal-verification.md`; simulated-model and
 synthetic tests do not replace them.
+
+## Plugin development regression plan: distribution (U6, 2026-12-17)
+
+The `nvim-plugin-dev` skill now ships five references
+(`connection-safety.md`, `exploration.md`, `ui-testing.md`, `mini-test.md`,
+`regression.md`) and three templates (`minimal_init.lua`, `test_plugin.lua`,
+`test_ui.lua`). Offline distribution evidence:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| C01 | `cargo test --test skills_catalog --test skills_cli --test skills_install` | verified: nine entries, unique nvim-plugin-dev entry |
+| C02/C11 | same install tests, byte comparison with source/shared files | verified: full install contains all references/templates and shared safety bytes |
+| C03/C04/C05/C06/C09/C10 | `tests/skills_install.rs` + `scripts/check-skills-package.sh` | verified: dry run writes nothing, reinstall skips, conflicts block the batch, force preserves extras, spaces/Chinese paths, fake `nvim` fails fast so install never starts an editor |
+| C07/C08/C15 | `tests/skills_install.rs` | verified: symlinked template directory rejected, occupied reference path blocks without partial writes, instantiating a copied template leaves the installed template bytes unchanged |
+| C12 | `installed_plugin_dev_references_resolve_without_the_source_tree` | verified: installed SKILL.md references resolve inside the installed skill |
+| C13 | `scripts/check-skills-package.sh` | verified for the Cargo artifact: package list contains every skill file; release build from the crate with `--offline`; installed template/ref bytes match the repository; `python3 tests/skills_lua.py` 12 checks passed. Nix binary skipped (nix not installed) and recorded as unverified |
+| C14 | `tests/skills_cli.rs::setup_prints_the_embedded_offline_guide` + `docs/skills/setup.md` | verified: setup guide states mini.test is an independent target-project dependency and documents the offline `NVIM_PLUGIN_DEPS` convention |
+
+C07-C15 installation checks use the built binary with proxy variables pointed
+at a closed port and `CARGO_NET_OFFLINE=true`; no network is used.

@@ -139,6 +139,21 @@ fn full_install_is_byte_identical_in_a_directory_with_spaces_and_chinese() {
             .join("symptoms.md")
             .is_file()
     );
+    for relative in [
+        "references/connection-safety.md",
+        "references/exploration.md",
+        "references/ui-testing.md",
+        "references/mini-test.md",
+        "references/regression.md",
+        "templates/minimal_init.lua",
+        "templates/test_plugin.lua",
+        "templates/test_ui.lua",
+    ] {
+        assert!(
+            target.join("nvim-plugin-dev").join(relative).is_file(),
+            "missing nvim-plugin-dev/{relative}"
+        );
+    }
 }
 
 #[test]
@@ -295,6 +310,114 @@ fn empty_and_path_like_names_fail() {
         assert!(!output.status.success(), "accepted {name}");
         assert!(!target.exists(), "wrote for {name}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_template_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = temp.path().join("skills");
+    let skill = target.join("nvim-plugin-dev");
+    fs::create_dir_all(&skill).unwrap();
+    symlink(&outside, skill.join("templates")).unwrap();
+
+    let output = run(
+        &[
+            "skills",
+            "install",
+            "nvim-plugin-dev",
+            "--dir",
+            target.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("symbolic link"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn occupied_reference_directory_blocks_install_without_partial_writes() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    let skill = target.join("nvim-plugin-dev");
+    fs::create_dir_all(&skill).unwrap();
+    let occupied = skill.join("references");
+    fs::write(&occupied, "occupied\n").unwrap();
+
+    let output = install(&target, &["nvim-plugin-dev"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not a directory"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!skill.join("SKILL.md").exists(), "partial install wrote files");
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "occupied\n");
+}
+
+#[test]
+fn installed_plugin_dev_references_resolve_without_the_source_tree() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("installed skills");
+    assert_ok(&install(&target, &["nvim-plugin-dev"]));
+    let skill_dir = target.join("nvim-plugin-dev");
+    let text = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+    let mut rest = text.as_str();
+    let mut checked = 0usize;
+    while let Some(start) = rest.find("references/") {
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '`' | ')' | ',' | ';'))
+            .unwrap_or(after.len());
+        let relative = after[..end].trim_end_matches(['.', ':', '`']);
+        if relative.ends_with(".md") {
+            assert!(
+                skill_dir.join(relative).is_file(),
+                "installed skill lacks {relative}"
+            );
+            checked += 1;
+        }
+        rest = &after[end.max(1)..];
+    }
+    assert!(checked >= 3, "SKILL.md did not reference installed files");
+}
+
+#[test]
+fn installed_templates_can_be_instantiated_without_rewriting_the_original() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("skills");
+    assert_ok(&install(&target, &["nvim-plugin-dev"]));
+    let installed_templates = target.join("nvim-plugin-dev").join("templates");
+    let original_before = fs::read(installed_templates.join("test_plugin.lua")).unwrap();
+    let project = temp.path().join("new project");
+    fs::create_dir_all(project.join("tests")).unwrap();
+    fs::copy(
+        installed_templates.join("minimal_init.lua"),
+        project.join("tests/minimal_init.lua"),
+    )
+    .unwrap();
+    let template = fs::read_to_string(installed_templates.join("test_plugin.lua")).unwrap();
+    let instantiated = template
+        .replace(
+            "  -- @PROJECT_TEST_BODY@\n  error('replace @PROJECT_TEST_BODY@ before running this template')",
+            "  MiniTest.expect.equality(1, 1)",
+        );
+    assert!(!instantiated.contains("@PROJECT_TEST_BODY@"));
+    fs::write(project.join("tests/test_regression.lua"), instantiated).unwrap();
+    assert_eq!(
+        fs::read(installed_templates.join("test_plugin.lua")).unwrap(),
+        original_before,
+        "instantiating a template rewrote the installed skill"
+    );
 }
 
 #[cfg(unix)]

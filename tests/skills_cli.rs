@@ -183,6 +183,8 @@ fn setup_prints_the_embedded_offline_guide() {
         assert!(text.contains("claude mcp add"), "{text}");
         assert!(text.contains("debug_get_environment"), "{text}");
         assert!(text.contains("connection list"), "{text}");
+        assert!(text.contains("mini.test"), "{text}");
+        assert!(text.contains("NVIM_PLUGIN_DEPS"), "{text}");
     }
 }
 

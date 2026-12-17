@@ -136,6 +136,28 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
 }
 
 #[test]
+fn plugin_dev_skill_ships_references_and_templates() {
+    let plugin_dev = source_root().join("nvim-plugin-dev");
+    for relative in [
+        "references/connection-safety.md",
+        "references/exploration.md",
+        "references/ui-testing.md",
+        "references/mini-test.md",
+        "references/regression.md",
+        "templates/minimal_init.lua",
+        "templates/test_plugin.lua",
+        "templates/test_ui.lua",
+    ] {
+        let path = if relative == "references/connection-safety.md" {
+            source_root().join("shared").join("connection-safety.md")
+        } else {
+            plugin_dev.join(relative)
+        };
+        assert!(path.is_file(), "missing nvim-plugin-dev {relative}");
+    }
+}
+
+#[test]
 fn shared_safety_defines_old_server_fallbacks() {
     let contents =
         fs::read_to_string(source_root().join("shared").join("connection-safety.md")).unwrap();

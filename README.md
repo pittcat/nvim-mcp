@@ -146,7 +146,10 @@ nvim-mcp skills install nvim-debug --dir "$HOME/.claude/skills" --dry-run
 
 Remove `--dry-run` to write. The [Offline setup guide](docs/skills/setup.md)
 covers the Neovim plugin, Codex and Claude Code registration, connection
-verification and troubleshooting.
+verification and troubleshooting. The `nvim-plugin-dev` skill installs with
+its exploration/testing references and portable regression templates; it does
+not bundle `mini.test` itself, so the target project provides that dependency
+locally (the templates support an offline `NVIM_PLUGIN_DEPS` list).
 
 ## Upgrade notes
 
