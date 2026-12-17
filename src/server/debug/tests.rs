@@ -1149,6 +1149,20 @@ pub fn finalize_mini_events(
 
 fn resolve_absolute_file(sandbox: &Sandbox, file: &str) -> Result<PathBuf, String> {
     if let Some(root) = sandbox.root_path() {
+        let root_canonical = root
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve sandbox root: {e}"))?;
+        let plugin_canonicals: Vec<PathBuf> = sandbox
+            .plugin_roots
+            .iter()
+            .filter_map(|(_, plugin_root)| plugin_root.canonicalize().ok())
+            .collect();
+        let allowed = |resolved: &Path| {
+            resolved.starts_with(&root_canonical)
+                || plugin_canonicals
+                    .iter()
+                    .any(|plugin| resolved.starts_with(plugin))
+        };
         let candidate = PathBuf::from(file);
         let candidate = if candidate.is_absolute() {
             candidate
@@ -1157,26 +1171,16 @@ fn resolve_absolute_file(sandbox: &Sandbox, file: &str) -> Result<PathBuf, Strin
         };
         if let Ok(resolved) = candidate.canonicalize()
             && resolved.is_file()
+            && allowed(&resolved)
         {
-            let root_canonical = root
-                .canonicalize()
-                .map_err(|e| format!("cannot resolve sandbox root: {e}"))?;
-            if resolved.starts_with(&root_canonical) {
-                return Ok(resolved);
-            }
-            for (_, plugin_root) in &sandbox.plugin_roots {
-                if let Ok(plugin_canonical) = plugin_root.canonicalize()
-                    && resolved.starts_with(&plugin_canonical)
-                {
-                    return Ok(resolved);
-                }
-            }
+            return Ok(resolved);
         }
         if !PathBuf::from(file).is_absolute() {
-            for (_, plugin_root) in &sandbox.plugin_roots {
+            for plugin_root in &plugin_canonicals {
                 let candidate = plugin_root.join(file);
                 if let Ok(resolved) = candidate.canonicalize()
                     && resolved.is_file()
+                    && allowed(&resolved)
                 {
                     return Ok(resolved);
                 }
@@ -1298,6 +1302,139 @@ fn next_run_id() -> String {
 }
 
 const MINI_EVENT_LAUNCH: &str = "lua local ok, err = pcall(dofile, vim.env.NVIM_MCP_MINI_RUNNER); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end";
+
+/// Descendants of a test process collected before killing it (Linux /proc).
+fn process_descendants(pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        let mut queue = vec![pid];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(pid);
+        while let Some(current) = queue.pop() {
+            let task_dir = format!("/proc/{current}/task");
+            let Ok(tasks) = std::fs::read_dir(&task_dir) else {
+                continue;
+            };
+            for task in tasks.filter_map(Result::ok) {
+                let children_path = task.path().join("children");
+                let Ok(text) = std::fs::read_to_string(&children_path) else {
+                    continue;
+                };
+                for token in text.split_whitespace() {
+                    if let Ok(child) = token.parse::<u32>()
+                        && seen.insert(child)
+                    {
+                        found.push(child);
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+        found
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Signal 0 only tests existence; our own child is never pgroup leader
+        // outside this run and the pid was collected from its tree.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn wait_processes_gone(pids: &[u32], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        if !pids.iter().copied().any(process_alive) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kill the test process and every descendant collected before the kill.
+/// Returns the pids that were signaled so callers can verify reaping.
+fn kill_process_tree(pid: u32) -> Vec<u32> {
+    let descendants = process_descendants(pid);
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    for descendant in &descendants {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(*descendant as i32, libc::SIGKILL);
+        }
+    }
+    let mut pids = vec![pid];
+    pids.extend(descendants);
+    pids
+}
+
+fn reap_direct(pid: u32) {
+    #[cfg(unix)]
+    {
+        let mut status = 0;
+        for _ in 0..50 {
+            let result = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+            if result == pid as i32 || result < 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+/// owns a spawned test process tree for the whole run; dropping the future
+/// or the guard kills the tree, so cancellation leaves no task-owned process.
+struct ProcessGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn kill(&mut self) -> Vec<u32> {
+        match self.pid {
+            Some(pid) => kill_process_tree(pid),
+            None => Vec::new(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            let killed = kill_process_tree(pid);
+            reap_direct(pid);
+            let descendants: Vec<u32> = killed.into_iter().filter(|p| *p != pid).collect();
+            wait_processes_gone(&descendants, Duration::from_millis(500));
+        }
+    }
+}
 
 fn find_test_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1551,8 +1688,12 @@ pub async fn run_tests(
         .clamp(MIN_TEST_TIMEOUT_MS, MAX_TEST_TIMEOUT_MS);
     let timeout = Duration::from_millis(timeout_ms);
     let started = Instant::now();
-    ensure_runner_available(sandbox, runner, timeout.min(Duration::from_secs(5))).await?;
-    let remaining = timeout.saturating_sub(started.elapsed());
+    let deadline = started + timeout;
+    let precheck_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(5));
+    ensure_runner_available(sandbox, runner, precheck_budget).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
 
     let root = sandbox
         .root_path()
@@ -1625,9 +1766,13 @@ pub async fn run_tests(
         );
     }
 
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn().map_err(|e| TestRunError::Execution {
         message: format!("cannot start test process {NVIM_BIN}: {e}"),
     })?;
+    let child_pid = child.id().unwrap_or(0);
+    let mut process_guard = (child_pid != 0).then(|| ProcessGuard::new(child_pid));
     let stdout_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let stderr_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let stdout_task = child
@@ -1641,10 +1786,25 @@ pub async fn run_tests(
 
     let wait_result = tokio::time::timeout(remaining, child.wait()).await;
     let (status, timed_out) = match wait_result {
-        Ok(result) => (result.ok(), false),
+        Ok(result) => {
+            if let Some(guard) = process_guard.as_mut() {
+                guard.disarm();
+            }
+            (result.ok(), false)
+        }
         Err(_) => {
+            let killed = process_guard
+                .as_mut()
+                .map(ProcessGuard::kill)
+                .unwrap_or_default();
+            #[cfg(not(unix))]
             let _ = child.kill().await;
             let status = child.wait().await.ok();
+            if let Some(guard) = process_guard.as_mut() {
+                guard.disarm();
+            }
+            let descendants: Vec<u32> = killed.into_iter().filter(|p| *p != child_pid).collect();
+            wait_processes_gone(&descendants, Duration::from_millis(500));
             (status, true)
         }
     };

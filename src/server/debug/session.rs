@@ -1026,6 +1026,7 @@ mod tests {
                     process_reaped: true,
                     directory_removed: true,
                     notes: vec![],
+                    ..Default::default()
                 }),
                 last_error: None,
                 closed_ms: Some(0),

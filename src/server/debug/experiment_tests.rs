@@ -5571,11 +5571,7 @@ async fn test_u2_mini_events_hooks_and_selection() -> TestResult {
     assert_ne!(param_cases[0]["id"], param_cases[1]["id"], "{params}");
     let second_id = param_cases
         .iter()
-        .find(|case| {
-            case["id"]
-                .as_str()
-                .is_some_and(|id| id.contains("args") && id.contains("2"))
-        })
+        .find(|case| case["args"] == json!([2]))
         .and_then(|case| case["id"].as_str())
         .expect("second parametrized id")
         .to_string();
@@ -5983,5 +5979,624 @@ async fn test_u2_mini_events_hooks_and_selection() -> TestResult {
     destroy(&service, &id).await?;
     service.cancel().await?;
     drop(project);
+    Ok(())
+}
+
+// =============================================================================
+// U3: process ownership and isolation (S01-S20, X01-X15)
+// =============================================================================
+
+#[tokio::test]
+async fn test_u3_process_tree_deadlines_isolation_and_residuals() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+
+    // Project used by file-scope runs.
+    let project = token_dir("u3-project");
+    let tests = project.path().join("tests");
+    std::fs::create_dir_all(&tests)?;
+    std::fs::write(
+        tests.join("test_env.lua"),
+        r#"local T = MiniTest.new_set()
+T['private env'] = function()
+  MiniTest.expect.equality(vim.env.NVIM, nil)
+  MiniTest.expect.equality(vim.env.NVIM_LISTEN_ADDRESS, nil)
+  MiniTest.expect.equality(vim.fn.stdpath('config'):find('nvim-mcp-dbg-', 1, true) ~= nil, true)
+end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_hang_after_first.lua"),
+        r#"local T = MiniTest.new_set()
+T['first passes'] = function() MiniTest.expect.equality(1, 1) end
+T['second hangs'] = function() vim.wait(30000, function() return false end, 50) end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_no_finish.lua"),
+        r#"local T = MiniTest.new_set()
+T['exits early'] = function() vim.cmd('qa!') end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_exit_nonzero.lua"),
+        r#"local real_cmd = vim.cmd
+vim.cmd = function(...)
+  local args = { ... }
+  local first = tostring(args[1] or '')
+  if first:find('qa!', 1, true) then return real_cmd('cquit 3') end
+  return real_cmd(...)
+end
+local T = MiniTest.new_set()
+T['passes'] = function() MiniTest.expect.equality(1, 1) end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_child_hang.lua"),
+        r#"local T = MiniTest.new_set()
+T['spawns child then hangs'] = function()
+  local child = MiniTest.new_child_neovim()
+  child.start()
+  local pid = child.lua_get('vim.fn.getpid()')
+  local file = io.open('x08_child.pid', 'w')
+  if file then file:write(tostring(pid)); file:close() end
+  vim.wait(60000, function() return false end, 50)
+end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_noisy.lua"),
+        r#"local T = MiniTest.new_set()
+T['writes lots of output'] = function()
+  io.stdout:write(string.rep('x', 2 * 1024 * 1024))
+  io.stdout:flush()
+  io.stderr:write(string.rep('y', 2 * 1024 * 1024))
+  io.stderr:flush()
+end
+return T
+"#,
+    )?;
+    let pass_file = token_dir("u3-pass");
+    let pass_path = pass_file.path().join("pass_mini.lua");
+    std::fs::write(
+        &pass_path,
+        "local T = MiniTest.new_set()\nT['passes'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+
+    let project_path = project.path().display().to_string();
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream"), project_path],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // S13/S14: the test child does not inherit NVIM addresses and uses the
+    // private XDG config.
+    let env = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_env.lua" }),
+    )
+    .await?;
+    assert_eq!(env["data"]["counts"]["pass"], json!(1), "{env}");
+
+    // S09: traversal / outside file is rejected and the sentinel is untouched.
+    let sentinel_dir = token_dir("u3-sentinel");
+    let sentinel = sentinel_dir.path().join("outside.lua");
+    std::fs::write(&sentinel, "return { secret = true }\n")?;
+    let outside = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": sentinel.display().to_string() }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        outside.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("invalid_test_request")),
+        "{outside}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel)?,
+        "return { secret = true }\n"
+    );
+
+    // X03: first case completion is kept when the second case hangs.
+    let hang_started = std::time::Instant::now();
+    let hang = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "file": "tests/test_hang_after_first.lua",
+            "timeout_ms": 500
+        }),
+    )
+    .await?;
+    assert!(hang_started.elapsed() < Duration::from_secs(5));
+    assert_eq!(hang["data"]["status"], json!("timeout"), "{hang}");
+    assert_eq!(hang["data"]["complete"], json!(false), "{hang}");
+    assert_eq!(hang["data"]["counts"]["pass"], json!(1), "{hang}");
+    assert!(
+        array(&hang["data"]["incomplete_reasons"])
+            .iter()
+            .any(|reason| reason.as_str().is_some_and(|r| r.contains("case 2"))),
+        "{hang}"
+    );
+
+    // X05: process exits without finish -> protocol incomplete.
+    let no_finish = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_no_finish.lua" }),
+    )
+    .await?;
+    assert_eq!(
+        no_finish["data"]["status"],
+        json!("incomplete"),
+        "{no_finish}"
+    );
+    assert_eq!(
+        no_finish["data"]["reason"],
+        json!("incomplete_events"),
+        "{no_finish}"
+    );
+
+    // X06: all pass then non-zero exit is reported as abnormal, not success.
+    let abnormal = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_exit_nonzero.lua" }),
+    )
+    .await?;
+    assert_eq!(abnormal["data"]["exit_code"], json!(3), "{abnormal}");
+    assert_eq!(abnormal["data"]["status"], json!("error"), "{abnormal}");
+    assert_eq!(
+        abnormal["data"]["reason"],
+        json!("abnormal_exit"),
+        "{abnormal}"
+    );
+    assert_eq!(abnormal["data"]["complete"], json!(false), "{abnormal}");
+
+    // X08/X20: a child holding the pipes is reaped with the parent, while an
+    // unrelated Neovim stays alive.
+    let unrelated = std::process::Command::new(super::sandbox::NVIM_BIN)
+        .args([
+            "--headless",
+            "--clean",
+            "-n",
+            "-i",
+            "NONE",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let unrelated_pid = unrelated.id();
+    let child_timeout = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "file": "tests/test_child_hang.lua",
+            "timeout_ms": 1000
+        }),
+    )
+    .await?;
+    assert_eq!(
+        child_timeout["data"]["status"],
+        json!("timeout"),
+        "{child_timeout}"
+    );
+    let child_gone = run(
+        &service,
+        &id,
+        json!([{
+            "type": "assert",
+            "lua": "vim.wait(1000, function() local lines = vim.fn.readfile('x08_child.pid'); if #lines == 0 then return false end; vim.fn.system({'kill', '-0', tostring(lines[1])}); return vim.v.shell_error ~= 0 end)",
+            "op": "eq",
+            "value": true
+        }]),
+    )
+    .await?;
+    assert_eq!(
+        child_gone["data"]["run"]["completed"],
+        json!(true),
+        "{child_gone}"
+    );
+    assert!(
+        process_exists(unrelated_pid)?,
+        "unrelated Neovim was killed"
+    );
+    let _ = unrelated.id();
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(unrelated_pid as i32, libc::SIGKILL);
+    }
+
+    // X10/X12: large output is drained and bounded; an unwritable archive
+    // path yields a warning and no fabricated report_path.
+    let noisy = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_noisy.lua" }),
+    )
+    .await?;
+    assert_eq!(noisy["data"]["status"], json!("passed"), "{noisy}");
+    assert!(
+        noisy["data"]["stdout_tail"].as_str().unwrap().len() <= 2100,
+        "stdout tail must be bounded: {noisy}"
+    );
+
+    // X13: a replay tests step timeout keeps later sentinel steps unexecuted.
+    let replay_timeout = run(
+        &service,
+        &id,
+        json!([
+            { "type": "tests", "file": "tests/test_hang_after_first.lua", "timeout_ms": 500 },
+            { "type": "lua", "code": "local f = io.open('x13_sentinel.txt', 'w'); if f then f:write('ran'); f:close() end; return true" }
+        ]),
+    )
+    .await?;
+    assert_eq!(replay_timeout["data"]["run"]["completed"], json!(false));
+    assert_eq!(step_status(&replay_timeout["data"]["run"], 0), "timeout");
+    let replay_sentinel = run(
+        &service,
+        &id,
+        json!([{ "type": "assert", "lua": "vim.fn.filereadable('x13_sentinel.txt') == 0", "op": "eq", "value": true }]),
+    )
+    .await?;
+    assert_eq!(replay_sentinel["data"]["run"]["completed"], json!(true));
+
+    // S16/S19: run ids are bound to their experiment and expire with it.
+    let second = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream"), project_path],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let second_id = second["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_run = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_env.lua" }),
+    )
+    .await?;
+    let run_id = first_run["data"]["run_id"].as_str().unwrap().to_string();
+    let cross = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": second_id, "run_id": run_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        cross.message.contains("unknown or expired run_id"),
+        "{}",
+        cross.message
+    );
+    destroy(&service, &second_id).await?;
+
+    // S07/S08: suite ambiguity and outside project_dir are rejected.
+    let p1 = token_dir("u3-suite-one");
+    let p2 = token_dir("u3-suite-two");
+    for dir in [p1.path(), p2.path()] {
+        std::fs::create_dir_all(dir.join("tests"))?;
+        std::fs::write(
+            dir.join("tests/test_same.lua"),
+            "local T = MiniTest.new_set()\nT['same'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+        )?;
+    }
+    let ambiguous_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                p1.path().display().to_string(),
+                p2.path().display().to_string()
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let ambiguous_id = ambiguous_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ambiguous = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": ambiguous_id, "runner": "mini", "scope": "suite" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ambiguous.message.contains("ambiguous"),
+        "{}",
+        ambiguous.message
+    );
+    let outside_project = token_dir("u3-outside-project");
+    std::fs::create_dir_all(outside_project.path().join("tests"))?;
+    let outside_suite = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": ambiguous_id,
+            "runner": "mini",
+            "scope": "suite",
+            "project_dir": outside_project.path().display().to_string()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        outside_suite.message.contains("outside the experiment"),
+        "{}",
+        outside_suite.message
+    );
+    let explicit = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": ambiguous_id,
+            "runner": "mini",
+            "scope": "suite",
+            "project_dir": p1.path().display().to_string()
+        }),
+    )
+    .await?;
+    assert_eq!(explicit["data"]["counts"]["pass"], json!(1), "{explicit}");
+    destroy(&service, &ambiguous_id).await?;
+
+    // S10: a symlink inside a plugin pointing outside is rejected.
+    let link_project = token_dir("u3-link-project");
+    std::fs::create_dir_all(link_project.path().join("tests"))?;
+    std::fs::write(
+        link_project.path().join("tests/test_ok.lua"),
+        "local T = MiniTest.new_set()\nT['ok'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+    std::os::unix::fs::symlink(&sentinel, link_project.path().join("tests/link.lua"))?;
+    let link_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_source": "link",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                link_project.path().display().to_string()
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let link_id = link_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let symlink_run = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": link_id, "file": "tests/link.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        symlink_run.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("invalid_test_request")),
+        "{symlink_run}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel)?,
+        "return { secret = true }\n"
+    );
+    destroy(&service, &link_id).await?;
+
+    // S11: plugin directory with spaces and Chinese loads the exact file.
+    let weird_root = token_dir("u3-weird-root");
+    let weird = weird_root.path().join("plugin 中文");
+    std::fs::create_dir_all(weird.join("tests"))?;
+    std::fs::write(
+        weird.join("tests/test_ok.lua"),
+        "local T = MiniTest.new_set()\nT['ok'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+    )?;
+    let weird_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                weird.display().to_string()
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let weird_id = weird_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let weird_run = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": weird_id, "file": "tests/test_ok.lua" }),
+    )
+    .await?;
+    assert_eq!(weird_run["data"]["counts"]["pass"], json!(1), "{weird_run}");
+    destroy(&service, &weird_id).await?;
+
+    // X11: an unwritable event path reports event_write_failed without
+    // parsing stdout as a fallback.
+    let init_dir = token_dir("u3-event-init");
+    let init = init_dir.path().join("init.lua");
+    std::fs::write(
+        &init,
+        "if vim.env.NVIM_MCP_MINI_EVENTS then vim.fn.mkdir(vim.env.NVIM_MCP_MINI_EVENTS, 'p') end\n",
+    )?;
+    let unwritable_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "config_path": init.display().to_string(),
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream")],
+            "files": [pass_path.display().to_string()],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let unwritable_id = unwritable_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unwritable = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": unwritable_id, "file": "pass_mini.lua" }),
+    )
+    .await?;
+    assert_eq!(unwritable["data"]["status"], json!("error"), "{unwritable}");
+    assert_eq!(
+        unwritable["data"]["reason"],
+        json!("event_write_failed"),
+        "{unwritable}"
+    );
+    assert_eq!(unwritable["data"]["parsed"], json!(false), "{unwritable}");
+    assert_eq!(unwritable["data"]["counts"]["error"], json!(1));
+    destroy(&service, &unwritable_id).await?;
+
+    // X12: an archive directory that cannot be created produces a warning
+    // and no report_path.
+    let archive_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream")],
+            "files": [pass_path.display().to_string()],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let archive_id = archive_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let archive_root = archive_exp["data"]["private_root"].as_str().unwrap();
+    std::fs::write(
+        std::path::Path::new(archive_root).join("test-reports"),
+        "block",
+    )?;
+    let archive = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": archive_id, "file": "pass_mini.lua" }),
+    )
+    .await?;
+    assert_eq!(archive["data"]["status"], json!("passed"), "{archive}");
+    assert_eq!(archive["data"]["report_path"], Value::Null, "{archive}");
+    assert!(
+        array(&archive["warnings"]).iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("cannot archive test report"))),
+        "{archive}"
+    );
+    destroy(&service, &archive_id).await?;
+
+    // X14: a cleanup failure reports the residual path and status.
+    let residual_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/mini-test-upstream")],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let residual_id = residual_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let residual_root = residual_exp["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let locked = std::path::Path::new(&residual_root).join("work/locked");
+    std::fs::create_dir_all(&locked)?;
+    std::fs::write(locked.join("keep"), "x")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&locked)?.permissions();
+        permissions.set_mode(0o500);
+        std::fs::set_permissions(&locked, permissions)?;
+    }
+    let destroyed = destroy(&service, &residual_id).await?;
+    assert_eq!(
+        destroyed["data"]["status"],
+        json!("cleanup_failed"),
+        "{destroyed}"
+    );
+    assert_eq!(
+        destroyed["data"]["cleanup"]["directory_removed"],
+        json!(false),
+        "{destroyed}"
+    );
+    assert!(
+        destroyed["data"]["cleanup"]["residual_path"].is_string(),
+        "{destroyed}"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&locked)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&locked, permissions)?;
+    }
+    std::fs::remove_dir_all(&residual_root)?;
+
+    destroy(&service, &id).await?;
+    // S19: after destroy the saved run id is no longer readable and does not
+    // trigger a rerun.
+    let expired = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "run_id": run_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        expired.message.contains("unknown experiment"),
+        "{}",
+        expired.message
+    );
+
+    // S18: no live experiment remains (the deliberately failed cleanup from
+    // X14 stays listed as cleanup_failed with its residual identifier).
+    let list = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
+    assert!(
+        array(&list["data"]["experiments"])
+            .iter()
+            .all(|experiment| { experiment["status"].as_str() == Some("cleanup_failed") }),
+        "{list}"
+    );
+
+    service.cancel().await?;
     Ok(())
 }

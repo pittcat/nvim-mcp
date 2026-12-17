@@ -1400,6 +1400,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
+ "libc",
  "nvim-rs",
  "png",
  "portable-pty",
