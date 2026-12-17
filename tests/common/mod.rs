@@ -23,12 +23,27 @@ impl McpSession {
     }
 
     pub async fn start_with_env(envs: &[(&str, &str)]) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_options(&["--connect", "manual"], envs, None).await
+    }
+
+    /// Start the server with explicit CLI arguments, environment overrides
+    /// and working directory. Used by lifecycle tests that isolate TMPDIR and
+    /// exercise `--connect auto`.
+    pub async fn start_with_options(
+        args: &[&str],
+        envs: &[(&str, &str)],
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut command = tokio::process::Command::new(BIN);
         command
-            .args(["--connect", "manual"])
+            .kill_on_drop(true)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -260,6 +275,36 @@ impl McpSession {
     pub async fn close(mut self) {
         drop(self.stdin);
         let _ = tokio::time::timeout(Duration::from_secs(5), self.child.kill()).await;
+        let _ = self.child.wait().await;
+    }
+
+    /// PID of the spawned `nvim-mcp` server process.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Close stdin (normal transport EOF), drain any remaining stdout and
+    /// wait for the server to exit. This is the normal client disconnect path.
+    pub async fn close_stdin_and_wait(self) -> Result<std::process::ExitStatus, String> {
+        let Self {
+            mut child,
+            stdin,
+            mut lines,
+            ..
+        } = self;
+        drop(stdin);
+        let drain = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .map_err(|_| "server did not exit after stdin EOF".to_string())?
+            .map_err(|error| format!("wait for server: {error}"))?;
+        let _ = drain.await;
+        Ok(status)
+    }
+
+    /// Force kill the server without allowing destructors to run.
+    pub async fn force_kill(mut self) {
+        let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
 }

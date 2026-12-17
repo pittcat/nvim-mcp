@@ -636,19 +636,30 @@ impl PtySession {
         for (key, value) in envs {
             command.env(key, value);
         }
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(command)
             .map_err(|error| format!("cannot start {program} in PTY: {error}"))?;
         let pid = child.process_id().unwrap_or(0);
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| format!("cannot take PTY writer: {error}"))?;
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| format!("cannot clone PTY reader: {error}"))?;
+        // Once the child exists, every error path below owns its cleanup;
+        // otherwise a failed PTY setup would leave the editor running with no
+        // session handle able to reap it.
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot take PTY writer: {error}"));
+            }
+        };
+        let reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot clone PTY reader: {error}"));
+            }
+        };
         let session = Arc::new(Self {
             master: StdMutex::new(pair.master),
             writer: StdMutex::new(Some(writer)),
@@ -666,7 +677,7 @@ impl PtySession {
         });
         let (done_tx, done_rx) = mpsc::channel();
         let thread_session = Arc::clone(&session);
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name(format!("nvim-mcp-pty-{}", pid))
             .spawn(move || {
                 let mut reader = reader;
@@ -687,8 +698,13 @@ impl PtySession {
                     }
                 }
                 let _ = done_tx.send(());
-            })
-            .map_err(|error| format!("cannot start PTY reader thread: {error}"))?;
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = session.shutdown_blocking();
+                return Err(format!("cannot start PTY reader thread: {error}"));
+            }
+        };
         *session
             .reader
             .lock()

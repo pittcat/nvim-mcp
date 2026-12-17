@@ -8324,3 +8324,221 @@ end
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// P2 U6: sandbox failure ownership and resource deltas
+// =============================================================================
+
+#[tokio::test]
+async fn test_p2_u6_confirmation_refusals_leave_existing_resources_untouched() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let dirs_before = private_dirs()?;
+    let existing = create(&service, json!({ "mode": "minimal" })).await?;
+    let existing_id = existing["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let existing_pid = existing["data"]["pid"].as_u64().unwrap() as u32;
+    let existing_root = existing["data"]["private_root"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dirs_with_existing = private_dirs()?;
+    let mut pids_with_existing = processes_with("nvim-mcp-dbg-")?;
+    pids_with_existing.sort();
+    assert!(pids_with_existing.contains(&existing_pid));
+
+    let config = fixture("debug/replay/init.lua");
+    let plugin_a = fixture("debug/plugins/bisect/plugin-a");
+    let plugin_b = fixture("debug/plugins/bisect/plugin-b");
+    let plan_arguments = json!({
+        "action": "plan",
+        "mode": "custom",
+        "config_path": config,
+        "plugin_dirs": [plugin_a, plugin_b]
+    });
+    let plan = call(&service, "debug_sandbox", plan_arguments).await?;
+    let digest = plan["data"]["plan"]["trust_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(plan["data"]["plan"]["ttl_ms"], json!(900000));
+    assert_eq!(plan["data"]["plan"]["startup_timeout_ms"], json!(60000));
+
+    // Plan and create must use the same effective inputs. Every mismatch is
+    // refused before an experiment id is allocated or a child is spawned.
+    let refusals = vec![
+        json!({
+            "action": "create", "mode": "custom", "config_path": config,
+            "plugin_dirs": [plugin_a, plugin_b],
+            "ttl_ms": 1000,
+            "confirm_trusted": true, "trust_digest": digest
+        }),
+        json!({
+            "action": "create", "mode": "custom", "config_path": config,
+            "plugin_dirs": [plugin_a, plugin_b],
+            "startup_timeout_ms": 1000,
+            "confirm_trusted": true, "trust_digest": digest
+        }),
+        json!({
+            "action": "create", "mode": "custom", "config_path": config,
+            "plugin_dirs": [plugin_b, plugin_a],
+            "confirm_trusted": true, "trust_digest": digest
+        }),
+        json!({
+            "action": "create", "mode": "custom", "config_path": config,
+            "plugin_dirs": [plugin_a, plugin_b],
+            "confirm_trusted": true, "trust_digest": "stale-digest"
+        }),
+        json!({
+            "action": "create", "mode": "custom", "config_path": config,
+            "plugin_dirs": [plugin_a, plugin_b],
+            "confirm_trusted": false, "trust_digest": digest
+        }),
+    ];
+    let results = futures::future::join_all(
+        refusals
+            .iter()
+            .cloned()
+            .map(|arguments| call(&service, "debug_sandbox", arguments)),
+    )
+    .await;
+    for (index, result) in results.into_iter().enumerate() {
+        let error = result.expect_err(&format!("refusal {index} must be denied"));
+        let data = error.data.as_ref().expect("structured refusal");
+        assert_eq!(
+            data["error_type"],
+            json!("confirmation_required"),
+            "{index}: {error}"
+        );
+        assert!(data["plan"]["trust_digest"].is_string(), "{index}: {error}");
+    }
+
+    // The existing experiment, its process and the directory set are unchanged.
+    assert_eq!(
+        private_dirs()?,
+        dirs_with_existing,
+        "confirmation refusals created or removed directories"
+    );
+    let mut pids_after = processes_with("nvim-mcp-dbg-")?;
+    pids_after.sort();
+    assert_eq!(
+        pids_after, pids_with_existing,
+        "confirmation refusals started or stopped sandbox children"
+    );
+    assert!(
+        process_exists(existing_pid)?,
+        "existing experiment child exited"
+    );
+    assert!(std::path::Path::new(&existing_root).is_dir());
+    let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
+    let experiments = array(&listed["data"]["experiments"]);
+    assert_eq!(experiments.len(), 1, "{listed}");
+    assert_eq!(experiments[0]["experiment_id"], json!(existing_id));
+    let still_works = run(
+        &service,
+        &existing_id,
+        json!([{ "type": "assert", "lua": "1 + 1 == 2", "op": "eq", "value": true }]),
+    )
+    .await?;
+    assert_eq!(still_works["data"]["run"]["completed"], json!(true));
+
+    // A new plan with the changed values can be confirmed and cleaned up.
+    let changed_plan = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "plan",
+            "mode": "custom",
+            "config_path": config,
+            "plugin_dirs": [plugin_b, plugin_a],
+            "ttl_ms": 1000,
+            "startup_timeout_ms": 1000
+        }),
+    )
+    .await?;
+    let changed_digest = changed_plan["data"]["plan"]["trust_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(changed_digest, digest);
+    let created = call(
+        &service,
+        "debug_sandbox",
+        json!({
+            "action": "create",
+            "mode": "custom",
+            "config_path": config,
+            "plugin_dirs": [plugin_b, plugin_a],
+            "ttl_ms": 1000,
+            "startup_timeout_ms": 1000,
+            "confirm_trusted": true,
+            "trust_digest": changed_digest
+        }),
+    )
+    .await?;
+    let created_id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created["data"]["ttl_ms"], json!(1000));
+    destroy(&service, &created_id).await?;
+
+    destroy(&service, &existing_id).await?;
+    assert!(
+        private_dirs()? <= dirs_before,
+        "U6 test leaked private directories"
+    );
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_p2_u6_cancel_after_spawn_before_registration_reaps_child() -> TestResult {
+    let _serial = serial();
+    let dirs_before = private_dirs()?;
+    let marker_dir = token_dir("u6-cancel-marker");
+    let marker = marker_dir.path().join("pid.txt");
+    let config = token_dir("u6-cancel-init");
+    let init = format!(
+        "vim.fn.writefile({{tostring(vim.fn.getpid())}}, [[{}]])\n{}",
+        marker.display(),
+        BUSY_INIT
+    );
+    std::fs::write(config.path().join("init.lua"), init)?;
+    let spec = SandboxSpec {
+        mode: Some(SandboxMode::UserConfig),
+        config_path: Some(config.path().to_path_buf()),
+        ..Default::default()
+    };
+    let options = Default::default();
+    let mut future = Box::pin(Sandbox::create("u6-cancel", &spec, &options));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if marker.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not write its pid marker before cancellation"
+        );
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(25), &mut future).await {
+            match result {
+                Ok(_) => panic!("launch unexpectedly succeeded before cancellation"),
+                Err(error) => panic!("launch unexpectedly failed before cancellation: {error}"),
+            }
+        }
+    }
+    let pid: u32 = std::fs::read_to_string(&marker)?.trim().parse()?;
+    // Dropping the pending create future is cancellation before the sandbox
+    // handle is registered in the session.
+    drop(future);
+    assert!(!process_exists(pid)?, "cancelled launch left pid {pid}");
+    assert_eq!(
+        private_dirs()?,
+        dirs_before,
+        "cancelled launch leaked its private directory"
+    );
+    Ok(())
+}
