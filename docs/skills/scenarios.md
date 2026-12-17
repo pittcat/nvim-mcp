@@ -375,3 +375,19 @@ The `nvim-plugin-dev` skill now ships five references
 
 C07-C15 installation checks use the built binary with proxy variables pointed
 at a closed port and `CARGO_NET_OFFLINE=true`; no network is used.
+
+## Plugin development regression plan: end-to-end acceptance (2026-12-17)
+
+The deterministic acceptance suite was run after U1-U7:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Template/artifact checks (V/G/A) | `python3 tests/plugin_dev_eval.py` | verified: 24/24 checks passed (picker smoke, G01-G25, template syntax, skill guidance) |
+| Deterministic E/oracle checks | `python3 tests/plugin_dev_oracle.py` | verified: 16/16 checks passed (defect control/combined matrix, E01-E03, E04/E05 scorer calibration, E06-E15) |
+| Full Rust regression suite | `NO_PROXY=127.0.0.1,localhost ./scripts/run-test.sh -- --show-output` | verified: 470 passed, 0 failed, 2 ignored (desktop-only ignored tests) |
+| Formatting and clippy | `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` | verified clean |
+| Offline package and install | `./scripts/check-skills-package.sh` | verified for Cargo artifact; Nix binary skipped because `nix` is unavailable |
+| Real Agent blind protocol (A01-A20, E04/E05) | isolated evaluation environment | **not run here**: requires a separate history-free container/session without the plan, scoring scripts or defect answers; the oracle verifies defect triggering and scorer calibration only |
+
+Detailed evidence, defect table, metrics and limitations are in
+`docs/reports/2026-12-17-plugin-dev-regression-acceptance.md`.

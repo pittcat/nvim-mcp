@@ -601,12 +601,10 @@ pub struct CleanupReport {
     pub process_reaped: bool,
     pub directory_removed: bool,
     pub notes: Vec<String>,
-    /// Set when the child could not be confirmed reaped.
+    /// Set when the child could not be confirmed reaped. Directory residual
+    /// paths are reported in `notes`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub residual_pid: Option<u32>,
-    /// Set when the private directory could not be removed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub residual_path: Option<String>,
 }
 
 impl CleanupReport {
@@ -2577,7 +2575,6 @@ impl Sandbox {
                     report
                         .notes
                         .push(format!("directory removal failed for {path}: {e}"));
-                    report.residual_path = Some(path);
                 }
             }
         } else {

@@ -16,7 +16,7 @@ use super::CaptureOutcome;
 use super::kitty::KittySession;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub use super::linux::wayland_requires_portal;
 
 pub(super) fn sanitize_native_error(stderr: &[u8], forbidden: &[&Path]) -> String {

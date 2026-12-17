@@ -473,16 +473,14 @@ fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out.push(c);
     }
@@ -535,25 +533,24 @@ pub fn parse_mini(text: &str) -> (TestCounts, Vec<TestFailure>, bool) {
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
-        if let Some(rest) = trimmed.strip_prefix("Total number of cases:") {
-            if let Ok(value) = rest.trim().parse::<usize>() {
-                total_cases = Some(value);
-            }
+        if let Some(rest) = trimmed.strip_prefix("Total number of cases:")
+            && let Ok(value) = rest.trim().parse::<usize>()
+        {
+            total_cases = Some(value);
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Fails (") {
-            if let Some(number) = rest
+        if let Some(rest) = trimmed.strip_prefix("Fails (")
+            && let Some(number) = rest
                 .split(')')
                 .next()
                 .and_then(|n| n.trim().parse::<usize>().ok())
-            {
-                counts.fail = number;
-                if let Some(total) = total_cases {
-                    counts.pass = total.saturating_sub(number);
-                }
-                summary_seen = true;
-                continue;
+        {
+            counts.fail = number;
+            if let Some(total) = total_cases {
+                counts.pass = total.saturating_sub(number);
             }
+            summary_seen = true;
+            continue;
         }
         let is_summary = trimmed.contains("Tests finished")
             || trimmed.starts_with('-')
@@ -1568,7 +1565,9 @@ pub async fn run_tests(
     } else {
         request.scope
     };
-    let invalid = |message: String| TestRunError::Invalid { message };
+    fn invalid(message: String) -> TestRunError {
+        TestRunError::Invalid { message }
+    }
 
     match scope {
         TestScope::Suite => {
@@ -1647,8 +1646,7 @@ pub async fn run_tests(
         })?;
     let (resolved_file, runner, current_dir, report_file) = if scope.is_extended() {
         let current_dir = if scope == TestScope::Suite {
-            resolve_project_dir(sandbox, request.project_dir.as_deref())
-                .map_err(|message| invalid(message))?
+            resolve_project_dir(sandbox, request.project_dir.as_deref()).map_err(invalid)?
         } else {
             work_dir.clone()
         };
@@ -1657,7 +1655,7 @@ pub async fn run_tests(
         } else {
             Some(
                 resolve_absolute_file(sandbox, request.file.as_deref().unwrap_or_default())
-                    .map_err(|message| invalid(message))?,
+                    .map_err(invalid)?,
             )
         };
         let file = resolved

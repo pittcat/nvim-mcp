@@ -6560,8 +6560,12 @@ return T
         "{destroyed}"
     );
     assert!(
-        destroyed["data"]["cleanup"]["residual_path"].is_string(),
-        "{destroyed}"
+        array(&destroyed["data"]["cleanup"]["notes"])
+            .iter()
+            .any(|note| note
+                .as_str()
+                .is_some_and(|text| text.contains(&residual_root))),
+        "cleanup failure must name the residual path: {destroyed}"
     );
     {
         use std::os::unix::fs::PermissionsExt;

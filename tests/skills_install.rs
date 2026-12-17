@@ -360,7 +360,10 @@ fn occupied_reference_directory_blocks_install_without_partial_writes() {
         "{}",
         stderr(&output)
     );
-    assert!(!skill.join("SKILL.md").exists(), "partial install wrote files");
+    assert!(
+        !skill.join("SKILL.md").exists(),
+        "partial install wrote files"
+    );
     assert_eq!(fs::read_to_string(&occupied).unwrap(), "occupied\n");
 }
 

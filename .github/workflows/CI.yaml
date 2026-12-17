@@ -53,6 +53,11 @@ jobs:
           token: ${{secrets.CODECOV_TOKEN}}
           fail_ci_if_error: github.actor != 'dependabot[bot]'
 
+      - name: Run plugin development deterministic acceptance
+        run: |
+          nix develop . --command bash -c 'PATH="$PATH:/usr/bin" python3 tests/plugin_dev_eval.py'
+          nix develop . --command bash -c 'PATH="$PATH:/usr/bin" NVIM_MCP_BIN="$PWD/target/coverage/debug/nvim-mcp" python3 tests/plugin_dev_oracle.py'
+
   terminal-macos:
     needs:
       - lint
