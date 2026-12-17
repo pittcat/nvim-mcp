@@ -828,12 +828,18 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         // Default stdio mode
         info!("Starting Neovim server on stdio");
+        let debug_session = std::sync::Arc::clone(&server.debug_session);
         let service = server.serve(stdio()).await.inspect_err(|e| {
             error!("Error starting Neovim server: {}", e);
         })?;
 
         info!("Neovim server started, waiting for connections...");
-        service.waiting().await?;
+        let waiting = service.waiting().await;
+        // A normal transport EOF must run the same explicit shutdown path as
+        // destroy so sandbox children, directories and ownership records are
+        // released before the process exits.
+        let _ = debug_session.shutdown().await;
+        waiting?;
     };
 
     Ok(())

@@ -97,8 +97,11 @@ Read `references/connection-safety.md` first. The default is read-only.
    Present the diff for the user to apply; do not apply it.
 7. **Clean up.** Destroy every experiment with `debug_sandbox`
    `action: "destroy"`, check `cleanup`, and confirm `action: "list"` shows
-   no live experiments. Leave the scratch copy paths in the report so the
-   user can remove them if needed.
+   no live experiments. After a restart, use read-only `action: "list_orphans"`
+   and only clean a `reclaimable` candidate with `action: "cleanup_orphan"`,
+   `confirm_cleanup: true`, its `candidate_id` and fresh `cleanup_digest`;
+   report non-reclaimable reasons and never delete by prefix/PID. Leave the
+   scratch copy paths in the report so the user can remove them if needed.
 
 ## Failure branches
 

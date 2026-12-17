@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
+use super::recovery::{self, OwnershipRecord, SandboxRoot};
 use super::terminal::{
     TerminalHandle,
     kitty::{self, KittySession},
@@ -1404,8 +1405,9 @@ fn copy_inner(
 struct Pending {
     child: Option<Child>,
     terminal: Option<Arc<TerminalHandle>>,
-    root: Option<tempfile::TempDir>,
+    root: Option<SandboxRoot>,
     pid: Option<u32>,
+    record: Option<OwnershipRecord>,
 }
 
 impl Pending {
@@ -1489,7 +1491,7 @@ pub struct Sandbox {
     pub mode: SandboxMode,
     pub plan: SandboxPlan,
     pub pid: u32,
-    pub root: Option<tempfile::TempDir>,
+    pub root: Option<SandboxRoot>,
     pub startuptime_path: Option<PathBuf>,
     /// Plugin name -> directory inside this sandbox (or the linked source
     /// directory), used to attribute start-up, callback timings and reloads.
@@ -1611,9 +1613,9 @@ impl Sandbox {
         session_id: &str,
     ) -> Result<Self, SandboxError> {
         let plan = resolved.plan(spec);
-        let root = tempfile::Builder::new()
-            .prefix("nvim-mcp-dbg-")
-            .tempdir()
+        let created_at = super::now_rfc3339();
+        let service_identity = recovery::current_process_identity();
+        let (root, record) = SandboxRoot::create(session_id, service_identity, &created_at)
             .map_err(|e| SandboxError {
                 stage: "prepare",
                 message: format!("cannot create private directory: {e}"),
@@ -1627,6 +1629,7 @@ impl Sandbox {
             terminal: None,
             root: Some(root),
             pid: None,
+            record: Some(record),
         };
         let ui = UiRuntime::new(session_id, id, spec.cols(), spec.rows());
         match launch(id, spec, resolved, options, plan, &mut pending, &ui).await {
@@ -2112,6 +2115,22 @@ async fn launch(
         pid = child.id();
         pending.child = Some(child);
         pending.pid = Some(pid);
+    }
+
+    // Complete the ownership record with the child identity as soon as the
+    // process exists; the prepared record deliberately stays non-reclaimable
+    // until this atomic update succeeds.
+    if let Some(record) = pending.record.as_mut() {
+        record.state = "running".to_string();
+        record.child = Some(recovery::record_process_identity(pid));
+        if let Some(root) = pending.root.as_ref() {
+            root.write_record(record).map_err(|message| {
+                (
+                    "record",
+                    format!("cannot update ownership record: {message}"),
+                )
+            })?;
+        }
     }
 
     // Wait for the RPC socket, giving up early when the child exits.

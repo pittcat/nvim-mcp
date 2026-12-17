@@ -1412,6 +1412,22 @@ mod tests {
             "diff",
             "assert",
             "summary",
+            "list_orphans",
+            "cleanup_orphan",
+            "orphan_cleanup_failed",
+            "orphan_candidate_rejected",
+            "service_alive",
+            "child_alive",
+            "invalid_record",
+            "unknown_record_version",
+            "missing_record",
+            "symlink",
+            "mount_boundary",
+            "record_incomplete",
+            "stale_candidate",
+            "permission_denied",
+            "digest_expired",
+            "unknown_candidate",
         ]
         .into_iter()
         .collect();

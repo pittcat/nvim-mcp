@@ -283,12 +283,25 @@ pub enum SandboxAction {
     /// Write keys to the managed terminal through the independent ownership path.
     #[serde(alias = "terminal_input")]
     Input,
+    /// Read-only scan for leftover experiment directories after a restart.
+    ListOrphans,
+    /// Explicitly delete one listed orphan candidate after re-verification.
+    CleanupOrphan,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SandboxRequest {
     pub action: SandboxAction,
     pub experiment_id: Option<String>,
+    /// Random candidate id returned by `list_orphans`; required by `cleanup_orphan`
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    /// Short-lived digest from `list_orphans` bound to the candidate; required by `cleanup_orphan`
+    #[serde(default, alias = "orphan_digest", alias = "confirmation_digest")]
+    pub cleanup_digest: Option<String>,
+    /// Explicit confirmation required by `cleanup_orphan`
+    #[serde(default, alias = "confirm_orphan")]
+    pub confirm_cleanup: Option<bool>,
     /// Second experiment for `compare`
     pub other_experiment_id: Option<String>,
     /// Start mode for `plan` and `create`
@@ -1280,7 +1293,7 @@ impl NeovimMcpServer {
 
     #[tool(
         name = "debug_sandbox",
-        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs adds host data directories to the runtimepath in place (not read-only, isolation_not_guaranteed=true); network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration, and clean/minimal runs with seed_data_from or data_dirs, require confirm_trusted=true plus trust_digest equal to the recomputed plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). The working instance is not modified",
+        description = "Runs configuration: manage isolated Neovim instances owned by this server (plan/create/list/destroy/reload) and run, compare or test fixed steps in them. Data fidelity: seed_data_from copies a host XDG data directory into private XDG, data_dirs adds host data directories to the runtimepath in place (not read-only, isolation_not_guaranteed=true); network is disabled by default (allow_network=false, best-effort proxy/GIT_* boundary, not a security isolation boundary); network_allowed is reported in plan and result. Startup timeout defaults to 60000 ms (maximum 180000 ms); idle TTL defaults to 900000 ms and every successful call renews it, list reports remaining_ms and expired. custom mode config_path is optional (generated minimal entry) and plugin_source is copy (default) or link (isolation_not_guaranteed=true). Copied or linked configuration, and clean/minimal runs with seed_data_from or data_dirs, require confirm_trusted=true plus trust_digest equal to the recomputed plan digest; steps may execute arbitrary Lua and Ex commands with side effects (lua, command, reload, keys, tests, screen). After a restart, read-only action list_orphans lists leftover experiment directories with reasons and, for reclaimable ones, short-lived session-bound cleanup_digest; cleanup_orphan requires confirm_cleanup=true, candidate_id and cleanup_digest from that listing, re-verifies ownership/record/process/mount/lock, never kills processes and refuses active or ambiguous candidates. The working instance is not modified",
         output_schema = crate::server::debug::structured_output_schema(),
         annotations(title = "Debug: sandbox", read_only_hint = false)
     )]
@@ -1290,6 +1303,9 @@ impl NeovimMcpServer {
         Parameters(SandboxRequest {
             action,
             experiment_id,
+            candidate_id,
+            cleanup_digest,
+            confirm_cleanup,
             other_experiment_id,
             mode,
             config_path,
@@ -1322,10 +1338,127 @@ impl NeovimMcpServer {
             key_mode,
         }): Parameters<SandboxRequest>,
     ) -> Result<CallToolResult, McpError> {
-        self.debug_session.reap_idle().await;
+        // Orphan recovery calls must be read-only listings and targeted
+        // deletions; they do not trigger incidental idle reaping of the
+        // current session's own experiments.
+        if !matches!(
+            action,
+            SandboxAction::ListOrphans | SandboxAction::CleanupOrphan
+        ) {
+            self.debug_session.reap_idle().await;
+        }
         let session_target = json!({ "session_id": self.debug_session.id() });
 
         match action {
+            SandboxAction::ListOrphans => {
+                let scan = super::recovery::list_orphans().map_err(|message| {
+                    McpError::internal_error(
+                        format!("list_orphans failed: {message}"),
+                        Some(json!({ "error_type": "orphan_list_failed", "message": message })),
+                    )
+                })?;
+                let mut orphans = Vec::new();
+                for entry in scan.entries {
+                    let mut candidate = entry.candidate;
+                    if let Some(reclaimable) = entry.reclaimable {
+                        let (digest, expires_ms) = self.debug_session.issue_orphan_grant(
+                            reclaimable.candidate_id,
+                            reclaimable.directory_name,
+                            reclaimable.directory_identity,
+                            reclaimable.record_digest,
+                        );
+                        candidate.cleanup_digest = Some(digest);
+                        candidate.digest_expires_in_ms = Some(expires_ms);
+                    }
+                    orphans.push(serde_json::to_value(candidate).unwrap_or(Value::Null));
+                }
+                tool_result(envelope(
+                    session_target,
+                    json!({
+                        "parent": scan.parent,
+                        "parent_exists": scan.parent_exists,
+                        "parent_secure": scan.parent_secure,
+                        "platform_supported": scan.platform_supported,
+                        "orphans": orphans,
+                        "errors": scan.errors,
+                    }),
+                    Vec::new(),
+                    None,
+                ))
+            }
+            SandboxAction::CleanupOrphan => {
+                let candidate_id = candidate_id
+                    .ok_or_else(|| invalid_params("candidate_id is required for cleanup_orphan"))?;
+                let digest = cleanup_digest.ok_or_else(|| {
+                    invalid_params("cleanup_digest is required for cleanup_orphan")
+                })?;
+                if confirm_cleanup != Some(true) {
+                    return Err(McpError::invalid_request(
+                        "cleanup_orphan requires confirm_cleanup=true, candidate_id and cleanup_digest from a current list_orphans result",
+                        Some(json!({
+                            "error_type": "confirmation_required",
+                            "candidate_id": candidate_id,
+                        })),
+                    ));
+                }
+                if candidate_id.is_empty()
+                    || candidate_id.len() > 128
+                    || !candidate_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(invalid_params(
+                        "candidate_id must be a sandbox identifier from list_orphans, not a path or old experiment id",
+                    ));
+                }
+                if digest.is_empty() || digest.len() > 256 {
+                    return Err(invalid_params("cleanup_digest is invalid"));
+                }
+                let now = self.debug_session.now_ms();
+                let grant = self
+                    .debug_session
+                    .take_orphan_grant(&candidate_id, &digest, now)
+                    .map_err(|(reason, message)| {
+                        McpError::invalid_request(
+                            message.clone(),
+                            Some(json!({
+                                "error_type": "orphan_candidate_rejected",
+                                "reason": reason,
+                                "candidate_id": candidate_id,
+                                "message": message,
+                            })),
+                        )
+                    })?;
+                match super::recovery::cleanup_orphan(&grant) {
+                    Ok(report) => tool_result(envelope(
+                        session_target,
+                        json!({
+                            "candidate_id": report.candidate_id,
+                            "status": "cleaned",
+                            "directory_removed": report.directory_removed,
+                            "record_removed": report.record_removed,
+                            "processes_verified_exited": report.processes_verified_exited,
+                            "notes": report.notes,
+                        }),
+                        Vec::new(),
+                        None,
+                    )),
+                    Err(error) => Err(McpError::internal_error(
+                        format!("cleanup_orphan failed: {}", error.message),
+                        Some(json!({
+                            "error_type": "orphan_cleanup_failed",
+                            "reason": error.reason,
+                            "candidate_id": candidate_id,
+                            "message": error.message,
+                            "cleanup": {
+                                "process_reaped": false,
+                                "directory_removed": false,
+                                "record_removed": false,
+                            },
+                        })),
+                    )),
+                }
+            }
             SandboxAction::Plan | SandboxAction::Create => {
                 let spec = SandboxSpec {
                     mode,

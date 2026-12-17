@@ -466,8 +466,9 @@ markers. Truncated responses never claim to be complete.
 - **`debug_sandbox`**: Manage isolated Neovim instances and run steps
   - Parameters: `action` (`plan`, `create`, `list`, `destroy`, `run`,
     `compare`, `reload`, `observe_terminal`, `capture`, `read_image`,
-    `recover`, `resize`, `input`), `experiment_id`,
-    `other_experiment_id`, `mode` (`clean`, `minimal`, `user_config`,
+    `recover`, `resize`, `input`, `list_orphans`, `cleanup_orphan`),
+    `experiment_id`, `other_experiment_id`, `candidate_id`,
+    `cleanup_digest`, `confirm_cleanup`, `mode` (`clean`, `minimal`, `user_config`,
     `custom`, `bisect`), `config_path`, `plugin_dirs`, `files`, `plugins`,
     `label`, `confirm_trusted`, `trust_digest`, `steps`, `timeout_ms`,
     `seed_data_from`, `data_dirs`, `allow_network`, `startup_timeout_ms`,
@@ -526,6 +527,23 @@ markers. Truncated responses never claim to be complete.
       inherits the host environment. It is best-effort and is not a
       security boundary. `network_allowed` and `network_boundary` are
       reported in the plan and create result.
+    - **Ownership and restart recovery**: each sandbox root under the private
+      parent `$TMPDIR/nmcp-<uid>` carries an ownership record written before
+      launch and completed with the child identity after spawn (format
+      version, random id, session, process identities, timestamps; no
+      config/token/trust digest). After a restart, `action: "list_orphans"`
+      is read-only and reports leftover candidates with reasons (live
+      service/child, reused PID, unknown platform identity, corrupt/unknown
+      record, missing record, symlink, mount crossing, incomplete record).
+      Reclaimable candidates get a short-lived session-bound
+      `cleanup_digest`; `action: "cleanup_orphan"` requires
+      `confirm_cleanup: true`, `candidate_id` and that digest, re-verifies
+      identity/record/process/mount under an exclusive lock, deletes via
+      opened directory handles without following links, reports per-item
+      results, and never kills processes. Repeated or concurrent cleanups
+      have no extra effect; changed objects and permission failures are
+      refused and remain retryable after a fresh listing. Old directories
+      without records are left for manual inspection.
     - **Timeouts and lifetime**: start-up has an independent deadline:
       `startup_timeout_ms` defaults to `60000` ms and is capped at `180000`
       ms; a failure reports `stage`, `log_tail`, `cleanup`, `pid` and

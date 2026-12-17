@@ -160,6 +160,13 @@ it; do not substitute tools that do not exist.
    `experiment_id`, then confirm `cleanup.process_reaped` and
    `cleanup.directory_removed`. `action: "list"` must not show a live
    experiment. If cleanup fails, report the remaining PID and directory.
+   After a server restart or a lost session, the old experiment id is unknown:
+   call `debug_sandbox` `action: "list_orphans"` (read-only), show each
+   candidate's `reasons`, and only when a candidate is `reclaimable` call
+   `action: "cleanup_orphan"` with `confirm_cleanup: true`, its `candidate_id`
+   and the fresh `cleanup_digest`. Never delete by directory prefix or PID;
+   live/ambiguous/corrupt/legacy candidates are reported for manual
+   inspection and processes are never killed by recovery.
 
 ## Exploratory verification
 
@@ -193,6 +200,12 @@ failures.
   and `residual_pid`. Missing plugins from `lazy-lock.json` and the
   network-disabled evidence are listed explicitly instead of a generic
   startup failure.
+- `orphan_cleanup_failed` / `orphan_candidate_rejected`: keep the candidate
+  and report its reason (`service_alive`, `child_alive`, `*_pid_reused`,
+  `invalid_record`, `unknown_record_version`, `missing_record`, `symlink`,
+  `mount_boundary`, `record_incomplete`, `stale_candidate`,
+  `permission_denied`, `digest_expired` or `unknown_candidate`); relist and
+  retry only after the reported condition changes.
 - `runner_missing`: use the degraded path described above and mark the
   coverage gap.
 - Test `timeout`: completed cases are kept in `counts`; the run is

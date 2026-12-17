@@ -168,11 +168,15 @@ pub fn processes_with(token: &str) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// Number of private experiment directories currently in the temp directory.
-/// Test token directories are not counted.
+/// Number of private experiment directories currently in the user-private
+/// sandbox parent. Test token directories are not counted.
 pub fn private_dirs() -> Result<usize, String> {
-    let entries = std::fs::read_dir(std::env::temp_dir())
-        .map_err(|e| format!("cannot list temp directory: {e}"))?;
+    let parent = crate::server::debug::recovery::parent_dir();
+    let entries = match std::fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("cannot list sandbox parent: {error}")),
+    };
     let mut count = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();

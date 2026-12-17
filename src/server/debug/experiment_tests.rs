@@ -8368,7 +8368,7 @@ async fn test_p2_u6_confirmation_refusals_leave_existing_resources_untouched() -
 
     // Plan and create must use the same effective inputs. Every mismatch is
     // refused before an experiment id is allocated or a child is spawned.
-    let refusals = vec![
+    let refusals = [
         json!({
             "action": "create", "mode": "custom", "config_path": config,
             "plugin_dirs": [plugin_a, plugin_b],

@@ -502,17 +502,28 @@ async fn a9_missing_kitty_reports_blocked_without_residue() -> Result<(), Box<dy
 }
 
 fn count_private_dirs() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    name.starts_with("nvim-mcp-dbg-") && !name.starts_with("nvim-mcp-dbg-test-")
-                })
-                .count()
-        })
-        .unwrap_or(0)
+    let temp = std::env::temp_dir();
+    let mut count = 0;
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("nvim-mcp-sbx-") && entry.path().is_dir() {
+            if let Ok(children) = std::fs::read_dir(entry.path()) {
+                count += children
+                    .flatten()
+                    .filter(|child| {
+                        let name = child.file_name().to_string_lossy().to_string();
+                        name.starts_with("nvim-mcp-dbg-") && !name.starts_with("nvim-mcp-dbg-test-")
+                    })
+                    .count();
+            }
+        } else if name.starts_with("nvim-mcp-dbg-") && !name.starts_with("nvim-mcp-dbg-test-") {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn process_exists(pid: u32) -> bool {

@@ -20,6 +20,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::artifacts::ArtifactStore;
 use super::bisect::BisectJob;
 use super::live::LiveGrant;
+use super::recovery::{DirectoryIdentity, OrphanGrant, compute_grant_digest, random_hex};
 use super::sandbox::{CleanupReport, Sandbox, SandboxSpec, UiBackend};
 use super::snapshot::Snapshot;
 use super::terminal::TerminalHandle;
@@ -35,6 +36,8 @@ pub const TRACE_GRACE: Duration = Duration::from_secs(30);
 pub const TRACE_RETENTION: Duration = Duration::from_secs(60);
 /// How long a closed sandbox record stays listed before it is removed.
 pub const CLOSED_RETENTION: Duration = Duration::from_secs(5 * 60);
+/// Lifetime of a session-bound orphan cleanup digest issued by `list_orphans`.
+pub const ORPHAN_GRANT_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Identifies one connection generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,14 +178,25 @@ impl ReapReport {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OrphanGrantState {
+    digest: String,
+    grant: OrphanGrant,
+    expires_at_ms: u64,
+}
+
 pub struct DebugSession {
     id: String,
+    /// Session-local secret used to bind orphan cleanup digests to this
+    /// session; never persisted or shared with another session.
+    orphan_secret: String,
     epoch: Instant,
     counter: AtomicU64,
     snapshot_bytes: AtomicUsize,
     traces: DashMap<String, TraceHandle>,
     snapshots: DashMap<String, Arc<Snapshot>>,
     sandboxes: DashMap<String, Arc<SandboxHandle>>,
+    orphan_grants: DashMap<String, OrphanGrantState>,
     jobs: DashMap<String, Arc<BisectJob>>,
     job_handles: DashMap<String, tokio::task::JoinHandle<()>>,
     live_grants: DashMap<String, Arc<LiveGrant>>,
@@ -205,6 +219,7 @@ impl Drop for DebugSession {
         for entry in self.live_grants.iter() {
             entry.value().mark_revoked("mcp session dropped");
         }
+        self.orphan_grants.clear();
     }
 }
 
@@ -239,6 +254,7 @@ impl DebugSession {
 
         let session_id_for_artifacts = id.clone();
         let session = Arc::new(Self {
+            orphan_secret: random_hex(32),
             id,
             epoch: Instant::now(),
             counter: AtomicU64::new(0),
@@ -246,6 +262,7 @@ impl DebugSession {
             traces: DashMap::new(),
             snapshots: DashMap::new(),
             sandboxes: DashMap::new(),
+            orphan_grants: DashMap::new(),
             jobs: DashMap::new(),
             job_handles: DashMap::new(),
             live_grants: DashMap::new(),
@@ -540,6 +557,91 @@ impl DebugSession {
         list
     }
 
+    // ----- orphan recovery grants -----
+
+    /// Issue a short-lived digest bound to this session, the listed directory
+    /// identity and the exact ownership record bytes.
+    pub fn issue_orphan_grant(
+        &self,
+        candidate_id: String,
+        directory_name: String,
+        directory_identity: DirectoryIdentity,
+        record_digest: String,
+    ) -> (String, u64) {
+        let now = self.elapsed_ms();
+        let expires_at_ms = now.saturating_add(ORPHAN_GRANT_TTL_MS);
+        let digest = compute_grant_digest(
+            &self.orphan_secret,
+            &candidate_id,
+            expires_at_ms,
+            directory_identity,
+            &record_digest,
+        );
+        let grant = OrphanGrant {
+            candidate_id: candidate_id.clone(),
+            directory_name,
+            directory_identity,
+            record_digest,
+        };
+        self.orphan_grants.insert(
+            candidate_id,
+            OrphanGrantState {
+                digest: digest.clone(),
+                grant,
+                expires_at_ms,
+            },
+        );
+        (digest, ORPHAN_GRANT_TTL_MS)
+    }
+
+    /// Atomically consume a matching grant. A wrong digest does not consume
+    /// the grant; a matching digest is removed so concurrent cleanups of the
+    /// same candidate can succeed at most once.
+    pub fn take_orphan_grant(
+        &self,
+        candidate_id: &str,
+        digest: &str,
+        now_ms: u64,
+    ) -> Result<OrphanGrant, (&'static str, String)> {
+        loop {
+            let Some(entry) = self.orphan_grants.get(candidate_id) else {
+                return Err((
+                    "unknown_candidate",
+                    "candidate digest is unknown, expired or already used; run list_orphans again"
+                        .to_string(),
+                ));
+            };
+            if entry.digest != digest {
+                return Err((
+                    "digest_mismatch",
+                    "cleanup_digest does not match the listed candidate".to_string(),
+                ));
+            }
+            if now_ms > entry.expires_at_ms {
+                drop(entry);
+                self.orphan_grants
+                    .remove_if(candidate_id, |_, state| state.digest == digest);
+                return Err((
+                    "digest_expired",
+                    "cleanup digest expired; run list_orphans again".to_string(),
+                ));
+            }
+            drop(entry);
+            if let Some((_, taken)) = self
+                .orphan_grants
+                .remove_if(candidate_id, |_, state| state.digest == digest)
+            {
+                if now_ms > taken.expires_at_ms {
+                    return Err((
+                        "digest_expired",
+                        "cleanup digest expired; run list_orphans again".to_string(),
+                    ));
+                }
+                return Ok(taken.grant);
+            }
+        }
+    }
+
     // ----- jobs -----
 
     pub fn insert_job(&self, job: Arc<BisectJob>) {
@@ -654,6 +756,8 @@ impl DebugSession {
         let trace_retention_ms = TRACE_RETENTION.as_millis() as u64;
         let closed_retention_ms = CLOSED_RETENTION.as_millis() as u64;
         let mut report = ReapReport::default();
+        self.orphan_grants
+            .retain(|_, state| state.expires_at_ms >= now);
 
         let mut finished_traces = Vec::new();
         for mut entry in self.traces.iter_mut() {
@@ -835,6 +939,7 @@ impl DebugSession {
         }
 
         self.artifacts.clear();
+        self.orphan_grants.clear();
 
         let now = self.elapsed_ms();
         let sandboxes: Vec<Arc<SandboxHandle>> = self
@@ -1101,5 +1206,72 @@ mod tests {
         assert_eq!(after.removed_sandboxes, vec!["closed".to_string()]);
         assert!(session.trace("stopped").is_none());
         assert!(session.sandbox("closed").is_none());
+    }
+
+    #[test]
+    fn orphan_grants_are_session_bound_single_use_and_expiring() {
+        let session = DebugSession::new();
+        let other = DebugSession::new();
+        let identity = DirectoryIdentity { dev: 1, ino: 42 };
+        let (digest, ttl_ms) = session.issue_orphan_grant(
+            "abc123".to_string(),
+            "nvim-mcp-dbg-abc123".to_string(),
+            identity,
+            "record-digest".to_string(),
+        );
+        assert_eq!(ttl_ms, ORPHAN_GRANT_TTL_MS);
+        assert_eq!(digest.len(), 64);
+
+        let now = session.now_ms();
+        // A wrong digest does not consume the grant.
+        let error = session
+            .take_orphan_grant("abc123", "wrong-digest", now)
+            .unwrap_err();
+        assert_eq!(error.0, "digest_mismatch");
+
+        // Another session's secret/table cannot accept the digest.
+        let error = other.take_orphan_grant("abc123", &digest, now).unwrap_err();
+        assert_eq!(error.0, "unknown_candidate");
+
+        // Re-listing overwrites the candidate grant; old digest stops working.
+        let (new_digest, _) = session.issue_orphan_grant(
+            "abc123".to_string(),
+            "nvim-mcp-dbg-abc123".to_string(),
+            identity,
+            "new-record-digest".to_string(),
+        );
+        assert_ne!(new_digest, digest);
+        let error = session
+            .take_orphan_grant("abc123", &digest, now)
+            .unwrap_err();
+        assert_eq!(error.0, "digest_mismatch");
+
+        // Consuming the current digest succeeds exactly once.
+        let grant = session
+            .take_orphan_grant("abc123", &new_digest, now)
+            .unwrap();
+        assert_eq!(grant.directory_name, "nvim-mcp-dbg-abc123");
+        assert_eq!(grant.record_digest, "new-record-digest");
+        let error = session
+            .take_orphan_grant("abc123", &new_digest, now)
+            .unwrap_err();
+        assert_eq!(error.0, "unknown_candidate");
+
+        // Expired grants are rejected and removed.
+        let (expiring, _) = session.issue_orphan_grant(
+            "def456".to_string(),
+            "nvim-mcp-dbg-def456".to_string(),
+            identity,
+            "record".to_string(),
+        );
+        let after_expiry = session.now_ms() + ORPHAN_GRANT_TTL_MS + 1;
+        let error = session
+            .take_orphan_grant("def456", &expiring, after_expiry)
+            .unwrap_err();
+        assert_eq!(error.0, "digest_expired");
+        let error = session
+            .take_orphan_grant("def456", &expiring, after_expiry)
+            .unwrap_err();
+        assert_eq!(error.0, "unknown_candidate");
     }
 }

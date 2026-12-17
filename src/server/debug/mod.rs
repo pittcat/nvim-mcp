@@ -11,6 +11,7 @@ pub mod bisect;
 pub mod health;
 pub mod live;
 pub mod profile;
+pub mod recovery;
 pub mod replay;
 pub mod sandbox;
 pub mod session;
