@@ -40,6 +40,8 @@ pub const DEFAULT_FG: Rgb = Rgb::new(218, 220, 224);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderCell {
     pub text: String,
+    /// True when this cell is the continuation cell of a wide character.
+    pub continuation: bool,
     pub fg: Option<Rgb>,
     pub bg: Option<Rgb>,
     pub bold: bool,
@@ -51,6 +53,7 @@ impl Default for RenderCell {
     fn default() -> Self {
         Self {
             text: " ".to_string(),
+            continuation: false,
             fg: None,
             bg: None,
             bold: false,
@@ -115,7 +118,9 @@ impl TerminalSnapshot {
             .map(|row| {
                 let mut line = String::new();
                 for col in 0..self.cols {
-                    if let Some(cell) = self.cell(row, col) {
+                    if let Some(cell) = self.cell(row, col)
+                        && !cell.continuation
+                    {
                         line.push_str(&cell.text);
                     }
                 }
@@ -695,6 +700,7 @@ mod tests {
                 col as u16,
                 RenderCell {
                     text: ch.to_string(),
+                    continuation: false,
                     fg: Some(Rgb::new(230, 230, 230)),
                     bg: None,
                     bold: false,
@@ -755,6 +761,7 @@ mod tests {
             0,
             RenderCell {
                 text: "X".to_string(),
+                continuation: false,
                 fg: Some(Rgb::new(255, 0, 0)),
                 bg: Some(Rgb::new(0, 0, 255)),
                 bold: false,
@@ -767,6 +774,7 @@ mod tests {
             2,
             RenderCell {
                 text: "X".to_string(),
+                continuation: false,
                 fg: Some(Rgb::new(255, 255, 0)),
                 bg: Some(Rgb::new(0, 128, 0)),
                 bold: true,

@@ -13,6 +13,7 @@ categories = ["development-tools"]
 license = "MIT"
 include = [
   "/src",
+  "/vendor",
   "/build.rs",
   "/docs/instructions.md",
   "/docs/tools/",
@@ -89,11 +90,12 @@ tempfile = "3.24"
 
 # Managed terminal and image evidence (P2)
 portable-pty = "0.9"
-vt100 = "0.15"
+vt100 = { version = "0.15.2", path = "vendor/vt100" }
 png = "0.17"
 fontdb = "0.23"
 ab_glyph = "0.2"
 unicode-width = "0.2"
+unicode-segmentation = "1"
 
 [dev-dependencies]
 tracing-test = { version = "0.2", features = ["no-env-filter"] }

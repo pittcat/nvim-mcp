@@ -1,6 +1,8 @@
 //! Shared stdio MCP test client for the dedicated UI/terminal integration files.
 #![allow(dead_code)]
 
+pub mod ui_scenarios;
+
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -58,6 +60,97 @@ impl McpSession {
             lines,
             next_id: 1,
         })
+    }
+
+    /// Send a tool request without waiting for its response. Use
+    /// [`Self::read_responses`] to collect out-of-order responses for
+    /// concurrent requests on the same stdio connection.
+    pub async fn send_call(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        });
+        self.stdin
+            .write_all(format!("{}\n", request).as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.stdin.flush().await;
+        Ok(id)
+    }
+
+    pub async fn read_responses(
+        &mut self,
+        ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, serde_json::Value>, String> {
+        let mut remaining: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let mut responses = std::collections::HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !remaining.is_empty() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("response timeout for ids {remaining:?}"));
+            }
+            let line = match tokio::time::timeout(left, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return Err("server closed".to_string()),
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err("response timeout".to_string()),
+            };
+            let value: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if let Some(id) = value.get("id").and_then(|id| id.as_u64())
+                && remaining.remove(&id)
+            {
+                responses.insert(id, value);
+            }
+        }
+        Ok(responses)
+    }
+
+    pub async fn list_tools(&mut self) -> Result<Vec<serde_json::Value>, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/list","params":{}
+        });
+        self.stdin
+            .write_all(format!("{}\n", request).as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.stdin.flush().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err("tools/list timeout".to_string());
+            }
+            let line = tokio::time::timeout(left, self.lines.next_line())
+                .await
+                .map_err(|_| "tools/list timeout".to_string())?
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "server closed".to_string())?;
+            let value: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if value.get("id") == Some(&serde_json::json!(id)) {
+                if let Some(error) = value.get("error") {
+                    return Err(error.to_string());
+                }
+                return Ok(value["result"]["tools"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default());
+            }
+        }
     }
 
     pub async fn call(

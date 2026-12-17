@@ -3,12 +3,21 @@ use rmcp::{
     model::*,
     service::{RequestContext, RoleServer},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use super::core::NeovimMcpServer;
-use super::subscriptions::{ResourceKind, read_resource as read_subscription_resource};
+use super::subscriptions::{
+    ResourceKind, SandboxResourceKind, SandboxResourceUri, encode_segment, parse_sandbox_uri,
+    read_resource as read_subscription_resource, sandbox_screen_uri,
+};
 use crate::logging::request_context_id;
+use crate::neovim::ui::history::MAX_TEXT_BYTES;
+use crate::neovim::ui::{Frame, HistoryError};
+use crate::server::debug::session::SandboxHandle;
 
 fn new_resource(uri: &str, name: &str, description: Option<&str>) -> Resource {
     Resource {
@@ -26,6 +35,139 @@ fn new_resource(uri: &str, name: &str, description: Option<&str>) -> Resource {
     }
 }
 // Manual ServerHandler implementation to override tool methods
+fn sandbox_resource_not_found() -> McpError {
+    McpError::resource_not_found(
+        "resource_not_found",
+        Some(json!({ "error_type": "resource_not_found" })),
+    )
+}
+
+fn new_resource_template(
+    uri_template: &str,
+    name: &str,
+    description: Option<&str>,
+) -> ResourceTemplate {
+    ResourceTemplate {
+        raw: RawResourceTemplate {
+            uri_template: uri_template.to_string(),
+            name: name.to_string(),
+            title: None,
+            description: description.map(str::to_string),
+            mime_type: Some("application/json".to_string()),
+            icons: None,
+        },
+        annotations: None,
+    }
+}
+
+impl NeovimMcpServer {
+    async fn current_sandbox_screen(
+        &self,
+        handle: &Arc<SandboxHandle>,
+    ) -> Result<Arc<Frame>, McpError> {
+        if let Some(terminal) = handle.terminal.as_ref() {
+            return terminal
+                .sync_frame(&handle.ui, false, Duration::from_millis(2000))
+                .await
+                .map_err(|message| {
+                    let error_type = if message.to_ascii_lowercase().contains("gone")
+                        || message.to_ascii_lowercase().contains("closed")
+                        || message.to_ascii_lowercase().contains("identity changed")
+                    {
+                        "source_lost"
+                    } else {
+                        "sandbox_screen_unavailable"
+                    };
+                    McpError::resource_not_found(
+                        "sandbox_screen_unavailable",
+                        Some(json!({ "error_type": error_type })),
+                    )
+                });
+        }
+        handle.ui.latest().map_err(|error| match error {
+            HistoryError::Closed => sandbox_resource_not_found(),
+            HistoryError::Evicted(_) => McpError::resource_not_found(
+                "frame_evicted",
+                Some(json!({ "error_type": "frame_evicted" })),
+            ),
+            other => McpError::resource_not_found(
+                "sandbox_screen_unavailable",
+                Some(json!({ "error_type": other.code() })),
+            ),
+        })
+    }
+
+    async fn read_sandbox_resource(
+        &self,
+        resource: SandboxResourceUri,
+        uri: &str,
+    ) -> Result<ReadResourceResult, McpError> {
+        let Some(handle) = self.debug_session.managed_sandbox(&resource.experiment_id) else {
+            return Err(sandbox_resource_not_found());
+        };
+        let resource_kind = match &resource.kind {
+            SandboxResourceKind::Screen => "screen",
+            SandboxResourceKind::Frame(_) => "frame",
+        };
+        let frame = match &resource.kind {
+            SandboxResourceKind::Screen => self.current_sandbox_screen(&handle).await?,
+            SandboxResourceKind::Frame(frame_id) => {
+                handle.ui.get(frame_id).map_err(|error| match error {
+                    HistoryError::Evicted(_) => McpError::resource_not_found(
+                        "frame_evicted",
+                        Some(json!({ "error_type": "frame_evicted" })),
+                    ),
+                    HistoryError::Closed
+                    | HistoryError::CrossSession(_)
+                    | HistoryError::CrossExperiment(_)
+                    | HistoryError::UnknownFrame(_)
+                    | HistoryError::FutureStep(_)
+                    | HistoryError::StaleGeneration(_)
+                    | HistoryError::DesyncRequired(_)
+                    | HistoryError::NoFrame
+                    | HistoryError::EmptyText
+                    | HistoryError::FrameTooLarge { .. }
+                    | HistoryError::OutOfOrder { .. }
+                    | HistoryError::InvalidParams(_) => sandbox_resource_not_found(),
+                })?
+            }
+        };
+        let mut payload = frame.page_json(0, None, MAX_TEXT_BYTES, None);
+        if let Some(map) = payload.as_object_mut() {
+            let next_cursor = map
+                .get("page")
+                .and_then(|page| page.get("next_cursor"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let truncated_line = map
+                .get("page")
+                .and_then(|page| page.get("truncated_line"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            map.insert("experiment_id".to_string(), json!(resource.experiment_id));
+            map.insert("resource_kind".to_string(), json!(resource_kind));
+            map.insert(
+                "backend".to_string(),
+                json!(handle.spec.ui_backend().as_str()),
+            );
+            map.insert(
+                "truncated".to_string(),
+                json!(!next_cursor.is_null() || truncated_line),
+            );
+            map.insert("next_cursor".to_string(), next_cursor);
+        }
+        let text = serde_json::to_string_pretty(&payload).map_err(|error| {
+            McpError::internal_error(
+                "Failed to serialize sandbox screen resource",
+                Some(json!({ "error": error.to_string() })),
+            )
+        })?;
+        Ok(ReadResourceResult {
+            contents: vec![ResourceContents::text(text, uri.to_string())],
+        })
+    }
+}
+
 impl ServerHandler for NeovimMcpServer {
     #[instrument(skip(self))]
     fn get_info(&self) -> ServerInfo {
@@ -88,9 +230,46 @@ impl ServerHandler for NeovimMcpServer {
                 ));
             }
         }
+        for (experiment_id, backend) in self.debug_session.managed_sandbox_ids() {
+            resources.push(new_resource(
+                &sandbox_screen_uri(&experiment_id),
+                &format!("Sandbox screen ({experiment_id})"),
+                Some(&format!(
+                    "Current {} screen frame with bounded text and pagination",
+                    backend.as_str()
+                )),
+            ));
+        }
 
         Ok(ListResourcesResult {
             resources,
+            next_cursor: None,
+            meta: None,
+        })
+    }
+
+    #[instrument(skip(self))]
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let mut resource_templates = Vec::new();
+        for (experiment_id, backend) in self.debug_session.managed_sandbox_ids() {
+            let encoded = encode_segment(&experiment_id);
+            resource_templates.push(new_resource_template(
+                &format!("nvim://sandbox/{encoded}/screen"),
+                &format!("Sandbox screen ({experiment_id})"),
+                Some(&format!("Current {} screen resource", backend.as_str())),
+            ));
+            resource_templates.push(new_resource_template(
+                &format!("nvim://sandbox/{encoded}/frames/{{frame_id}}"),
+                &format!("Sandbox frame ({experiment_id})"),
+                Some("Immutable historical frame by encoded frame_id"),
+            ));
+        }
+        Ok(ListResourceTemplatesResult {
+            resource_templates,
             next_cursor: None,
             meta: None,
         })
@@ -121,6 +300,9 @@ impl ServerHandler for NeovimMcpServer {
                     uri,
                 )],
             });
+        }
+        if let Ok(resource) = parse_sandbox_uri(&uri) {
+            return self.read_sandbox_resource(resource, &uri).await;
         }
 
         match uri.as_str() {
@@ -285,6 +467,29 @@ impl ServerHandler for NeovimMcpServer {
         debug!(context_id = %context_id, "Subscribing to resource: {}", request.uri);
         self.ensure_startup_connections().await;
         self.refresh_auto_connections().await;
+        if let Ok(resource) = parse_sandbox_uri(&request.uri) {
+            return match resource.kind {
+                SandboxResourceKind::Frame(_) => Err(McpError::invalid_params(
+                    "fixed sandbox frame resources are not subscribable",
+                    Some(json!({ "error_type": "frame_not_subscribable" })),
+                )),
+                SandboxResourceKind::Screen => {
+                    let Some(handle) = self.debug_session.managed_sandbox(&resource.experiment_id)
+                    else {
+                        return Err(sandbox_resource_not_found());
+                    };
+                    self.subscriptions
+                        .subscribe_sandbox_screen(
+                            request.uri,
+                            context,
+                            Arc::clone(&handle.ui),
+                            handle.terminal.clone(),
+                            handle.spec.ui_backend(),
+                        )
+                        .await
+                }
+            };
+        }
         let Some((kind, connection_id)) = ResourceKind::parse_uri(&request.uri) else {
             return Err(McpError::invalid_params(
                 format!("unknown subscribable resource URI: {}", request.uri),

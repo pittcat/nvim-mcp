@@ -780,12 +780,12 @@ async fn test_debug_sandbox_confirmation_is_bound_to_plan_digest() -> TestResult
     )
     .await
     .unwrap_err();
-    assert!(
+    assert_eq!(
         invalid
             .data
             .as_ref()
-            .and_then(|data| data.get("error_type"))
-            .is_none(),
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_params")),
         "invalid plans are not confirmation errors: {invalid}"
     );
 
@@ -1699,12 +1699,12 @@ async fn test_debug_bisect_budget_cancellation_and_unfilterable_config() -> Test
     .await
     .unwrap_err();
     assert!(invalid_plan.contains("cannot resolve"), "{invalid_plan}");
-    assert!(
+    assert_eq!(
         invalid_plan
             .data
             .as_ref()
-            .and_then(|data| data.get("error_type"))
-            .is_none(),
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_params")),
         "invalid plans are parameter errors, not confirmation requests"
     );
 

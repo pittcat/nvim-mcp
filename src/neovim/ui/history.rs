@@ -626,6 +626,13 @@ pub enum WaitEvent {
         condition: WaitCondition,
         last_frame: Option<Arc<Frame>>,
     },
+    /// The underlying observation source (terminal window or process) went
+    /// away before the condition could be committed.
+    SourceLost {
+        condition: WaitCondition,
+        last_frame: Option<Arc<Frame>>,
+        reason: String,
+    },
     Error(HistoryError),
 }
 
@@ -635,9 +642,11 @@ impl WaitEvent {
     }
 }
 
+type FrameMatcher = Arc<dyn Fn(&Frame) -> bool + Send + Sync>;
+
 /// Pure condition wait model. Time is passed in explicitly so tests can drive
 /// manual clocks; the async runtime feeds it published frames and ticks.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WaitTracker {
     pub condition: WaitCondition,
     pub text: Option<String>,
@@ -650,6 +659,22 @@ pub struct WaitTracker {
     last_frame: Option<Arc<Frame>>,
     last_refresh_ms: u64,
     last_seen_seq: u64,
+    frame_matcher: Option<FrameMatcher>,
+}
+
+impl std::fmt::Debug for WaitTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitTracker")
+            .field("condition", &self.condition)
+            .field("text", &self.text)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("idle_ms", &self.idle_ms)
+            .field("started_ms", &self.started_ms)
+            .field("initial_seq", &self.initial_seq)
+            .field("initial_generation", &self.initial_generation)
+            .field("has_matcher", &self.frame_matcher.is_some())
+            .finish()
+    }
 }
 
 impl WaitTracker {
@@ -680,7 +705,34 @@ impl WaitTracker {
             last_frame: None,
             last_refresh_ms: started_ms,
             last_seen_seq: 0,
+            frame_matcher: None,
         })
+    }
+
+    /// Build a tracker whose text presence is decided by a frame predicate
+    /// (for example a region-scoped literal or regex matcher).
+    pub fn new_with_matcher(
+        condition: WaitCondition,
+        timeout_ms: u64,
+        idle_ms: u64,
+        started_ms: u64,
+        generation: u64,
+        predicate: Arc<dyn Fn(&Frame) -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            condition,
+            text: None,
+            timeout_ms,
+            idle_ms,
+            started_ms,
+            initial_seq: 0,
+            initial_generation: generation,
+            baseline: None,
+            last_frame: None,
+            last_refresh_ms: started_ms,
+            last_seen_seq: 0,
+            frame_matcher: Some(predicate),
+        }
     }
 
     /// Arm the tracker against the current frame (if any) and optional explicit
@@ -746,6 +798,14 @@ impl WaitTracker {
     }
 
     fn frame_matches(&self, frame: &Frame) -> bool {
+        if let Some(predicate) = &self.frame_matcher {
+            let present = predicate(frame);
+            return match self.condition {
+                WaitCondition::TextPresent => present,
+                WaitCondition::TextAbsent => !present,
+                _ => false,
+            };
+        }
         let needle = self.text.as_deref().unwrap_or("");
         match self.condition {
             WaitCondition::TextPresent => frame.contains_text(needle),
@@ -882,6 +942,8 @@ mod tests {
             cells: Vec::new(),
             source: "observed".to_string(),
             basis: "test".to_string(),
+            cursor_available: true,
+            columns_source: "grid".to_string(),
         }
     }
 
@@ -1149,5 +1211,178 @@ mod tests {
             .page(Some(&original_id), 0, None, Some(small_budget))
             .unwrap_err();
         assert_eq!(error.code(), "frame_evicted");
+    }
+
+    #[test]
+    fn a2_static_frames_do_not_satisfy_changed_and_refresh_tracks_basis() {
+        let mut store = FrameStore::new("sess", "exp");
+        let f0 = store.publish(frame(0, &["static"], 8, 2)).unwrap();
+        let f1 = store.publish(frame(0, &["other"], 8, 2)).unwrap();
+        let f2 = store.publish(frame(0, &["static"], 8, 2)).unwrap();
+        let mut changed =
+            WaitTracker::new(WaitCondition::Changed, None, 1000, 0, 0, store.generation()).unwrap();
+        assert!(changed.arm(Some(Arc::clone(&f0)), None, 0).is_none());
+        assert!(matches!(
+            changed.on_frame(Arc::clone(&f1), 10),
+            WaitEvent::Matched { .. }
+        ));
+        // A -> B -> A must not count as changed against the original frame.
+        let mut changed_again =
+            WaitTracker::new(WaitCondition::Changed, None, 1000, 0, 0, store.generation()).unwrap();
+        assert!(changed_again.arm(Some(Arc::clone(&f0)), None, 0).is_none());
+        assert!(matches!(
+            changed_again.on_frame(Arc::clone(&f2), 20),
+            WaitEvent::Continue
+        ));
+
+        // PTY refresh semantics: a complete output chunk can publish a frame
+        // with identical content and still satisfy next_refresh.
+        let mut refresh = WaitTracker::new(
+            WaitCondition::NextRefresh,
+            None,
+            1000,
+            0,
+            0,
+            store.generation(),
+        )
+        .unwrap();
+        assert!(refresh.arm(Some(Arc::clone(&f0)), None, 0).is_none());
+        let duplicate = store.publish(frame(0, &["static"], 8, 2)).unwrap();
+        assert!(matches!(
+            refresh.on_frame(duplicate, 30),
+            WaitEvent::Matched { .. }
+        ));
+    }
+
+    #[test]
+    fn a3_idle_requires_full_quiet_window_and_no_frame_cannot_vanish() {
+        let base = Arc::new(frame(1, &["loading"], 10, 2));
+        let mut idle = WaitTracker::new(WaitCondition::Idle, None, 1000, 200, 0, 1).unwrap();
+        assert!(idle.arm(Some(Arc::clone(&base)), None, 0).is_none());
+        let updated = Arc::new(frame(2, &["loaded"], 10, 2));
+        assert!(matches!(idle.on_frame(updated, 100), WaitEvent::Continue));
+        // Only 150 ms of quiet at t=250; the refresh at 100 reset the clock.
+        assert!(matches!(idle.on_tick(250), WaitEvent::Continue));
+        assert!(matches!(idle.on_tick(300), WaitEvent::Matched { .. }));
+
+        // Continuous updates never reach a quiet window and time out.
+        let mut busy = WaitTracker::new(WaitCondition::Idle, None, 300, 200, 0, 1).unwrap();
+        assert!(busy.arm(Some(Arc::clone(&base)), None, 0).is_none());
+        let mut now = 50;
+        let mut outcome = WaitEvent::Continue;
+        while now <= 400 {
+            outcome = busy.on_frame(Arc::new(frame(now / 50 + 2, &["busy"], 10, 2)), now);
+            if !matches!(outcome, WaitEvent::Continue) {
+                break;
+            }
+            now += 50;
+        }
+        assert!(matches!(outcome, WaitEvent::Timeout { .. }));
+
+        // Absent text with no complete frame never matches and times out.
+        let mut absent = WaitTracker::new(
+            WaitCondition::TextAbsent,
+            Some("loading".to_string()),
+            50,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(absent.arm(None, None, 0).is_none());
+        assert!(matches!(absent.on_tick(50), WaitEvent::Timeout { .. }));
+    }
+
+    #[test]
+    fn a5_diffs_report_cursor_line_and_size_changes_separately() {
+        let mut f0 = frame(1, &["中文ABC", "second"], 10, 2);
+        let mut cursor_moved = f0.clone();
+        cursor_moved.seq = 2;
+        cursor_moved.frame_id = "sess:exp:g1:f2".to_string();
+        cursor_moved.cursor = super::super::grid::Cursor { row: 0, col: 4 };
+        let diff = ScreenDiff::between(&f0, &cursor_moved);
+        assert!(!diff.text_changed);
+        assert!(diff.changes.is_empty());
+        assert!(diff.cursor_changed());
+        assert!(diff.any_changed());
+
+        let mut line_written = f0.clone();
+        line_written.seq = 3;
+        line_written.frame_id = "sess:exp:g1:f3".to_string();
+        line_written.lines[1] = "changed".to_string();
+        let diff = ScreenDiff::between(&f0, &line_written);
+        assert!(diff.text_changed);
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].row, 1);
+        assert_eq!(diff.changes[0].before.as_deref(), Some("second"));
+        assert_eq!(diff.changes[0].after.as_deref(), Some("changed"));
+
+        let mut resized = cursor_moved.clone();
+        resized.seq = 4;
+        resized.width = 12;
+        resized.height = 3;
+        resized.frame_id = "sess:exp:g1:f4".to_string();
+        let diff = ScreenDiff::between(&cursor_moved, &resized);
+        assert!(diff.size_changed());
+        assert_eq!(diff.before_size, (10, 2));
+        assert_eq!(diff.after_size, (12, 3));
+        f0.frame_id.clear();
+    }
+
+    #[test]
+    fn a6_frame_limits_reject_evicted_unknown_cross_and_big_frames() {
+        let mut store = FrameStore::new("sess", "exp");
+        let mut first_id = String::new();
+        for index in 0..33u64 {
+            let published = store
+                .publish(frame(index + 1, &[&format!("frame-{index}")], 12, 2))
+                .unwrap();
+            if index == 0 {
+                first_id = published.frame_id.clone();
+            }
+        }
+        assert_eq!(store.len(), 32);
+        assert_eq!(store.get(&first_id).unwrap_err().code(), "frame_evicted");
+        assert_eq!(
+            store.get("other:exp:g1:f1").unwrap_err().code(),
+            "cross_session_frame"
+        );
+        assert_eq!(
+            store.get("sess:other:g1:f1").unwrap_err().code(),
+            "cross_experiment_frame"
+        );
+        assert_eq!(
+            store.get("sess:exp:g0:f1").unwrap_err().code(),
+            "stale_generation"
+        );
+        let store_generation = store.generation();
+
+        let mut tight = FrameStore::new("sess", "exp").with_limits(32, 1024);
+        let mut small = frame(1, &["small"], 10, 2);
+        small.seq = 1;
+        let kept = tight.publish(small).unwrap();
+        let old_ref = kept.frame_id.clone();
+        let mut huge = frame(2, &["huge"], 10, 2);
+        huge.seq = 2;
+        huge.lines = vec!["x".repeat(4096)];
+        let error = tight.publish(huge).unwrap_err();
+        assert_eq!(error.code(), "frame_too_large");
+        assert_eq!(tight.generation(), 2);
+        assert_eq!(tight.get(&old_ref).unwrap_err().code(), "stale_generation");
+        assert!(tight.get("sess:exp:g1:f99").unwrap_err().code() == "stale_generation");
+        // Rebuild after invalidation uses the fresh generation only.
+        tight.begin_sync();
+        let mut recovered = frame(2, &["recovered"], 10, 2);
+        recovered.seq = 1;
+        recovered.generation = 2;
+        let recovered = tight.publish(recovered).unwrap();
+        assert_eq!(recovered.generation, store_generation + 1);
+        let page_a = tight
+            .page(Some(&recovered.frame_id), 0, Some(1), None)
+            .unwrap();
+        let page_b = tight
+            .page(Some(&recovered.frame_id), 0, Some(1), None)
+            .unwrap();
+        assert_eq!(page_a, page_b);
     }
 }

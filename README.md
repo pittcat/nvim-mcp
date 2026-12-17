@@ -12,9 +12,34 @@ scenarios.
 
 ## UI automation and terminal evidence
 
-- Persistent `debug_sandbox` UI frames, condition waits (`screen_wait`), frame
-  diffs (`screen_diff`), composed screen/float assertions (`screen_assert`) and
-  explicit resizes.
+- One batch `debug_sandbox` `action: "run"` replays keys, waits, assertions,
+  diffs and resizes across Persistent UI, PTY and real Kitty backends. The run
+  stops at the first failing step and reports `failed_index`.
+- `screen_wait` supports text present/absent, change, next refresh and idle
+  conditions with bounded deadlines; `pattern` matches per line inside a
+  screen or zero-based right-open `region`. `screen_assert` covers whole
+  screen, lines, cells, `text_at` literal display columns, cursors, regions and
+  current-page floating windows. Failure evidence comes from the same frame
+  (`frame_id`, `backend`, `step`, `position`, `expected`, `actual`,
+  `elapsed_ms`, bounded `excerpt` up to 5 lines / 4 KiB).
+- Within one run, `step:N` references name frames produced by completed steps
+  (forward, non-frame and cross-batch references are rejected). Explicit
+  `frame_id` references remain immutable; history is bounded to 32 frames and
+  16 MiB with explicit eviction errors.
+- Persistent grid, PTY VT screen and Kitty visible-text backends publish frames
+  into the same history. Capability declarations report `refresh_basis`
+  (`flush`, `parsed_output` or `observable_change`), cursor availability and
+  unsupported terminal operations (float geometry, mode, missing cursor).
+- `debug_sandbox`, `debug_reproduce_issue` and `debug_ui` return
+  `structuredContent` from the same envelope object as the JSON text block and
+  declare `outputSchema`; old text-only clients keep working and `read_image`
+  preserves the JSON metadata then image block order.
+- Screen resources `nvim://sandbox/{id}/screen` and
+  `nvim://sandbox/{id}/frames/{frame_id}` are read-only, session-isolated and
+  do not renew TTL; only current-session managed experiments are listed.
+  Subscribe only to `.../screen`; notifications coalesce and re-reading gives
+  the authoritative snapshot. Fixed frames stay immutable; truncation returns
+  `frame_id` and `next_cursor` for fixed-frame pagination.
 - Authorized live UI access via `debug_ui` with local `nvim-mcp.ui` consent,
   scoped observe/input permissions, finite TTL, revocation and cleanup that
   preserves the working instance.
@@ -24,6 +49,20 @@ scenarios.
   observe/input/resize/recover paths, deterministic PTY PNG rendering with
   glyph coverage reporting, session-scoped native window capture and bounded
   image artifacts.
+
+Example batch interaction (see each skill's `references/ui-automation.md`):
+
+```json
+{
+  "action": "run",
+  "experiment_id": "exp-0001",
+  "steps": [
+    {"type": "keys", "keys": "ihello<Esc>"},
+    {"type": "screen_wait", "condition": "text_present", "text": "hello", "timeout_ms": 2000},
+    {"type": "screen_assert", "frame_id": "step:1", "line": 0, "col": 0, "text_at": "hello"}
+  ]
+}
+```
 
 ## Features
 

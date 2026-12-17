@@ -392,3 +392,23 @@ The deterministic acceptance suite was run after U1-U7:
 
 Detailed evidence, defect table, metrics and limitations are in
 `docs/reports/2026-12-17-plugin-dev-regression-acceptance.md`.
+
+## Multi-backend UI automation verification (2026-12-17)
+
+The 2026-12-17 plan adds the shared `references/ui-automation.md` reference to
+`nvim-mcp`, `nvim-debug`, `nvim-plugin-dev` and `nvim-config-fix`, plus
+multi-backend screen steps, regions/matching, structured results and sandbox
+screen resources/subscriptions. See
+`docs/reports/2026-12-17-multi-backend-ui-automation-verification.md` for the
+full evidence table and blocked items.
+
+| Area | Evidence | Status |
+| --- | --- | --- |
+| Skill catalog and install | `cargo test --test skills_catalog --test skills_cli --test skills_install` verifies nine entries, the shared reference in the four role skills, standalone single-skill installs, full byte-identical install, conflict preservation, preview and reinstall; `python3 tests/skills_lua.py` and `python3 tests/plugin_dev_eval.py` pass | verified |
+| Installed example replay | `cargo test --test ui_scenarios installed_ui_automation_example_matches_schema_and_replays` installs `nvim-plugin-dev` offline, extracts the JSON example from `references/ui-automation.md`, validates it against the advertised tool schema and replays it | verified |
+| Scenario matrix (Persistent + PTY) | `cargo test --test ui_scenarios scenario_matrix_persistent_and_pty` runs six scenarios and planted counterexamples on both backends (12 combinations) | verified |
+| Scenario matrix (Kitty, virtual X11) | `xvfb-run -a cargo test --test ui_scenarios scenario_matrix_kitty_visible_text -- --ignored` passes all six scenarios on Kitty 0.51.1 under Xvfb; native screenshot capture is blocked because ImageMagick `convert` is absent | verified (visible text) / BLOCKED (native capture) |
+| Twenty-round repeat | `a7_and_async_loading_repeat_twenty_rounds` (Persistent + PTY) and `..._kitty` under Xvfb pass 20/20 rounds for the float and async-loading scenarios on each backend | verified |
+| Regions, matching and evidence | `cargo test --test ui_regions --test ui_protocol --test terminal_pty` covers B1-B8 (including a cross-backend grapheme/ZWJ/Nerd-font column and cursor matrix), capability declarations and terminal steps; Kitty B4 matrix runs under Xvfb; `cargo test --test ui_contract` covers C1-C3 over stdio and HTTP | verified |
+| Resources and subscriptions | `cargo test --test resource_subscriptions` covers C4-C8 on stdio and HTTP, PTY resource reads, Kitty resource reads/subscriptions under Xvfb, eviction/pagination, TTL non-renewal, isolation and slow consumers; `cargo test --test ui_stress` covers 20 create/destroy rounds and A8 | verified |
+| Desktop and blind Agent gates | Real macOS/Wayland desktop runs and independent blind Agent D3-D7 tasks were not executed in this environment | BLOCKED / unverified |

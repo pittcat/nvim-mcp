@@ -30,6 +30,7 @@ pub struct UiRuntime {
     attached_width: StdMutex<u16>,
     attached_height: StdMutex<u16>,
     persistent: AtomicBool,
+    source_lost: StdMutex<Option<String>>,
 }
 
 impl std::fmt::Debug for UiRuntime {
@@ -62,6 +63,7 @@ impl UiRuntime {
             attached_width: StdMutex::new(width.max(1)),
             attached_height: StdMutex::new(height.max(1)),
             persistent: AtomicBool::new(false),
+            source_lost: StdMutex::new(None),
         })
     }
 
@@ -222,6 +224,47 @@ impl UiRuntime {
 
     pub fn invalidate(&self, reason: &str) -> u64 {
         self.invalidate_frame_store(reason)
+    }
+
+    /// Mark the observation source (for example a terminal window) as gone.
+    /// Waiters report source loss instead of treating missing text as absence.
+    pub fn mark_source_lost(&self, reason: impl Into<String>) {
+        *self
+            .source_lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.into());
+        self.publish_revision();
+    }
+
+    pub fn source_lost_reason(&self) -> Option<String> {
+        self.source_lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish a frame produced outside the redraw consumer (a terminal
+    /// snapshot). When `force` is false an identical latest frame is reused so
+    /// repeated static reads never consume bounded history.
+    pub fn publish_external(
+        &self,
+        frame: Frame,
+        force: bool,
+    ) -> Result<(std::sync::Arc<Frame>, bool), HistoryError> {
+        let mut store = self.store_lock();
+        if store.state() == UiState::Closed {
+            return Err(HistoryError::Closed);
+        }
+        if !force
+            && let Ok(latest) = store.latest()
+            && latest.content_eq(&frame)
+        {
+            return Ok((latest, false));
+        }
+        let published = store.publish(frame)?;
+        drop(store);
+        self.publish_revision();
+        Ok((published, true))
     }
 
     /// Install a background task consuming a redraw broadcast subscription.
@@ -392,13 +435,52 @@ impl UiRuntime {
         timeout_ms: u64,
         idle_ms: u64,
     ) -> WaitEvent {
-        let started = Instant::now();
         let generation = self.store_lock().generation();
-        let mut tracker =
-            match WaitTracker::new(condition, text, timeout_ms, idle_ms, 0, generation) {
-                Ok(tracker) => tracker,
-                Err(error) => return WaitEvent::Error(error),
+        let tracker = match WaitTracker::new(condition, text, timeout_ms, idle_ms, 0, generation) {
+            Ok(tracker) => tracker,
+            Err(error) => return WaitEvent::Error(error),
+        };
+        self.run_wait_tracker(condition, tracker, since, timeout_ms, idle_ms)
+            .await
+    }
+
+    /// Wait using a caller-supplied frame predicate (region-scoped literal or
+    /// regular-expression matching) while keeping the same frame ordering,
+    /// timeout, idle, cancellation and source-loss semantics.
+    pub async fn wait_for_condition_matching(
+        self: &std::sync::Arc<Self>,
+        condition: WaitCondition,
+        since: Option<std::sync::Arc<Frame>>,
+        timeout_ms: u64,
+        idle_ms: u64,
+        predicate: std::sync::Arc<dyn Fn(&Frame) -> bool + Send + Sync>,
+    ) -> WaitEvent {
+        let generation = self.store_lock().generation();
+        let tracker =
+            WaitTracker::new_with_matcher(condition, timeout_ms, idle_ms, 0, generation, predicate);
+        self.run_wait_tracker(condition, tracker, since, timeout_ms, idle_ms)
+            .await
+    }
+
+    async fn run_wait_tracker(
+        self: &std::sync::Arc<Self>,
+        condition: WaitCondition,
+        mut tracker: WaitTracker,
+        since: Option<std::sync::Arc<Frame>>,
+        _timeout_ms: u64,
+        idle_ms: u64,
+    ) -> WaitEvent {
+        let started = Instant::now();
+        let generation = tracker.initial_generation;
+        if let Some(reason) = self.source_lost_reason()
+            && condition == WaitCondition::TextAbsent
+        {
+            return WaitEvent::SourceLost {
+                condition,
+                last_frame: self.store_lock().latest().ok(),
+                reason,
             };
+        }
         let current = match self.store_lock().latest() {
             Ok(frame) => Some(frame),
             Err(HistoryError::NoFrame) => None,
@@ -432,6 +514,13 @@ impl UiRuntime {
                 return WaitEvent::Cancelled {
                     condition,
                     last_frame: tracker.last_frame().cloned(),
+                };
+            }
+            if self.source_lost_reason().is_some() && condition == WaitCondition::TextAbsent {
+                return WaitEvent::SourceLost {
+                    condition,
+                    last_frame: tracker.last_frame().cloned(),
+                    reason: self.source_lost_reason().unwrap_or_default(),
                 };
             }
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -709,5 +798,146 @@ mod tests {
             )
             .await;
         assert_eq!(broke.unwrap_err(), WaitFrameError::Timeout);
+    }
+
+    fn terminal_frame(lines: &[&str], cursor_col: u16, source: &str) -> Frame {
+        Frame {
+            frame_id: String::new(),
+            seq: 0,
+            generation: 0,
+            width: 20,
+            height: 2,
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+            raw_lines: lines.iter().map(|line| format!("{line:<20}")).collect(),
+            cursor: super::super::grid::Cursor {
+                row: 0,
+                col: cursor_col,
+            },
+            mode: "normal".to_string(),
+            cells: Vec::new(),
+            source: source.to_string(),
+            basis: "test terminal frame".to_string(),
+            cursor_available: true,
+            columns_source: "vt".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a1_delayed_match_returns_hit_frame_and_source_loss_is_not_absence() {
+        let runtime = UiRuntime::new("sess", "exp", 20, 2);
+        runtime
+            .publish_external(terminal_frame(&["boot"], 0, "pty"), false)
+            .unwrap();
+        let waiting = std::sync::Arc::clone(&runtime);
+        let handle = tokio::spawn(async move {
+            waiting
+                .wait_for_condition(
+                    WaitCondition::TextPresent,
+                    Some("READY".to_string()),
+                    None,
+                    1000,
+                    0,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let published = runtime
+            .publish_external(terminal_frame(&["READY now"], 5, "pty"), true)
+            .unwrap()
+            .0;
+        let event = handle.await.unwrap();
+        match event {
+            WaitEvent::Matched { frame, .. } => {
+                assert_eq!(frame.frame_id, published.frame_id);
+                assert_eq!(frame.lines[0], "READY now");
+            }
+            other => panic!("expected matched frame, got {other:?}"),
+        }
+
+        // Waiting for text to disappear when the source dies reports source
+        // loss rather than committing absence.
+        let runtime2 = UiRuntime::new("sess", "exp2", 20, 2);
+        runtime2
+            .publish_external(terminal_frame(&["STILL HERE"], 0, "pty"), true)
+            .unwrap();
+        let waiting = std::sync::Arc::clone(&runtime2);
+        let handle = tokio::spawn(async move {
+            waiting
+                .wait_for_condition(
+                    WaitCondition::TextAbsent,
+                    Some("STILL HERE".to_string()),
+                    None,
+                    2000,
+                    0,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        runtime2.mark_source_lost("terminal window closed");
+        match handle.await.unwrap() {
+            WaitEvent::SourceLost { reason, .. } => {
+                assert!(reason.contains("closed"));
+            }
+            other => panic!("expected source loss, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a2_static_publishes_reuse_refs_and_forced_refresh_matches() {
+        let runtime = UiRuntime::new("sess", "exp", 20, 2);
+        let (first, changed) = runtime
+            .publish_external(terminal_frame(&["static"], 0, "pty"), false)
+            .unwrap();
+        assert!(changed);
+        let (second, changed) = runtime
+            .publish_external(terminal_frame(&["static"], 0, "pty"), false)
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(first.frame_id, second.frame_id);
+        assert_eq!(runtime.store.lock().unwrap().len(), 1);
+
+        let waiting_runtime = std::sync::Arc::clone(&runtime);
+        let handle = tokio::spawn(async move {
+            waiting_runtime
+                .wait_for_condition(WaitCondition::NextRefresh, None, None, 1000, 0)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (forced, changed) = runtime
+            .publish_external(terminal_frame(&["static"], 0, "pty"), true)
+            .unwrap();
+        assert!(changed);
+        assert!(forced.seq > first.seq);
+        assert!(matches!(handle.await.unwrap(), WaitEvent::Matched { .. }));
+        assert_eq!(runtime.store.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a3_idle_wait_waits_full_quiet_window_from_last_refresh() {
+        let runtime = UiRuntime::new("sess", "exp", 20, 2);
+        runtime
+            .publish_external(terminal_frame(&["one"], 0, "pty"), false)
+            .unwrap();
+        let waiter = std::sync::Arc::clone(&runtime);
+        let started = Instant::now();
+        let handle = tokio::spawn(async move {
+            waiter
+                .wait_for_condition(WaitCondition::Idle, None, None, 2000, 200)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        runtime
+            .publish_external(terminal_frame(&["two"], 0, "pty"), true)
+            .unwrap();
+        match handle.await.unwrap() {
+            WaitEvent::Matched { elapsed_ms, .. } => {
+                assert!(
+                    started.elapsed() >= Duration::from_millis(240),
+                    "elapsed {elapsed_ms} ms must include the reset quiet window"
+                );
+                assert!(elapsed_ms >= 240);
+            }
+            other => panic!("expected idle match, got {other:?}"),
+        }
     }
 }

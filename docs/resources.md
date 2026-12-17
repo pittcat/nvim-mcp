@@ -1,5 +1,29 @@
 # MCP Resources
 
+## Sandbox screen resources
+
+For each active managed experiment in the current MCP session (Persistent UI,
+PTY or Kitty; temporary experiments are excluded) the server lists:
+
+| URI | Content |
+| --- | --- |
+| `nvim://sandbox/{encoded_id}/screen` | Current immutable screen frame with 256 KiB text budget; truncation returns `frame_id`, `next_cursor` and `truncated: true` |
+| `nvim://sandbox/{encoded_id}/frames/{encoded_frame_id}` | Fixed historical frame by encoded `frame_id`; immutable across refreshes and explicitly rejected after eviction |
+
+`resources/list` lists concrete screen resources, and
+`resources/templates/list` lists the per-experiment screen/frame templates.
+Each path segment is percent-encoded once; extra segments, malformed escapes
+and double-encoded segments are rejected. Screen reads are read-only, do not
+renew the sandbox TTL and never send input. Pagination continues with the
+`screen` step using the returned `frame_id` and `next_cursor`.
+
+Only `.../screen` URIs are subscribable; fixed-frame URIs are rejected.
+Duplicate subscriptions share one listener, static screens emit no duplicate
+notifications, bursts coalesce and the final update is delivered for re-reading.
+Cancellation, destroy, TTL expiry and disconnect stop watchers; slow consumers
+do not block other readers. Resources are isolated per session and errors do
+not expose another session's screen or existence.
+
 ## Per-connection subscribable resources
 
 When a connection is active, the server lists five JSON resources besides

@@ -14,6 +14,20 @@ use crate::logging::request_context_id;
 
 use super::core::NeovimMcpServer;
 
+/// Attach `structuredContent` parsed from the first JSON text content block so
+/// old text-only clients and new structured clients see the same object. Other
+/// content blocks (for example images in `read_image`) keep their order.
+fn attach_structured_content(mut result: CallToolResult) -> CallToolResult {
+    if let Some(first) = result.content.first()
+        && let Some(text) = first.as_text()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text.text)
+        && value.is_object()
+    {
+        result.structured_content = Some(value);
+    }
+    result
+}
+
 /// Implementation of From<&dyn DynamicTool> for rmcp::model::Tool
 ///
 /// This implementation automatically injects the `connection_id` parameter into the JSON schema
@@ -324,7 +338,14 @@ impl HybridToolRouter {
             task: None,
         };
         let tool_context = ToolCallContext::new(server, request_param, _context);
-        self.static_router.call(tool_context).await
+        let result = self.static_router.call(tool_context).await;
+        if matches!(
+            tool_name,
+            "debug_sandbox" | "debug_reproduce_issue" | "debug_ui"
+        ) {
+            return result.map(attach_structured_content);
+        }
+        result
     }
 
     /// Dispatch a dynamic tool call for the connection named in `arguments`.

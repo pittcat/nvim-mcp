@@ -4,6 +4,7 @@
 //! Every step has a deadline. The first step that fails, times out or errors
 //! ends the run; later steps are not executed.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -16,8 +17,10 @@ use super::{
     LUA_RUNTIME, bound_records, now_rfc3339, page_size,
 };
 use crate::neovim::client::NeovimClientTrait;
-use crate::neovim::ui::grid::{MAX_GRID_COLS, MAX_GRID_ROWS};
-use crate::neovim::ui::history::{MAX_TEXT_BYTES, WaitCondition, WaitEvent, parse_condition};
+use crate::neovim::ui::grid::{FrameRegion, MAX_GRID_COLS, MAX_GRID_ROWS, TextAtError};
+use crate::neovim::ui::history::{
+    MAX_TEXT_BYTES, WaitCondition, WaitEvent, WaitTracker, parse_condition,
+};
 use crate::neovim::ui::{Frame, HistoryError};
 
 /// Default deadline for one step.
@@ -147,6 +150,9 @@ pub enum Step {
         /// Explicit frame reference; omit for the current frame.
         #[serde(default)]
         frame_id: Option<String>,
+        /// Optional zero-based right-open rectangle to read.
+        #[serde(default)]
+        region: Option<Region>,
         /// Line cursor for fixed-frame pagination
         #[serde(default)]
         cursor: Option<usize>,
@@ -163,6 +169,12 @@ pub enum Step {
         condition: String,
         #[serde(default)]
         text: Option<String>,
+        /// Regular expression matched per line (mutually exclusive with text)
+        #[serde(default)]
+        pattern: Option<String>,
+        /// Optional zero-based right-open rectangle to match inside.
+        #[serde(default)]
+        region: Option<Region>,
         /// Baseline frame for `changed`
         #[serde(
             default,
@@ -196,6 +208,15 @@ pub enum Step {
         value: Option<Value>,
         #[serde(default)]
         text: Option<String>,
+        /// Regular expression matched per line (mutually exclusive with text)
+        #[serde(default)]
+        pattern: Option<String>,
+        /// Optional zero-based right-open rectangle to match or assert inside.
+        #[serde(default)]
+        region: Option<Region>,
+        /// Literal continuous text starting at line/col (literal only)
+        #[serde(default)]
+        text_at: Option<String>,
         #[serde(default)]
         condition: Option<String>,
         #[serde(default)]
@@ -265,6 +286,26 @@ pub enum Step {
         #[serde(default)]
         message: Option<String>,
     },
+}
+
+/// Zero-based right-open screen region.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct Region {
+    pub row: i64,
+    pub col: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl Region {
+    pub fn to_json(self) -> Value {
+        json!({
+            "row": self.row,
+            "col": self.col,
+            "width": self.width,
+            "height": self.height,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1305,22 +1346,135 @@ async fn refresh_persistent_screen(
     }
 }
 
+fn backend_refresh_basis(backend: UiBackend) -> &'static str {
+    match backend {
+        UiBackend::Temporary | UiBackend::Persistent => "flush",
+        UiBackend::Pty => "parsed_output",
+        UiBackend::Kitty => "observable_change",
+    }
+}
+
+fn screen_page_for_frame(
+    sandbox: &Sandbox,
+    frame: &Frame,
+    region: Option<Region>,
+    cursor: usize,
+    limit: Option<usize>,
+    max_bytes: Option<usize>,
+    index: usize,
+) -> Result<Value, (StepStatus, String, Option<Value>)> {
+    if let Some(region) = region {
+        let validated =
+            validate_region_for_frame(frame, Some(&region), index)?.expect("region validated");
+        let mut page = frame.region_json(
+            validated,
+            cursor,
+            limit,
+            max_bytes.unwrap_or(MAX_TEXT_BYTES),
+        );
+        if let Some(map) = page.as_object_mut() {
+            map.insert(
+                "backend".to_string(),
+                json!(sandbox.spec.ui_backend().as_str()),
+            );
+            map.insert(
+                "refresh_basis".to_string(),
+                json!(backend_refresh_basis(sandbox.spec.ui_backend())),
+            );
+        }
+        Ok(page)
+    } else {
+        sandbox
+            .ui
+            .page(Some(&frame.frame_id), cursor, limit, max_bytes)
+            .map_err(history_failure)
+    }
+}
+
+fn augment_wait_evidence(
+    sandbox: &Sandbox,
+    index: usize,
+    condition: &str,
+    text: Option<&str>,
+    pattern: Option<&str>,
+    region: Option<&Region>,
+    data: &mut Value,
+) {
+    let expected = if let Some(pattern) = pattern {
+        json!({ "match": "pattern", "pattern": pattern })
+    } else if let Some(text) = text {
+        json!({ "match": "text", "text": text })
+    } else {
+        json!({ "condition": condition })
+    };
+    let frame_id = data
+        .get("frame_id")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("last_frame_id").and_then(Value::as_str))
+        .map(str::to_string);
+    let frame = frame_id
+        .as_deref()
+        .and_then(|frame_id| sandbox.ui.get(frame_id).ok());
+    let excerpt = region_scoped_excerpt(frame.as_deref(), region);
+    let excerpt_text = if frame.is_some() && !excerpt.is_null() {
+        excerpt.get("text").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let last_frame_id = data
+        .get("last_frame")
+        .and_then(|value| value.get("frame_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| frame_id.clone());
+    if let Some(map) = data.as_object_mut() {
+        map.insert("step".to_string(), json!(index));
+        map.insert(
+            "region".to_string(),
+            region.map(|region| region.to_json()).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "position".to_string(),
+            region.map(|region| region.to_json()).unwrap_or(Value::Null),
+        );
+        map.insert("expected".to_string(), expected);
+        map.insert(
+            "backend".to_string(),
+            json!(sandbox.spec.ui_backend().as_str()),
+        );
+        map.insert("has_evidence".to_string(), json!(frame.is_some()));
+        map.insert("excerpt".to_string(), excerpt);
+        if !map.contains_key("actual") || map.get("actual").is_some_and(Value::is_null) {
+            map.insert("actual".to_string(), excerpt_text);
+        }
+        if let Some(region) = region
+            && let Some(last_id) = last_frame_id.as_deref()
+            && let Ok(frame) = sandbox.ui.get(last_id)
+        {
+            map.insert(
+                "last_frame".to_string(),
+                region_scoped_summary(&frame, Some(region)),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persistent_screen_page(
     sandbox: &Sandbox,
     frame_id: Option<&str>,
     width: Option<u16>,
     height: Option<u16>,
+    region: Option<Region>,
     cursor: usize,
     limit: Option<usize>,
     max_bytes: Option<usize>,
+    index: usize,
     timeout: Duration,
 ) -> Result<Value, (StepStatus, String, Option<Value>)> {
     if let Some(frame_id) = frame_id {
-        return sandbox
-            .ui
-            .page(Some(frame_id), cursor, limit, max_bytes)
-            .map_err(history_failure);
+        let frame = sandbox.ui.get(frame_id).map_err(history_failure)?;
+        return screen_page_for_frame(sandbox, &frame, region, cursor, limit, max_bytes, index);
     }
     let (attached_w, attached_h) = sandbox.ui.attached_size();
     let (expected_w, expected_h) = screen_dimensions(width, height, (attached_w, attached_h));
@@ -1336,16 +1490,1043 @@ async fn persistent_screen_page(
         let _ = ensure_persistent_readable(sandbox, attached_w, attached_h, timeout).await?;
         refresh_persistent_screen(sandbox, timeout).await?
     };
-    sandbox
-        .ui
-        .page(Some(&frame.frame_id), cursor, limit, max_bytes)
-        .map_err(history_failure)
+    screen_page_for_frame(sandbox, &frame, region, cursor, limit, max_bytes, index)
 }
 
-async fn screen_wait_step(
+fn terminal_capability_error(
+    backend: UiBackend,
+    capability: &str,
+    message: impl Into<String>,
+) -> (StepStatus, String, Option<Value>) {
+    let message = message.into();
+    let evidence = json!({
+        "error_type": "unsupported_capability",
+        "capability": capability,
+        "message": message,
+        "backend": backend.as_str(),
+        "source": "declared",
+    });
+    (StepStatus::Error, message, Some(evidence))
+}
+
+fn terminal_source_error(
+    message: impl Into<String>,
+    gone: bool,
+    last_frame: Option<&Frame>,
+) -> (StepStatus, String, Option<Value>) {
+    let message = message.into();
+    let evidence = json!({
+        "error_type": if gone { "source_lost" } else { "terminal_read_failed" },
+        "source_lost": gone,
+        "resync_required": true,
+        "message": message,
+        "last_frame": last_frame.map(Frame::summary_json),
+        "last_frame_id": last_frame.map(|frame| frame.frame_id.clone()),
+    });
+    (StepStatus::Error, message, Some(evidence))
+}
+
+fn terminal_error_is_gone(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("identity changed")
+        || lower.contains("closed")
+        || lower.contains("rebuilt")
+        || lower.contains("is gone")
+        || lower.contains("invalid")
+}
+
+async fn sync_terminal_frame(
     sandbox: &Sandbox,
+    timeout: Duration,
+) -> Result<Arc<Frame>, (StepStatus, String, Option<Value>)> {
+    let terminal = sandbox.terminal().ok_or_else(|| {
+        terminal_capability_error(
+            sandbox.spec.ui_backend(),
+            "terminal_frames",
+            "this experiment does not have a managed terminal backend",
+        )
+    })?;
+    if terminal.is_exited() {
+        let message = "managed terminal window or process is gone".to_string();
+        sandbox.ui.mark_source_lost(message.clone());
+        return Err(terminal_source_error(
+            message,
+            true,
+            sandbox.ui.latest().ok().as_deref(),
+        ));
+    }
+    match terminal.sync_frame(&sandbox.ui, false, timeout).await {
+        Ok(frame) => Ok(frame),
+        Err(message) => {
+            let gone = terminal_error_is_gone(&message);
+            if gone {
+                sandbox.ui.mark_source_lost(message.clone());
+            }
+            Err(terminal_source_error(
+                message,
+                gone,
+                sandbox.ui.latest().ok().as_deref(),
+            ))
+        }
+    }
+}
+
+fn terminal_refresh_basis(
+    terminal: &super::terminal::TerminalHandle,
+    condition: WaitCondition,
+) -> &'static str {
+    if terminal.is_kitty() {
+        match condition {
+            WaitCondition::NextRefresh => "observable_change",
+            _ => "observable_change",
+        }
+    } else {
+        match condition {
+            WaitCondition::NextRefresh => "parsed_output",
+            _ => "observed_output",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn terminal_screen_page(
+    sandbox: &Sandbox,
+    frame_id: Option<&str>,
+    width: Option<u16>,
+    height: Option<u16>,
+    region: Option<Region>,
+    cursor: usize,
+    limit: Option<usize>,
+    max_bytes: Option<usize>,
+    index: usize,
+    timeout: Duration,
+) -> Result<Value, (StepStatus, String, Option<Value>)> {
+    let backend = sandbox.spec.ui_backend();
+    if width.is_some() || height.is_some() {
+        return Err(terminal_capability_error(
+            backend,
+            "screen_size",
+            "screen step cannot resize a managed terminal; use the resize step",
+        ));
+    }
+    if let Some(frame_id) = frame_id {
+        let frame = sandbox.ui.get(frame_id).map_err(history_failure)?;
+        return screen_page_for_frame(sandbox, &frame, region, cursor, limit, max_bytes, index);
+    }
+    let frame = sync_terminal_frame(sandbox, timeout).await?;
+    let mut page = screen_page_for_frame(sandbox, &frame, region, cursor, limit, max_bytes, index)?;
+    if let Some(map) = page.as_object_mut() {
+        map.insert("backend".to_string(), json!(backend.as_str()));
+        map.insert(
+            "refresh_basis".to_string(),
+            json!(terminal_refresh_basis(
+                &sandbox.terminal().expect("terminal checked by sync"),
+                WaitCondition::Changed,
+            )),
+        );
+    }
+    Ok(page)
+}
+
+fn terminal_wait_evidence(
+    mut data: Value,
+    condition: WaitCondition,
+    condition_raw: &str,
+    wait_ms: u64,
+    idle: u64,
+    text: Option<&str>,
+) -> Value {
+    if let Some(map) = data.as_object_mut() {
+        map.insert("condition".to_string(), json!(condition.as_str()));
+        map.insert("condition_input".to_string(), json!(condition_raw));
+        map.insert("timeout_ms".to_string(), json!(wait_ms));
+        map.insert("idle_ms".to_string(), json!(idle));
+        map.insert("text".to_string(), json!(text));
+    }
+    data
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn terminal_wait_step(
+    sandbox: &Sandbox,
+    index: usize,
     condition_raw: &str,
     text: Option<&str>,
+    pattern: Option<&str>,
+    region: Option<Region>,
+    since: Option<&str>,
+    timeout_ms: Option<u64>,
+    idle_ms: Option<u64>,
+) -> Result<Value, (StepStatus, String, Option<Value>)> {
+    let Some(condition) = parse_condition(condition_raw) else {
+        let message = format!("unknown screen wait condition: {condition_raw}");
+        let evidence = json!({
+            "error_type": "invalid_condition",
+            "message": message,
+            "condition": condition_raw,
+            "step": index,
+        });
+        return Err((StepStatus::Error, message, Some(evidence)));
+    };
+    validate_region_static(region.as_ref(), index)?;
+    let matcher = validate_match_arguments(index, text, pattern)?;
+    let wants_text = matches!(
+        condition,
+        WaitCondition::TextPresent | WaitCondition::TextAbsent
+    );
+    if wants_text && matcher.is_none() {
+        let message = "text or pattern is required for a text wait condition".to_string();
+        let mut evidence = HistoryError::EmptyText.to_json();
+        if let Some(map) = evidence.as_object_mut() {
+            map.insert("step".to_string(), json!(index));
+            map.insert("message".to_string(), json!(message));
+        }
+        return Err((StepStatus::Error, message, Some(evidence)));
+    }
+    if !wants_text && pattern.is_some() {
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_params",
+            "pattern is only valid with text_present or text_absent waits",
+            json!({ "condition": condition_raw }),
+        ));
+    }
+    let terminal = sandbox.terminal().ok_or_else(|| {
+        terminal_capability_error(
+            sandbox.spec.ui_backend(),
+            "terminal_frames",
+            "this experiment does not have a managed terminal backend",
+        )
+    })?;
+    let backend = sandbox.spec.ui_backend();
+    let since_frame = match since {
+        Some(frame_id) => Some(sandbox.ui.get(frame_id).map_err(history_failure)?),
+        None => None,
+    };
+    let wait_ms = timeout_ms
+        .unwrap_or(DEFAULT_WAIT_MS)
+        .min(MAX_STEP_TIMEOUT.as_millis() as u64)
+        .max(1);
+    let idle = idle_ms.unwrap_or(if condition == WaitCondition::Idle {
+        wait_ms.min(250)
+    } else {
+        0
+    });
+    let effective_condition = if terminal.is_kitty() && condition == WaitCondition::NextRefresh {
+        WaitCondition::Changed
+    } else {
+        condition
+    };
+    let refresh_basis = terminal_refresh_basis(&terminal, condition);
+    let initial =
+        match sync_terminal_frame(sandbox, Duration::from_millis(wait_ms.clamp(100, 5000))).await {
+            Ok(frame) => frame,
+            Err((status, message, result)) => {
+                let result = result.map(|data| {
+                    let mut data =
+                        terminal_wait_evidence(data, condition, condition_raw, wait_ms, idle, text);
+                    if let Some(map) = data.as_object_mut() {
+                        map.entry("matched".to_string())
+                            .or_insert_with(|| json!(false));
+                        map.insert(
+                            "backend".to_string(),
+                            json!(sandbox.spec.ui_backend().as_str()),
+                        );
+                        map.insert("refresh_basis".to_string(), json!(refresh_basis));
+                    }
+                    data
+                });
+                return Err((status, message, result));
+            }
+        };
+    let _validated_region = validate_region_for_frame(&initial, region.as_ref(), index)?;
+    let generation = initial.generation;
+    let started = Instant::now();
+    let mut tracker = if wants_text {
+        let matcher = matcher.clone().expect("checked above");
+        let region_spec = region;
+        let predicate = Arc::new(move |frame: &Frame| {
+            let frame_region = match region_spec {
+                Some(spec) => {
+                    match frame.validate_region(spec.row, spec.col, spec.width, spec.height) {
+                        Ok(validated) => Some(validated),
+                        Err(_) => return false,
+                    }
+                }
+                None => None,
+            };
+            let lines = region_lines_for(frame, frame_region);
+            lines.iter().any(|line| matcher.matches_line(line))
+        });
+        WaitTracker::new_with_matcher(effective_condition, wait_ms, idle, 0, generation, predicate)
+    } else {
+        WaitTracker::new(effective_condition, None, wait_ms, idle, 0, generation)
+            .map_err(|error| (StepStatus::Error, error.message(), Some(error.to_json())))?
+    };
+    if let Some(event) = tracker.arm(Some(Arc::clone(&initial)), since_frame, 0)
+        && !matches!(event, WaitEvent::Continue)
+    {
+        return terminal_wait_event(
+            event,
+            condition,
+            condition_raw,
+            wait_ms,
+            idle,
+            text,
+            backend,
+            refresh_basis,
+        );
+    }
+    let mut last_seq = initial.seq;
+    let mut revision = sandbox.ui.subscribe_revision();
+    let mut cancel = sandbox.ui.subscribe_cancel();
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut next_sample = Instant::now() + Duration::from_millis(50);
+    loop {
+        if *cancel.borrow() || sandbox.ui.is_cancelled() {
+            return Err(terminal_wait_failure(
+                WaitEvent::Cancelled {
+                    condition,
+                    last_frame: Some(Arc::clone(&initial)),
+                },
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+                backend,
+                refresh_basis,
+            ));
+        }
+        if terminal.is_exited() || sandbox.ui.source_lost_reason().is_some() {
+            let reason = sandbox
+                .ui
+                .source_lost_reason()
+                .unwrap_or_else(|| "managed terminal window or process is gone".to_string());
+            return Err(terminal_wait_failure(
+                WaitEvent::SourceLost {
+                    condition,
+                    last_frame: sandbox.ui.latest().ok(),
+                    reason,
+                },
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+                backend,
+                refresh_basis,
+            ));
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let frames = {
+            let store = sandbox
+                .ui
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.generation() != generation {
+                drop(store);
+                return Err(terminal_wait_failure(
+                    WaitEvent::ResyncRequired {
+                        condition,
+                        last_frame: sandbox.ui.latest().ok(),
+                        reason: "target generation changed while waiting".to_string(),
+                    },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+            store.frames_after(generation, last_seq)
+        };
+        for frame in frames {
+            if *cancel.borrow() || sandbox.ui.is_cancelled() {
+                return Err(terminal_wait_failure(
+                    WaitEvent::Cancelled {
+                        condition,
+                        last_frame: Some(frame),
+                    },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+            last_seq = last_seq.max(frame.seq);
+            match tracker.on_frame(frame, elapsed_ms) {
+                WaitEvent::Continue => {}
+                other => {
+                    if *cancel.borrow() || sandbox.ui.is_cancelled() {
+                        return Err(terminal_wait_failure(
+                            WaitEvent::Cancelled {
+                                condition,
+                                last_frame: tracker.last_frame().cloned(),
+                            },
+                            condition,
+                            condition_raw,
+                            wait_ms,
+                            idle,
+                            text,
+                            backend,
+                            refresh_basis,
+                        ));
+                    }
+                    match other {
+                        WaitEvent::Matched { frame, elapsed_ms } => {
+                            return terminal_wait_event(
+                                WaitEvent::Matched { frame, elapsed_ms },
+                                condition,
+                                condition_raw,
+                                wait_ms,
+                                idle,
+                                text,
+                                backend,
+                                refresh_basis,
+                            );
+                        }
+                        other => {
+                            return Err(terminal_wait_failure(
+                                other,
+                                condition,
+                                condition_raw,
+                                wait_ms,
+                                idle,
+                                text,
+                                backend,
+                                refresh_basis,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        match tracker.on_tick(elapsed_ms) {
+            WaitEvent::Continue => {}
+            WaitEvent::Timeout { .. } => {
+                return Err(terminal_wait_failure(
+                    WaitEvent::Timeout {
+                        condition,
+                        elapsed_ms,
+                        last_frame: tracker.last_frame().cloned(),
+                    },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+            WaitEvent::Matched { frame, elapsed_ms } => {
+                return terminal_wait_event(
+                    WaitEvent::Matched { frame, elapsed_ms },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                );
+            }
+            other => {
+                return Err(terminal_wait_failure(
+                    other,
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(terminal_wait_failure(
+                WaitEvent::Timeout {
+                    condition,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    last_frame: tracker.last_frame().cloned(),
+                },
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+                backend,
+                refresh_basis,
+            ));
+        }
+        if now >= next_sample {
+            if terminal.is_exited() {
+                let reason = "managed terminal window or process is gone".to_string();
+                sandbox.ui.mark_source_lost(reason.clone());
+                return Err(terminal_wait_failure(
+                    WaitEvent::SourceLost {
+                        condition,
+                        last_frame: tracker.last_frame().cloned(),
+                        reason,
+                    },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Err(message) = terminal
+                .sync_frame(
+                    &sandbox.ui,
+                    false,
+                    remaining
+                        .min(Duration::from_millis(500))
+                        .max(Duration::from_millis(10)),
+                )
+                .await
+            {
+                let gone = terminal_error_is_gone(&message);
+                if gone {
+                    sandbox.ui.mark_source_lost(message.clone());
+                }
+                return Err(terminal_wait_failure(
+                    WaitEvent::SourceLost {
+                        condition,
+                        last_frame: tracker.last_frame().cloned(),
+                        reason: message,
+                    },
+                    condition,
+                    condition_raw,
+                    wait_ms,
+                    idle,
+                    text,
+                    backend,
+                    refresh_basis,
+                ));
+            }
+            next_sample = Instant::now() + Duration::from_millis(50);
+        }
+        let sleep = Duration::from_millis(5);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep) => {}
+            changed = revision.changed() => {
+                if changed.is_err() {
+                    return Err(terminal_wait_failure(
+                        WaitEvent::Cancelled {
+                            condition,
+                            last_frame: tracker.last_frame().cloned(),
+                        },
+                        condition,
+                        condition_raw,
+                        wait_ms,
+                        idle,
+                        text,
+                        backend,
+                        refresh_basis,
+                    ));
+                }
+            }
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(terminal_wait_failure(
+                        WaitEvent::Cancelled {
+                            condition,
+                            last_frame: tracker.last_frame().cloned(),
+                        },
+                        condition,
+                        condition_raw,
+                        wait_ms,
+                        idle,
+                        text,
+                        backend,
+                        refresh_basis,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminal_wait_event(
+    event: WaitEvent,
+    condition: WaitCondition,
+    condition_raw: &str,
+    wait_ms: u64,
+    idle: u64,
+    text: Option<&str>,
+    backend: UiBackend,
+    refresh_basis: &'static str,
+) -> Result<Value, (StepStatus, String, Option<Value>)> {
+    match event {
+        WaitEvent::Matched { frame, elapsed_ms } => {
+            let page = frame.page_json(0, None, MAX_TEXT_BYTES, None);
+            Ok(terminal_wait_evidence(
+                json!({
+                    "matched": true,
+                    "matched_frame": page,
+                    "matched_frame_id": frame.frame_id,
+                    "frame_id": frame.frame_id,
+                    "seq": frame.seq,
+                    "elapsed_ms": elapsed_ms,
+                    "source": frame.source,
+                    "backend": backend.as_str(),
+                    "columns_source": frame.columns_source,
+                    "cursor_available": frame.cursor_available,
+                    "refresh_basis": refresh_basis,
+                }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            ))
+        }
+        other => Err(terminal_wait_failure(
+            other,
+            condition,
+            condition_raw,
+            wait_ms,
+            idle,
+            text,
+            backend,
+            refresh_basis,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminal_wait_failure(
+    event: WaitEvent,
+    condition: WaitCondition,
+    condition_raw: &str,
+    wait_ms: u64,
+    idle: u64,
+    text: Option<&str>,
+    backend: UiBackend,
+    refresh_basis: &'static str,
+) -> (StepStatus, String, Option<Value>) {
+    match event {
+        WaitEvent::Timeout {
+            condition: timed_out,
+            elapsed_ms,
+            last_frame,
+        } => {
+            let data = terminal_wait_evidence(
+                json!({
+                    "matched": false,
+                    "error_type": "wait_timeout",
+                    "matched_frame": Value::Null,
+                    "condition": timed_out.as_str(),
+                    "elapsed_ms": elapsed_ms,
+                    "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                    "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                    "resync_required": false,
+                    "source": last_frame.as_ref().map(|frame| frame.source.clone()),
+                    "backend": backend.as_str(),
+                    "refresh_basis": refresh_basis,
+                    "has_evidence": last_frame.is_some(),
+                }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            );
+            (
+                StepStatus::Timeout,
+                format!(
+                    "screen wait for {} was not satisfied within {wait_ms} ms (elapsed {elapsed_ms} ms)",
+                    timed_out.as_str()
+                ),
+                Some(data),
+            )
+        }
+        WaitEvent::ResyncRequired {
+            condition: current,
+            last_frame,
+            reason,
+        } => {
+            let data = terminal_wait_evidence(
+                json!({
+                    "matched": false,
+                    "condition": current.as_str(),
+                    "error_type": "resync_required",
+                    "resync_required": true,
+                    "reason": reason,
+                    "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                    "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                    "backend": backend.as_str(),
+                    "refresh_basis": refresh_basis,
+                }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            );
+            (
+                StepStatus::Error,
+                format!("screen wait lost synchronisation: {reason}"),
+                Some(data),
+            )
+        }
+        WaitEvent::SourceLost {
+            condition: current,
+            last_frame,
+            reason,
+        } => {
+            let data = terminal_wait_evidence(
+                json!({
+                    "matched": false,
+                    "condition": current.as_str(),
+                    "error_type": "source_lost",
+                    "source_lost": true,
+                    "resync_required": true,
+                    "reason": reason,
+                    "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                    "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                    "backend": backend.as_str(),
+                    "refresh_basis": refresh_basis,
+                }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            );
+            (
+                StepStatus::Error,
+                format!("screen wait source was lost: {reason}"),
+                Some(data),
+            )
+        }
+        WaitEvent::Cancelled {
+            condition: current,
+            last_frame,
+        } => {
+            let data = terminal_wait_evidence(
+                json!({
+                    "matched": false,
+                    "condition": current.as_str(),
+                    "error_type": "cancelled",
+                    "cancelled": true,
+                    "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                    "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                    "backend": backend.as_str(),
+                    "refresh_basis": refresh_basis,
+                }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            );
+            (
+                StepStatus::Error,
+                "screen wait was cancelled".to_string(),
+                Some(data),
+            )
+        }
+        WaitEvent::Continue => (
+            StepStatus::Error,
+            "wait ended without a terminal state".to_string(),
+            Some(terminal_wait_evidence(
+                json!({ "error_type": "incomplete_wait" }),
+                condition,
+                condition_raw,
+                wait_ms,
+                idle,
+                text,
+            )),
+        ),
+        WaitEvent::Error(error) => {
+            let data = json!({
+                "error_type": error.code(),
+                "message": error.message(),
+            });
+            (StepStatus::Error, error.message(), Some(data))
+        }
+        WaitEvent::Matched { .. } => (
+            StepStatus::Error,
+            "unexpected matched event in failure path".to_string(),
+            Some(json!({ "error_type": "incomplete_wait" })),
+        ),
+    }
+}
+
+/// Maximum regular expression pattern size accepted by screen waits/asserts.
+pub const MAX_PATTERN_BYTES: usize = 4096;
+/// Maximum compiled regex size accepted by screen waits/asserts.
+pub const MAX_COMPILED_PATTERN_BYTES: usize = 1024 * 1024;
+/// Failure excerpt line limit.
+pub const MAX_EXCERPT_LINES: usize = 5;
+/// Failure excerpt byte limit.
+pub const MAX_EXCERPT_BYTES: usize = 4096;
+
+#[derive(Clone)]
+enum TextMatcher {
+    Literal(String),
+    Regex(regex::Regex),
+}
+
+impl TextMatcher {
+    fn matches_line(&self, line: &str) -> bool {
+        match self {
+            TextMatcher::Literal(text) => line.contains(text),
+            TextMatcher::Regex(regex) => regex.is_match(line),
+        }
+    }
+
+    fn describe(&self) -> Value {
+        match self {
+            TextMatcher::Literal(text) => json!({ "match": "text", "text": text }),
+            TextMatcher::Regex(regex) => {
+                json!({ "match": "pattern", "pattern": regex.as_str() })
+            }
+        }
+    }
+}
+
+fn invalid_match_evidence(
+    index: usize,
+    error_type: &str,
+    message: impl Into<String>,
+    extra: Value,
+) -> (StepStatus, String, Option<Value>) {
+    let message = message.into();
+    let mut evidence = json!({
+        "error_type": error_type,
+        "message": message,
+        "step": index,
+    });
+    if let (Some(map), Some(extra)) = (evidence.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    (StepStatus::Error, message, Some(evidence))
+}
+
+fn compile_pattern(
+    pattern: &str,
+    index: usize,
+) -> Result<regex::Regex, (StepStatus, String, Option<Value>)> {
+    if pattern.len() > MAX_PATTERN_BYTES {
+        let message = format!(
+            "regular expression pattern is {} bytes, exceeding the {MAX_PATTERN_BYTES} byte limit",
+            pattern.len()
+        );
+        return Err(invalid_match_evidence(
+            index,
+            "pattern_too_large",
+            message,
+            json!({
+                "pattern_bytes": pattern.len(),
+                "limit_bytes": MAX_PATTERN_BYTES,
+            }),
+        ));
+    }
+    match regex::RegexBuilder::new(pattern)
+        .size_limit(MAX_COMPILED_PATTERN_BYTES)
+        .build()
+    {
+        Ok(regex) => Ok(regex),
+        Err(error) => {
+            let lower = error.to_string().to_ascii_lowercase();
+            if lower.contains("size limit") || lower.contains("exceeded") {
+                let message = format!(
+                    "compiled regular expression exceeds the {MAX_COMPILED_PATTERN_BYTES} byte limit: {error}"
+                );
+                Err(invalid_match_evidence(
+                    index,
+                    "pattern_budget_exceeded",
+                    message,
+                    json!({ "limit_bytes": MAX_COMPILED_PATTERN_BYTES }),
+                ))
+            } else {
+                let message = format!("invalid regular expression pattern: {error}");
+                Err(invalid_match_evidence(
+                    index,
+                    "invalid_pattern",
+                    message,
+                    json!({ "pattern": pattern }),
+                ))
+            }
+        }
+    }
+}
+
+fn validate_match_arguments(
+    index: usize,
+    text: Option<&str>,
+    pattern: Option<&str>,
+) -> Result<Option<TextMatcher>, (StepStatus, String, Option<Value>)> {
+    if text.is_some() && pattern.is_some() {
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_params",
+            "text and pattern are mutually exclusive",
+            json!({ "match_error": "conflicting_match_args" }),
+        ));
+    }
+    if let Some(pattern) = pattern {
+        let regex = compile_pattern(pattern, index)?;
+        return Ok(Some(TextMatcher::Regex(regex)));
+    }
+    if let Some(text) = text {
+        if text.is_empty() {
+            let error = HistoryError::EmptyText;
+            return Err((StepStatus::Error, error.message(), Some(error.to_json())));
+        }
+        return Ok(Some(TextMatcher::Literal(text.to_string())));
+    }
+    Ok(None)
+}
+
+fn validate_region_static(
+    region: Option<&Region>,
+    index: usize,
+) -> Result<(), (StepStatus, String, Option<Value>)> {
+    let Some(region) = region else {
+        return Ok(());
+    };
+    if region.width <= 0 || region.height <= 0 {
+        let message = format!(
+            "region width and height must be positive (got {}x{})",
+            region.width, region.height
+        );
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_region",
+            message,
+            json!({ "region": region.to_json() }),
+        ));
+    }
+    if region.row < 0 || region.col < 0 {
+        let message = format!(
+            "region row and col must be non-negative (got row {}, col {})",
+            region.row, region.col
+        );
+        return Err(invalid_match_evidence(
+            index,
+            "region_out_of_bounds",
+            message,
+            json!({ "region": region.to_json() }),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_region_for_frame(
+    frame: &Frame,
+    region: Option<&Region>,
+    index: usize,
+) -> Result<Option<FrameRegion>, (StepStatus, String, Option<Value>)> {
+    let Some(region) = region else {
+        return Ok(None);
+    };
+    match frame.validate_region(region.row, region.col, region.width, region.height) {
+        Ok(validated) => Ok(Some(validated)),
+        Err(error) => {
+            let message = format!("{}: {}", error.code(), error.message());
+            Err(invalid_match_evidence(
+                index,
+                error.code(),
+                message,
+                json!({
+                    "region": region.to_json(),
+                    "frame_id": frame.frame_id,
+                    "frame_size": frame.size_json(),
+                }),
+            ))
+        }
+    }
+}
+
+fn region_lines_for(frame: &Frame, region: Option<FrameRegion>) -> Vec<String> {
+    match region {
+        Some(region) => frame.region_lines(region),
+        None => frame.lines.clone(),
+    }
+}
+
+fn region_scoped_summary(frame: &Frame, region: Option<&Region>) -> Value {
+    let Some(region) = region else {
+        return frame.summary_json();
+    };
+    let mut summary = frame.summary_json();
+    if let Some(map) = summary.as_object_mut() {
+        let lines = match frame.validate_region(region.row, region.col, region.width, region.height)
+        {
+            Ok(validated) => frame.region_lines(validated),
+            Err(_) => Vec::new(),
+        };
+        map.insert("lines".to_string(), json!(lines));
+        map.insert("truncated_lines".to_string(), json!(0));
+    }
+    summary
+}
+
+fn region_scoped_excerpt(frame: Option<&Frame>, region: Option<&Region>) -> Value {
+    match (frame, region) {
+        (Some(frame), Some(spec)) => {
+            match frame.validate_region(spec.row, spec.col, spec.width, spec.height) {
+                Ok(validated) => excerpt_json(Some(frame), Some(validated)),
+                Err(_) => {
+                    // The requested region no longer fits the frame (for example
+                    // after a resize). Never fall back to a whole-frame excerpt,
+                    // which would expose text outside the requested region.
+                    Value::Null
+                }
+            }
+        }
+        (Some(frame), None) => excerpt_json(Some(frame), None),
+        (None, _) => Value::Null,
+    }
+}
+
+fn excerpt_json(frame: Option<&Frame>, region: Option<FrameRegion>) -> Value {
+    match frame {
+        Some(frame) => {
+            let excerpt = frame.excerpt(region, MAX_EXCERPT_LINES, MAX_EXCERPT_BYTES);
+            json!({
+                "frame_id": frame.frame_id,
+                "frame_size": frame.size_json(),
+                "range": region.map(|region| region.to_json()),
+                "lines": excerpt.lines,
+                "text": excerpt.text(),
+                "truncated": excerpt.truncated,
+                "total_lines": excerpt.total_lines,
+                "max_lines": MAX_EXCERPT_LINES,
+                "max_bytes": MAX_EXCERPT_BYTES,
+            })
+        }
+        None => Value::Null,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn screen_wait_step(
+    sandbox: &Sandbox,
+    index: usize,
+    condition_raw: &str,
+    text: Option<&str>,
+    pattern: Option<&str>,
+    region: Option<Region>,
     since: Option<&str>,
     timeout_ms: Option<u64>,
     idle_ms: Option<u64>,
@@ -1355,6 +2536,7 @@ async fn screen_wait_step(
             "error_type": "invalid_condition",
             "message": format!("unknown screen wait condition: {condition_raw}"),
             "condition": condition_raw,
+            "step": index,
         });
         return Err((
             StepStatus::Error,
@@ -1362,13 +2544,27 @@ async fn screen_wait_step(
             Some(evidence),
         ));
     };
-    if matches!(
+    validate_region_static(region.as_ref(), index)?;
+    let matcher = validate_match_arguments(index, text, pattern)?;
+    let wants_text = matches!(
         condition,
         WaitCondition::TextPresent | WaitCondition::TextAbsent
-    ) && text.is_none_or(str::is_empty)
-    {
-        let error = HistoryError::EmptyText;
-        return Err((StepStatus::Error, error.message(), Some(error.to_json())));
+    );
+    if wants_text && matcher.is_none() {
+        let message = "text or pattern is required for a text wait condition".to_string();
+        return Err((
+            StepStatus::Error,
+            message.clone(),
+            Some(HistoryError::EmptyText.to_json().clone()),
+        ));
+    }
+    if !wants_text && pattern.is_some() {
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_params",
+            "pattern is only valid with text_present or text_absent waits",
+            json!({ "condition": condition_raw }),
+        ));
     }
     let since_frame = match since {
         Some(frame_id) => Some(sandbox.ui.get(frame_id).map_err(history_failure)?),
@@ -1383,16 +2579,40 @@ async fn screen_wait_step(
     } else {
         0
     });
-    let event = sandbox
-        .ui
-        .wait_for_condition(
-            condition,
-            text.map(str::to_string),
-            since_frame,
-            wait_ms,
-            idle,
-        )
-        .await;
+    let latest_before = sandbox.ui.latest().ok();
+    if let Some(frame) = latest_before.as_ref() {
+        let _ = validate_region_for_frame(frame, region.as_ref(), index)?;
+    }
+    let event = if wants_text {
+        let matcher = matcher.clone().expect("checked above");
+        let region_spec = region;
+        let predicate = Arc::new(move |frame: &Frame| {
+            let frame_region = match region_spec {
+                Some(spec) => {
+                    match frame.validate_region(spec.row, spec.col, spec.width, spec.height) {
+                        Ok(validated) => Some(validated),
+                        Err(_) => return false,
+                    }
+                }
+                None => None,
+            };
+            let lines = region_lines_for(frame, frame_region);
+            lines.iter().any(|line| matcher.matches_line(line))
+        });
+        sandbox
+            .ui
+            .wait_for_condition_matching(condition, since_frame, wait_ms, idle, predicate)
+            .await
+    } else {
+        sandbox
+            .ui
+            .wait_for_condition(condition, None, since_frame, wait_ms, idle)
+            .await
+    };
+    let expected = match &matcher {
+        Some(matcher) => matcher.describe(),
+        None => json!({ "condition": condition.as_str() }),
+    };
     let wait_evidence = |data: Value| {
         let mut object = data;
         if let Some(map) = object.as_object_mut() {
@@ -1401,6 +2621,27 @@ async fn screen_wait_step(
             map.insert("timeout_ms".to_string(), json!(wait_ms));
             map.insert("idle_ms".to_string(), json!(idle));
             map.insert("text".to_string(), json!(text));
+            map.insert("pattern".to_string(), json!(pattern));
+            map.insert(
+                "region".to_string(),
+                region
+                    .as_ref()
+                    .map(|region| region.to_json())
+                    .unwrap_or(Value::Null),
+            );
+            map.insert(
+                "position".to_string(),
+                region
+                    .as_ref()
+                    .map(|region| region.to_json())
+                    .unwrap_or(Value::Null),
+            );
+            map.insert("expected".to_string(), expected.clone());
+            map.insert("step".to_string(), json!(index));
+            map.insert(
+                "backend".to_string(),
+                json!(sandbox.spec.ui_backend().as_str()),
+            );
         }
         object
     };
@@ -1420,6 +2661,9 @@ async fn screen_wait_step(
                 "seq": frame.seq,
                 "elapsed_ms": elapsed_ms,
                 "source": "observed",
+                "columns_source": frame.columns_source,
+                "cursor_available": frame.cursor_available,
+                "has_evidence": true,
             })))
         }
         WaitEvent::Timeout {
@@ -1427,21 +2671,41 @@ async fn screen_wait_step(
             elapsed_ms,
             last_frame,
         } => {
+            let excerpt = region_scoped_excerpt(last_frame.as_deref(), region.as_ref());
+            let actual = if excerpt.is_null() {
+                Value::Null
+            } else {
+                excerpt.get("text").cloned().unwrap_or(Value::Null)
+            };
             let data = wait_evidence(json!({
                 "matched": false,
+                "error_type": "wait_timeout",
                 "condition": timed_out.as_str(),
                 "elapsed_ms": elapsed_ms,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                "frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                "has_evidence": last_frame.is_some(),
+                "excerpt": excerpt,
+                "actual": actual,
                 "resync_required": false,
                 "source": "observed",
             }));
             Err((
                 StepStatus::Timeout,
-                format!(
-                    "screen wait for {} was not satisfied within {wait_ms} ms (elapsed {elapsed_ms} ms)",
-                    timed_out.as_str()
-                ),
+                if last_frame.is_none() {
+                    format!(
+                        "screen wait for {} timed out after {wait_ms} ms with no complete frame evidence",
+                        timed_out.as_str()
+                    )
+                } else {
+                    format!(
+                        "screen wait for {} was not satisfied within {wait_ms} ms (elapsed {elapsed_ms} ms)",
+                        timed_out.as_str()
+                    )
+                },
                 Some(data),
             ))
         }
@@ -1456,8 +2720,12 @@ async fn screen_wait_step(
                 "error_type": "resync_required",
                 "resync_required": true,
                 "reason": reason,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                "has_evidence": last_frame.is_some(),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
             }));
             Err((
                 StepStatus::Error,
@@ -1474,12 +2742,40 @@ async fn screen_wait_step(
                 "condition": current.as_str(),
                 "error_type": "cancelled",
                 "cancelled": true,
-                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
                 "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                "has_evidence": last_frame.is_some(),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
             }));
             Err((
                 StepStatus::Error,
                 "screen wait was cancelled".to_string(),
+                Some(data),
+            ))
+        }
+        WaitEvent::SourceLost {
+            condition: current,
+            last_frame,
+            reason,
+        } => {
+            let data = wait_evidence(json!({
+                "matched": false,
+                "condition": current.as_str(),
+                "error_type": "source_lost",
+                "source_lost": true,
+                "reason": reason,
+                "last_frame": last_frame
+                    .as_deref()
+                    .map(|frame| region_scoped_summary(frame, region.as_ref())),
+                "last_frame_id": last_frame.as_ref().map(|frame| frame.frame_id.clone()),
+                "has_evidence": last_frame.is_some(),
+                "excerpt": region_scoped_excerpt(last_frame.as_deref(), region.as_ref()),
+            }));
+            Err((
+                StepStatus::Error,
+                format!("screen observation source was lost: {reason}"),
                 Some(data),
             ))
         }
@@ -1511,6 +2807,9 @@ struct ScreenAssertArgs {
     op: Option<AssertOp>,
     value: Option<Value>,
     text: Option<String>,
+    pattern: Option<String>,
+    region: Option<Region>,
+    text_at: Option<String>,
     condition: Option<String>,
     line: Option<usize>,
     col: Option<usize>,
@@ -1623,17 +2922,63 @@ async fn screen_assert_step(
     index: usize,
     args: ScreenAssertArgs,
     timeout: Duration,
+    started: Instant,
 ) -> Result<Value, (StepStatus, String, Option<Value>)> {
     let op = args.op.unwrap_or(AssertOp::Eq);
-    let explicit_frame = match &args.frame_id {
-        Some(frame_id) => Some(sandbox.ui.get(frame_id).map_err(history_failure)?),
-        None => {
-            if sandbox.ui.is_persistent() {
-                refresh_persistent_screen(sandbox, timeout).await?;
+    let backend = sandbox.spec.ui_backend();
+    let is_terminal = sandbox.terminal().is_some();
+    if args.text.is_some() && args.pattern.is_some() {
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_params",
+            "text and pattern are mutually exclusive",
+            json!({ "match_error": "conflicting_match_args" }),
+        ));
+    }
+    let compiled_pattern = match &args.pattern {
+        Some(pattern) => {
+            if args.line.is_some()
+                || args.col.is_some()
+                || args.text_at.is_some()
+                || args.path.is_some()
+                || args.float_path.is_some()
+                || args.window.is_some()
+                || args.mode.is_some()
+                || args.cursor.is_some()
+                || args.cursor_row.is_some()
+                || args.cursor_col.is_some()
+                || args.query.is_some()
+                || args.condition.as_deref().is_some_and(|condition| {
+                    !matches!(
+                        parse_condition(condition),
+                        Some(WaitCondition::TextPresent | WaitCondition::TextAbsent)
+                    )
+                })
+            {
+                return Err(invalid_match_evidence(
+                    index,
+                    "invalid_params",
+                    "pattern is only valid for whole-screen or region text assertions",
+                    json!({ "pattern": pattern }),
+                ));
             }
-            None
+            Some(compile_pattern(pattern, index)?)
         }
+        None => None,
     };
+    if args.text_at.is_some()
+        && (args.line.is_none()
+            || args.col.is_none()
+            || args.op.is_some_and(|op| op != AssertOp::Eq))
+    {
+        return Err(invalid_match_evidence(
+            index,
+            "invalid_params",
+            "text_at requires line, col and literal equality (op eq or omitted)",
+            json!({ "text_at": args.text_at }),
+        ));
+    }
+    validate_region_static(args.region.as_ref(), index)?;
     let condition_lower = args
         .condition
         .as_deref()
@@ -1668,11 +3013,74 @@ async fn screen_assert_step(
         || args.float_visible.is_some()
         || path_is_float;
     let needs_probe = needs_floats || args.query.is_some();
+    if is_terminal {
+        if needs_floats {
+            return Err(terminal_capability_error(
+                backend,
+                "float_geometry",
+                format!(
+                    "float geometry assertions are not supported by the {} backend",
+                    backend.as_str()
+                ),
+            ));
+        }
+        if args.mode.is_some() {
+            return Err(terminal_capability_error(
+                backend,
+                "mode",
+                format!(
+                    "mode assertions are not supported by the {} backend",
+                    backend.as_str()
+                ),
+            ));
+        }
+        if args.query.is_some() {
+            return Err(terminal_capability_error(
+                backend,
+                "query_probe",
+                "terminal assertions use visible terminal evidence, not Neovim query probes",
+            ));
+        }
+    }
+    let explicit_frame = match &args.frame_id {
+        Some(frame_id) => Some(sandbox.ui.get(frame_id).map_err(history_failure)?),
+        None => {
+            if is_terminal {
+                Some(sync_terminal_frame(sandbox, timeout).await?)
+            } else {
+                if sandbox.ui.is_persistent() {
+                    refresh_persistent_screen(sandbox, timeout).await?;
+                }
+                None
+            }
+        }
+    };
 
     let mut frame = match explicit_frame {
         Some(frame) => Some(frame),
         None => sandbox.ui.latest().ok(),
     };
+    let wants_cursor =
+        args.cursor.is_some() || args.cursor_row.is_some() || args.cursor_col.is_some();
+    if is_terminal && wants_cursor {
+        let Some(frame) = frame.as_ref() else {
+            return Err(terminal_capability_error(
+                backend,
+                "cursor",
+                "no terminal frame is available for a cursor assertion",
+            ));
+        };
+        if !frame.cursor_available {
+            return Err(terminal_capability_error(
+                backend,
+                "cursor",
+                format!(
+                    "cursor position is not available from the {} screen source",
+                    backend.as_str()
+                ),
+            ));
+        }
+    }
 
     #[allow(clippy::needless_late_init)]
     let evidence;
@@ -1801,6 +3209,72 @@ async fn screen_assert_step(
             Some(frame) => frame.page_json(0, None, MAX_TEXT_BYTES, None),
             None => json!({}),
         };
+    }
+
+    let validated_region = match frame.as_ref() {
+        Some(frame) => validate_region_for_frame(frame, args.region.as_ref(), index)?,
+        None => None,
+    };
+    let mut text_at_precheck: Option<Result<String, (String, String)>> = None;
+    if let Some(expected_text) = &args.text_at
+        && let Some(frame) = frame.as_ref()
+    {
+        let line = args.line.expect("text_at line validated above");
+        let col = args.col.expect("text_at col validated above");
+        match frame.text_at(line, col, expected_text) {
+            Ok(end_col) => {
+                if let Some(region) = validated_region {
+                    let end_row = region.row + region.height;
+                    let end_region_col = region.col + region.width;
+                    if line < region.row
+                        || line >= end_row
+                        || col < region.col
+                        || col >= end_region_col
+                        || end_col > end_region_col
+                    {
+                        let message = format!(
+                            "text_at row {line} cols {col}..{end_col} is outside region row {} col {} ({}x{})",
+                            region.row, region.col, region.width, region.height
+                        );
+                        let evidence = json!({
+                            "error_type": "region_boundary",
+                            "message": message,
+                            "step": index,
+                            "frame_id": frame.frame_id,
+                            "backend": backend.as_str(),
+                            "position": { "line": line, "col": col },
+                            "expected": expected_text,
+                            "actual": Value::Null,
+                            "has_evidence": true,
+                            "excerpt": excerpt_json(Some(frame), Some(region)),
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                        });
+                        return Err((StepStatus::Error, message, Some(evidence)));
+                    }
+                }
+                text_at_precheck = Some(Ok(expected_text.clone()));
+            }
+            Err(TextAtError::Mismatch { actual, reason }) => {
+                text_at_precheck = Some(Err((actual, reason)));
+            }
+            Err(error @ (TextAtError::Boundary(_) | TextAtError::OutOfBounds(_))) => {
+                let message = error.message();
+                let evidence = json!({
+                    "error_type": error.code(),
+                    "message": message,
+                    "step": index,
+                    "frame_id": frame.frame_id,
+                    "backend": backend.as_str(),
+                    "position": { "line": line, "col": col },
+                    "expected": expected_text,
+                    "actual": Value::Null,
+                    "has_evidence": true,
+                    "excerpt": excerpt_json(Some(frame), validated_region),
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                });
+                return Err((StepStatus::Error, message, Some(evidence)));
+            }
+        }
     }
 
     let observed_actual = std::cell::RefCell::new(Value::Null);
@@ -2124,6 +3598,24 @@ async fn screen_assert_step(
         }
 
         // 4. Explicit grid line/column coordinates (zero-based).
+        if let Some(expected_text) = &args.text_at {
+            let Some(frame) = &frame else {
+                return Err("no frame is available for a text_at assertion".to_string());
+            };
+            let line = args
+                .line
+                .ok_or_else(|| "text_at requires line".to_string())?;
+            let col = args.col.ok_or_else(|| "text_at requires col".to_string())?;
+            let _ = (frame, line, col);
+            let expected = Value::String(expected_text.clone());
+            let actual = match text_at_precheck.as_ref() {
+                Some(Ok(actual)) => Value::String(actual.clone()),
+                Some(Err((actual, _reason))) => Value::String(actual.clone()),
+                None => return Err("text_at could not be evaluated on this frame".to_string()),
+            };
+            let value = compare_expected(&observed_actual, Some(actual), expected.clone(), op)?;
+            return Ok((value, expected, args.window, "frame".to_string()));
+        }
         if let Some(line) = args.line {
             let Some(frame) = &frame else {
                 return Err("no frame is available for a grid coordinate assertion".to_string());
@@ -2163,21 +3655,25 @@ async fn screen_assert_step(
             let Some(frame) = &frame else {
                 return Err("no frame is available for a condition assertion".to_string());
             };
+            let present = if let Some(regex) = &compiled_pattern {
+                region_lines_for(frame, validated_region)
+                    .iter()
+                    .any(|line| regex.is_match(line))
+            } else {
+                let needle = args.text.as_deref().unwrap_or("");
+                if needle.is_empty() {
+                    return Err("text condition must not be empty".to_string());
+                }
+                match validated_region {
+                    Some(region) => region_lines_for(frame, Some(region))
+                        .iter()
+                        .any(|line| line.contains(needle)),
+                    None => frame.contains_text(needle),
+                }
+            };
             let holds = match condition {
-                WaitCondition::TextPresent => {
-                    let needle = args.text.as_deref().unwrap_or("");
-                    if needle.is_empty() {
-                        return Err("text condition must not be empty".to_string());
-                    }
-                    frame.contains_text(needle)
-                }
-                WaitCondition::TextAbsent => {
-                    let needle = args.text.as_deref().unwrap_or("");
-                    if needle.is_empty() {
-                        return Err("text condition must not be empty".to_string());
-                    }
-                    !frame.contains_text(needle)
-                }
+                WaitCondition::TextPresent => present,
+                WaitCondition::TextAbsent => !present,
                 WaitCondition::NextRefresh | WaitCondition::Changed | WaitCondition::Idle => {
                     return Err(format!(
                         "condition {condition_raw} requires a wait step, not an assertion"
@@ -2197,12 +3693,37 @@ async fn screen_assert_step(
             ));
         }
 
-        // 6. Text appearance by default when only `text` is given.
+        // 6. Text appearance by default when only `text` or `pattern` is given.
         if let Some(text) = &args.text {
             let Some(frame) = &frame else {
                 return Err("no frame is available for a text assertion".to_string());
             };
-            let actual = Value::Bool(frame.contains_text(text));
+            let present = match validated_region {
+                Some(region) => region_lines_for(frame, Some(region))
+                    .iter()
+                    .any(|line| line.contains(text)),
+                None => frame.contains_text(text),
+            };
+            let actual = Value::Bool(present);
+            *observed_actual.borrow_mut() = actual.clone();
+            let expected = args.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
+            compare(op, Some(&actual), Some(&Value::Bool(expected)))
+                .map_err(|reason| format!("{reason}; actual {actual} expected {expected}"))?;
+            return Ok((
+                actual,
+                Value::Bool(expected),
+                args.window,
+                "frame".to_string(),
+            ));
+        }
+        if let Some(regex) = &compiled_pattern {
+            let Some(frame) = &frame else {
+                return Err("no frame is available for a pattern assertion".to_string());
+            };
+            let present = region_lines_for(frame, validated_region)
+                .iter()
+                .any(|line| regex.is_match(line));
+            let actual = Value::Bool(present);
             *observed_actual.borrow_mut() = actual.clone();
             let expected = args.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
             compare(op, Some(&actual), Some(&Value::Bool(expected)))
@@ -2223,11 +3744,22 @@ async fn screen_assert_step(
             return Ok((value, expected, args.window, "float".to_string()));
         }
         Err(
-            "screen_assert needs path, condition, text, line/col, float path or a value"
+            "screen_assert needs path, condition, text, pattern, text_at, line/col, float path or a value"
                 .to_string(),
         )
     })();
 
+    let position = if let Some(region) = args.region {
+        region.to_json()
+    } else if let Some(line) = args.line {
+        if let Some(col) = args.col {
+            json!({ "line": line, "col": col })
+        } else {
+            json!({ "line": line })
+        }
+    } else {
+        Value::Null
+    };
     match expected_and_actual {
         Ok((actual, expected, window, source_kind)) => Ok(json!({
             "matched": true,
@@ -2238,6 +3770,12 @@ async fn screen_assert_step(
             "actual": actual,
             "expected": expected,
             "source": "observed",
+            "backend": backend.as_str(),
+            "region": args.region.map(|region| region.to_json()),
+            "position": position,
+            "columns_source": frame.as_ref().map(|frame| frame.columns_source.clone()),
+            "cursor_available": frame.as_ref().map(|frame| frame.cursor_available),
+            "elapsed_ms": started.elapsed().as_millis() as u64,
             "evidence_source": if args.query.is_some() {
                 format!("{source_kind}+query_probe")
             } else {
@@ -2256,15 +3794,48 @@ async fn screen_assert_step(
                 Some(prefix) => format!("{prefix}: {reason}"),
                 None => reason.clone(),
             };
+            let excerpt =
+                excerpt_json(frame.as_ref().map(|frame| frame.as_ref()), validated_region);
+            let observed = observed_actual.borrow().clone();
+            let text_boolean_assert = matches!(observed, Value::Bool(_))
+                && (args.text.is_some()
+                    || args.pattern.is_some()
+                    || args.condition.as_deref().is_some_and(|condition| {
+                        matches!(
+                            parse_condition(condition),
+                            Some(WaitCondition::TextPresent | WaitCondition::TextAbsent)
+                        )
+                    }));
+            let actual = if text_boolean_assert && frame.is_some() {
+                excerpt.get("text").cloned().unwrap_or(observed.clone())
+            } else {
+                observed.clone()
+            };
+            let expected = args
+                .value
+                .clone()
+                .or_else(|| args.text_at.clone().map(Value::String))
+                .or_else(|| args.pattern.clone().map(Value::String))
+                .or_else(|| args.text.clone().map(Value::String))
+                .or_else(|| args.mode.clone().map(Value::String));
             let failure = json!({
                 "matched": false,
                 "step": index,
                 "frame_id": frame.as_ref().map(|frame| frame.frame_id.clone()),
                 "seq": frame.as_ref().map(|frame| frame.seq),
                 "window": args.window,
-                "actual": observed_actual.borrow().clone(),
-                "expected": args.value.clone().or_else(|| args.text.clone().map(Value::String)).or_else(|| args.mode.clone().map(Value::String)),
+                "actual": actual,
+                "actual_observed": observed,
+                "expected": expected,
                 "source": "observed",
+                "backend": backend.as_str(),
+                "region": args.region.map(|region| region.to_json()),
+                "position": position,
+                "columns_source": frame.as_ref().map(|frame| frame.columns_source.clone()),
+                "cursor_available": frame.as_ref().map(|frame| frame.cursor_available),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "has_evidence": frame.is_some(),
+                "excerpt": excerpt,
                 "evidence_source": if needs_floats {
                     "frame+float_probe"
                 } else if args.query.is_some() {
@@ -2300,27 +3871,6 @@ async fn execute_step(
         result: None,
         duration_ms: 0,
     };
-    if sandbox.terminal.is_some()
-        && matches!(
-            step,
-            Step::Screen { .. }
-                | Step::ScreenWait { .. }
-                | Step::ScreenDiff { .. }
-                | Step::ScreenAssert { .. }
-        )
-    {
-        let evidence = json!({
-            "error_type": "unsupported_capability",
-            "message": "terminal backends use observe_terminal and terminal steps instead of grid screen steps",
-            "backend": sandbox.spec.ui_backend().as_str(),
-        });
-        outcome.status = StepStatus::Error;
-        outcome.message = Some(evidence["message"].as_str().unwrap_or_default().to_string());
-        outcome.result = Some(evidence);
-        outcome.duration_ms = started.elapsed().as_millis() as u64;
-        return outcome;
-    }
-
     let result: Result<Value, (StepStatus, String)> = match step {
         Step::Open { path } => match sandbox.resolve_experiment_file(path) {
             Ok(resolved) => {
@@ -2562,37 +4112,58 @@ async fn execute_step(
             width,
             height,
             frame_id,
+            region,
             cursor,
             limit,
             max_bytes,
         } => {
             let cursor = cursor.unwrap_or(0);
-            let result = if sandbox.ui.is_persistent() {
+            let result = if sandbox.terminal.is_some() {
+                terminal_screen_page(
+                    sandbox,
+                    frame_id.as_deref(),
+                    *width,
+                    *height,
+                    *region,
+                    cursor,
+                    *limit,
+                    *max_bytes,
+                    index,
+                    timeout,
+                )
+                .await
+            } else if sandbox.ui.is_persistent() {
                 persistent_screen_page(
                     sandbox,
                     frame_id.as_deref(),
                     *width,
                     *height,
+                    *region,
                     cursor,
                     *limit,
                     *max_bytes,
+                    index,
                     timeout,
                 )
                 .await
             } else if let Some(frame_id) = frame_id {
                 sandbox
                     .ui
-                    .page(Some(frame_id), cursor, *limit, *max_bytes)
+                    .get(frame_id)
                     .map_err(history_failure)
+                    .and_then(|frame| {
+                        screen_page_for_frame(
+                            sandbox, &frame, *region, cursor, *limit, *max_bytes, index,
+                        )
+                    })
             } else {
                 let defaults = (sandbox.spec.cols(), sandbox.spec.rows());
                 let (width, height) = screen_dimensions(*width, *height, defaults);
                 match capture_temporary_screen(sandbox, width, height, timeout).await {
                     Ok((frame, cleanup)) => {
-                        match sandbox
-                            .ui
-                            .page(Some(&frame.frame_id), cursor, *limit, *max_bytes)
-                        {
+                        match screen_page_for_frame(
+                            sandbox, &frame, *region, cursor, *limit, *max_bytes, index,
+                        ) {
                             Ok(mut page) => {
                                 if let Some(map) = page.as_object_mut() {
                                     map.insert("cleanup".to_string(), cleanup.clone());
@@ -2615,7 +4186,7 @@ async fn execute_step(
                                 }
                                 Ok(page)
                             }
-                            Err(error) => Err(history_failure(error)),
+                            Err(error) => Err(error),
                         }
                     }
                     Err((status, message, result)) => Err((status, message, result)),
@@ -2632,25 +4203,72 @@ async fn execute_step(
         Step::ScreenWait {
             condition,
             text,
+            pattern,
+            region,
             since,
             timeout_ms,
             idle_ms,
-        } => match screen_wait_step(
-            sandbox,
-            condition,
-            text.as_deref(),
-            since.as_deref(),
-            *timeout_ms,
-            *idle_ms,
-        )
-        .await
-        {
-            Ok(data) => Ok(data),
-            Err((status, message, result)) => {
-                outcome.result = result;
-                Err((status, message))
+        } => {
+            let wait_result = if sandbox.terminal.is_some() {
+                terminal_wait_step(
+                    sandbox,
+                    index,
+                    condition,
+                    text.as_deref(),
+                    pattern.as_deref(),
+                    *region,
+                    since.as_deref(),
+                    *timeout_ms,
+                    *idle_ms,
+                )
+                .await
+            } else {
+                screen_wait_step(
+                    sandbox,
+                    index,
+                    condition,
+                    text.as_deref(),
+                    pattern.as_deref(),
+                    *region,
+                    since.as_deref(),
+                    *timeout_ms,
+                    *idle_ms,
+                )
+                .await
+            };
+            let mut wait_result = wait_result;
+            match &mut wait_result {
+                Ok(data) => augment_wait_evidence(
+                    sandbox,
+                    index,
+                    condition,
+                    text.as_deref(),
+                    pattern.as_deref(),
+                    region.as_ref(),
+                    data,
+                ),
+                Err((_, _, result)) => {
+                    if let Some(data) = result.as_mut() {
+                        augment_wait_evidence(
+                            sandbox,
+                            index,
+                            condition,
+                            text.as_deref(),
+                            pattern.as_deref(),
+                            region.as_ref(),
+                            data,
+                        );
+                    }
+                }
             }
-        },
+            match wait_result {
+                Ok(data) => Ok(data),
+                Err((status, message, result)) => {
+                    outcome.result = result;
+                    Err((status, message))
+                }
+            }
+        }
         Step::ScreenDiff { base, target } => {
             if let Some(base) = base.as_deref() {
                 match sandbox.ui.diff(base, target.as_deref()) {
@@ -2679,6 +4297,9 @@ async fn execute_step(
             op,
             value,
             text,
+            pattern,
+            region,
+            text_at,
             condition,
             line,
             col,
@@ -2705,6 +4326,9 @@ async fn execute_step(
                 op: *op,
                 value: value.clone(),
                 text: text.clone(),
+                pattern: pattern.clone(),
+                region: *region,
+                text_at: text_at.clone(),
                 condition: condition.clone(),
                 line: *line,
                 col: *col,
@@ -2725,7 +4349,7 @@ async fn execute_step(
                 message: message.clone(),
                 query: query.clone(),
             };
-            match screen_assert_step(sandbox, index, args, timeout).await {
+            match screen_assert_step(sandbox, index, args, timeout, started).await {
                 Ok(data) => Ok(data),
                 Err((status, message, result)) => {
                     outcome.result = result;
@@ -2783,6 +4407,33 @@ async fn execute_step(
                             let mut data = data;
                             if let Some(map) = data.as_object_mut() {
                                 map.insert("resized".to_string(), json!(true));
+                            }
+                            match terminal.sync_frame(&sandbox.ui, false, timeout).await {
+                                Ok(frame) => {
+                                    if let Some(map) = data.as_object_mut() {
+                                        map.insert("frame_id".to_string(), json!(frame.frame_id));
+                                        map.insert("seq".to_string(), json!(frame.seq));
+                                        map.insert(
+                                            "columns_source".to_string(),
+                                            json!(frame.columns_source),
+                                        );
+                                        map.insert(
+                                            "cursor_available".to_string(),
+                                            json!(frame.cursor_available),
+                                        );
+                                    }
+                                }
+                                Err(message) => {
+                                    if let Some(map) = data.as_object_mut() {
+                                        map.insert(
+                                            "frame_error".to_string(),
+                                            json!({
+                                                "message": message,
+                                                "resync_required": true,
+                                            }),
+                                        );
+                                    }
+                                }
                             }
                             Ok(data)
                         }
@@ -2881,6 +4532,17 @@ async fn execute_step(
         }
         Err((status, message)) => {
             outcome.status = status;
+            if outcome.result.is_none() {
+                outcome.result = Some(json!({
+                    "error_type": match status {
+                        StepStatus::Failed => "assertion_failed",
+                        StepStatus::Timeout => "timeout",
+                        StepStatus::Error => "step_error",
+                        StepStatus::Ok => "ok",
+                    },
+                    "message": message,
+                }));
+            }
             outcome.message = Some(message);
         }
     }
@@ -2900,16 +4562,127 @@ pub(crate) fn probe_data(value: Value) -> Result<Value, (StepStatus, String)> {
     Ok(value.get("data").cloned().unwrap_or(Value::Null))
 }
 
+fn resolve_step_reference(
+    raw: &str,
+    current_index: usize,
+    frames: &std::collections::HashMap<usize, String>,
+) -> Result<String, (StepStatus, String, Option<Value>)> {
+    let Some(rest) = raw.strip_prefix("step:") else {
+        return Ok(raw.to_string());
+    };
+    let target = match rest.parse::<usize>() {
+        Ok(target) => target,
+        Err(_) => {
+            let message = format!("invalid step frame reference: {raw}");
+            let evidence = json!({
+                "error_type": "invalid_step_reference",
+                "message": message,
+                "reference": raw,
+                "step": current_index,
+            });
+            return Err((StepStatus::Error, message, Some(evidence)));
+        }
+    };
+    if target >= current_index {
+        let message =
+            format!("frame reference {raw} names a future or current step (step {current_index})");
+        let evidence = json!({
+            "error_type": "future_frame",
+            "message": message,
+            "reference": raw,
+            "step": current_index,
+            "referenced_step": target,
+        });
+        return Err((StepStatus::Error, message, Some(evidence)));
+    }
+    if let Some(frame_id) = frames.get(&target) {
+        return Ok(frame_id.clone());
+    }
+    let message =
+        format!("frame reference {raw} does not name a completed frame-producing step in this run");
+    let evidence = json!({
+        "error_type": "invalid_frame_reference",
+        "message": message,
+        "reference": raw,
+        "step": current_index,
+        "referenced_step": target,
+    });
+    Err((StepStatus::Error, message, Some(evidence)))
+}
+
+fn resolve_step_slot(
+    slot: &mut Option<String>,
+    current_index: usize,
+    frames: &std::collections::HashMap<usize, String>,
+) -> Result<(), (StepStatus, String, Option<Value>)> {
+    if let Some(raw) = slot.as_deref() {
+        let resolved = resolve_step_reference(raw, current_index, frames)?;
+        *slot = Some(resolved);
+    }
+    Ok(())
+}
+
+fn resolve_step_references(
+    step: &mut Step,
+    current_index: usize,
+    frames: &std::collections::HashMap<usize, String>,
+) -> Result<(), (StepStatus, String, Option<Value>)> {
+    match step {
+        Step::Screen { frame_id, .. } => {
+            resolve_step_slot(frame_id, current_index, frames)?;
+        }
+        Step::ScreenWait { since, .. } => {
+            resolve_step_slot(since, current_index, frames)?;
+        }
+        Step::ScreenDiff { base, target } => {
+            resolve_step_slot(base, current_index, frames)?;
+            resolve_step_slot(target, current_index, frames)?;
+        }
+        Step::ScreenAssert { frame_id, .. } => {
+            resolve_step_slot(frame_id, current_index, frames)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Run steps against a sandbox. The run stops at the first step that does
 /// not succeed.
 pub async fn run_steps(sandbox: &Sandbox, steps: &[Step], timeout: Duration) -> RunReport {
     let timeout = timeout.clamp(Duration::from_millis(100), MAX_STEP_TIMEOUT);
     let mut outcomes = Vec::new();
     let mut failed_index = None;
+    let mut step_frames: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
 
-    for (index, step) in steps.iter().enumerate() {
-        let outcome = execute_step(sandbox, index, step, timeout).await;
+    for (index, original) in steps.iter().enumerate() {
+        let mut step = original.clone();
+        if let Err((status, message, result)) =
+            resolve_step_references(&mut step, index, &step_frames)
+        {
+            let outcome = StepOutcome {
+                index,
+                kind: step_kind(&step),
+                status,
+                message: Some(message),
+                result,
+                duration_ms: 0,
+            };
+            outcomes.push(outcome);
+            failed_index = Some(index);
+            break;
+        }
+        let outcome = execute_step(sandbox, index, &step, timeout).await;
         let status = outcome.status;
+        if status == StepStatus::Ok
+            && let Some(frame_id) = outcome
+                .result
+                .as_ref()
+                .and_then(|result| result.get("frame_id"))
+                .and_then(Value::as_str)
+        {
+            step_frames.insert(index, frame_id.to_string());
+        }
         outcomes.push(outcome);
         if status != StepStatus::Ok {
             failed_index = Some(index);
@@ -3032,6 +4805,7 @@ return with_extras({ status = "checked", component = name, report = report, erro
 
 /// Run a health check for one component in a separate child process.
 #[allow(dead_code)]
+#[allow(clippy::result_large_err)]
 pub async fn check_health(
     spec: &SandboxSpec,
     component: &str,
@@ -3049,6 +4823,7 @@ pub async fn check_health(
 }
 
 /// Run a health check from inputs already resolved and verified by the caller.
+#[allow(clippy::result_large_err)]
 pub async fn check_health_resolved(
     spec: &SandboxSpec,
     resolved: &ResolvedInput,

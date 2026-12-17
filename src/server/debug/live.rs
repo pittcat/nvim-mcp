@@ -1685,6 +1685,22 @@ async fn wait_grant(
                 "resync_required": true,
             })),
         )),
+        WaitEvent::SourceLost {
+            condition,
+            last_frame,
+            reason,
+        } => Err(McpError::internal_error(
+            format!("live screen observation source was lost: {reason}"),
+            Some(json!({
+                "error_type": "source_lost",
+                "handle_id": grant.handle_id,
+                "matched": false,
+                "condition": condition.as_str(),
+                "reason": reason,
+                "last_frame": last_frame.as_ref().map(|frame| frame.summary_json()),
+                "resync_required": true,
+            })),
+        )),
         WaitEvent::Cancelled {
             condition,
             last_frame,
