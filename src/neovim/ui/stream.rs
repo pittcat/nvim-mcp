@@ -687,6 +687,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t011b_redraw_consumer_publishes_partial_batches_only_after_flush_in_order() {
+        let runtime = UiRuntime::new("sess", "exp", 20, 2);
+        let (_generation, before_seq) = runtime.prepare_attach(20, 2, false, "test");
+        let (sender, receiver) = broadcast::channel(8);
+        runtime.spawn_redraw_consumer(receiver);
+        let notification = |args: Vec<rmpv::Value>| Notification {
+            name: "redraw".to_string(),
+            args,
+            timestamp: std::time::SystemTime::now(),
+        };
+        sender
+            .send(notification(redraw(vec![
+                grid_line(0, 0, vec![cell("A"), cell("B")]),
+                grid_line(1, 0, vec![cell("X"), cell("Y")]),
+            ])))
+            .unwrap();
+        sender
+            .send(notification(redraw(vec![
+                grid_line(0, 1, vec![cell("C")]),
+                grid_line(1, 1, vec![cell("Z")]),
+            ])))
+            .unwrap();
+        // Waiting a bounded window confirms the consumer processed the partial
+        // updates without publishing a frame before flush.
+        let no_frame = runtime
+            .wait_for_frame(
+                before_seq,
+                Some(20),
+                Some(2),
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(no_frame.unwrap_err(), WaitFrameError::Timeout);
+
+        sender.send(notification(redraw(vec![flush()]))).unwrap();
+        let frame = runtime
+            .wait_for_frame(
+                before_seq,
+                Some(20),
+                Some(2),
+                Instant::now() + Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(frame.lines[0], "AC");
+        assert_eq!(frame.lines[1], "XZ");
+        assert_eq!(frame.seq, 1);
+        runtime.stop_consumer();
+    }
+
+    #[tokio::test]
+    async fn t011c_stop_consumer_ends_redraw_subscription_without_residual_consumer() {
+        let runtime = UiRuntime::new("sess", "exp", 20, 2);
+        let (_generation, before_seq) = runtime.prepare_attach(20, 2, false, "test");
+        let (sender, receiver) = broadcast::channel(8);
+        runtime.spawn_redraw_consumer(receiver);
+        let notification = |args: Vec<rmpv::Value>| Notification {
+            name: "redraw".to_string(),
+            args,
+            timestamp: std::time::SystemTime::now(),
+        };
+        sender
+            .send(notification(redraw(vec![
+                grid_line(0, 0, vec![cell("ONE")]),
+                flush(),
+            ])))
+            .unwrap();
+        let first = runtime
+            .wait_for_frame(
+                before_seq,
+                Some(20),
+                Some(2),
+                Instant::now() + Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.lines[0], "ONE");
+
+        runtime.stop_consumer();
+        let revision = runtime.revision();
+        sender
+            .send(notification(redraw(vec![
+                grid_line(0, 0, vec![cell("TWO")]),
+                flush(),
+            ])))
+            .unwrap();
+        let no_frame = runtime
+            .wait_for_frame(
+                first.seq,
+                Some(20),
+                Some(2),
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(no_frame.unwrap_err(), WaitFrameError::Cancelled);
+        assert_eq!(
+            runtime.revision(),
+            revision,
+            "stopped consumer must not publish further frames"
+        );
+        assert_eq!(runtime.latest().unwrap().seq, 1);
+    }
+
+    #[tokio::test]
     async fn t012_first_frame_arriving_before_attach_response_is_readable() {
         let runtime = UiRuntime::new("sess", "exp", 20, 2);
         let (_generation, before_seq) = runtime.prepare_attach(20, 2, false, "test");

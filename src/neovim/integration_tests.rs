@@ -95,7 +95,12 @@ async fn test_lua_execution() {
 
     // Test error handling for invalid Lua
     let result = client.execute_lua("invalid lua syntax !!!").await;
-    assert!(result.is_err(), "Should fail for invalid Lua syntax");
+    let error = result.expect_err("Should fail for invalid Lua syntax");
+    assert_eq!(
+        error.kind(),
+        "api_error",
+        "invalid Lua must be classified as api_error: {error}"
+    );
 
     // Test error handling for empty code
     let result = client.execute_lua("").await;
@@ -337,6 +342,306 @@ async fn test_bounded_lua_timeout_does_not_leak_into_next_call() {
     assert_eq!(next.as_str(), Some("next"));
     let again = client_a.execute_lua("return 'again'").await.unwrap();
     assert_eq!(again.as_str(), Some("again"));
+}
+
+// =============================================================================
+// RPC behavior characterization (nvim-rs upgrade U1)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_concurrent_requests_each_receive_their_own_result() {
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    let count = 8usize;
+    let barrier = std::sync::Arc::new(Barrier::new(count + 1));
+    let mut handles = Vec::with_capacity(count);
+    for index in 0..count {
+        let client = client.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let marker = format!("marker-{index}");
+            let delay = ((index % 4) as u64) * 5;
+            let code = format!("vim.wait({delay}, function() return false end); return {marker:?}");
+            let result = client.execute_lua(&code).await;
+            (index, marker, result)
+        }));
+    }
+    barrier.wait().await;
+
+    let results = timeout(Duration::from_secs(10), async {
+        let mut results = Vec::with_capacity(count);
+        for handle in handles {
+            results.push(handle.await.expect("request task must not panic"));
+        }
+        results
+    })
+    .await
+    .expect("concurrent requests must finish within a bounded wait");
+
+    assert_eq!(results.len(), count);
+    for (index, marker, result) in results {
+        let value = result.unwrap_or_else(|error| panic!("request {index} failed: {error}"));
+        assert_eq!(
+            value.as_str(),
+            Some(marker.as_str()),
+            "request {index} must receive its own answer, not another request's"
+        );
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_pending_requests_end_when_peer_closes_and_other_connection_survives() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ipc_a = generate_random_ipc_path();
+    let ipc_b = generate_random_ipc_path();
+    let (client_b, _guard_b) = setup_auto_connected_client_ipc(&ipc_b).await;
+
+    let child_a = setup_neovim_instance_ipc(&ipc_a).await;
+    let mut guard_a = NeovimIpcGuard::new(child_a, ipc_a.clone());
+    let mut client_a = NeovimClient::default();
+    client_a
+        .connect_path(&ipc_a)
+        .await
+        .expect("connect to instance A");
+
+    let client_channel = client_a.channel_id().expect("channel id");
+    let mut events = client_a.subscribe_events().expect("event receiver");
+
+    // Each call signals entry into its blocking wait with an event, so the
+    // test never depends on a fixed sleep to know the request was sent.
+    let blocking_code = |tag: &str| {
+        format!(
+            "vim.rpcnotify({client_channel}, 'nvim_mcp_event:rpc_started', '{tag}'); \
+             vim.wait(60000, function() return false end); return {tag:?}"
+        )
+    };
+
+    let call_one = {
+        let client = client_a.clone();
+        let code = blocking_code("one");
+        tokio::spawn(async move { client.execute_lua(&code).await })
+    };
+    let call_two = {
+        let client = client_a.clone();
+        let code = blocking_code("two");
+        tokio::spawn(async move { client.execute_lua(&code).await })
+    };
+
+    for expected in ["one", "two"] {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.expect("event channel open");
+                if event.name == "nvim_mcp_event:rpc_started"
+                    && event.args.first().and_then(|arg| arg.as_str()) == Some(expected)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("blocking call '{expected}' was not observed as started"));
+    }
+
+    // Closing the peer must wake every pending caller with the existing
+    // connection_lost classification, not leave them hanging.
+    guard_a.kill().expect("kill peer A");
+    let (result_one, result_two) = timeout(Duration::from_secs(5), async {
+        (
+            call_one.await.expect("call one task"),
+            call_two.await.expect("call two task"),
+        )
+    })
+    .await
+    .expect("pending calls must end after the peer closes");
+
+    for (label, result) in [("one", result_one), ("two", result_two)] {
+        let error = result.expect_err("pending call must fail when peer closes");
+        assert_eq!(
+            error.kind(),
+            "connection_lost",
+            "call {label} must report connection_lost: {error}"
+        );
+    }
+
+    // Another connection remains fully usable.
+    let other = timeout(
+        Duration::from_secs(5),
+        client_b.execute_lua("return 'still-alive'"),
+    )
+    .await
+    .expect("other connection answers within a bounded wait")
+    .expect("other connection still works");
+    assert_eq!(other.as_str(), Some("still-alive"));
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_timed_out_side_effect_call_runs_at_most_once() {
+    use std::time::Duration;
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    client
+        .execute_lua("vim.g.nvim_mcp_side_effect_count = 0")
+        .await
+        .unwrap();
+    let client_channel = client.channel_id().expect("channel id");
+    let mut events = client.subscribe_events().expect("event receiver");
+
+    let timed_out = client
+        .execute_lua_bounded(
+            &format!(
+                "vim.wait(200, function() return false end); \
+                 vim.g.nvim_mcp_side_effect_count = vim.g.nvim_mcp_side_effect_count + 1; \
+                 vim.rpcnotify({client_channel}, 'nvim_mcp_event:side_effect_done'); \
+                 return vim.g.nvim_mcp_side_effect_count"
+            ),
+            Vec::new(),
+            Duration::from_millis(50),
+        )
+        .await;
+    let error = timed_out.expect_err("bounded call must time out before side effect finishes");
+    assert_eq!(error.kind(), "timeout", "{error}");
+
+    // Wait for the in-flight Lua call to actually finish (a target-side event
+    // signals the side effect), then check the counter over the same
+    // connection: the timeout must not kill the connection and the client
+    // must not have replayed the call.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("event channel open");
+            if event.name == "nvim_mcp_event:side_effect_done" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("side-effect Lua call must finish within a bounded wait");
+
+    let count = client
+        .execute_lua("return vim.g.nvim_mcp_side_effect_count")
+        .await
+        .expect("target remains usable after timeout");
+    assert_eq!(
+        count.as_i64(),
+        Some(1),
+        "side effect must run exactly once despite the local timeout: {count:?}"
+    );
+}
+
+// =============================================================================
+// Adapter behavior after upgrade (U2)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_reverse_rpc_ping_returns_pong_and_unknown_returns_nil() {
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+    let client_channel = client.channel_id().expect("channel id");
+
+    let pong = client
+        .execute_lua(&format!("return vim.rpcrequest({client_channel}, 'ping')"))
+        .await
+        .expect("ping request from Neovim must succeed");
+    assert_eq!(pong.as_str(), Some("pong"));
+
+    let unknown = client
+        .execute_lua(&format!(
+            "return vim.rpcrequest({client_channel}, 'unknown_method')"
+        ))
+        .await
+        .expect("unknown reverse request must return Nil");
+    assert!(
+        unknown.is_nil(),
+        "unknown request must return Nil: {unknown:?}"
+    );
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_disconnected_channel_reports_connection_lost_and_reconnect_is_fresh() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let ipc_path = generate_random_ipc_path();
+    let child = setup_neovim_instance_ipc(&ipc_path).await;
+    let mut guard = NeovimIpcGuard::new(child, ipc_path.clone());
+    let mut client = NeovimClient::default();
+    client
+        .connect_path(&ipc_path)
+        .await
+        .expect("connect to first instance");
+    client
+        .execute_lua("vim.g.nvim_mcp_reconnect_marker = 'old'")
+        .await
+        .unwrap();
+
+    // Leave one request pending, then close the peer: the loop ends and the
+    // caller gets the existing connection_lost classification.
+    let pending = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .execute_lua("vim.wait(60000, function() return false end); return 'late'")
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    guard.kill().expect("close peer");
+    let pending_result = timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("pending call ends after peer close")
+        .expect("pending task");
+    let pending_error = pending_result.expect_err("pending call must fail after peer close");
+    assert_eq!(pending_error.kind(), "connection_lost", "{pending_error}");
+    timeout(Duration::from_secs(5), async {
+        while client.is_alive() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("io loop must be observed as finished");
+
+    let closed_error = client
+        .execute_lua("return 'after-close'")
+        .await
+        .expect_err("closed loop must reject new calls");
+    assert_eq!(closed_error.kind(), "connection_lost", "{closed_error}");
+
+    client.disconnect().await.expect("clear dead binding");
+    let ipc_new = generate_random_ipc_path();
+    let child_new = setup_neovim_instance_ipc(&ipc_new).await;
+    let _guard_new = NeovimIpcGuard::new(child_new, ipc_new.clone());
+    client
+        .connect_path(&ipc_new)
+        .await
+        .expect("reconnect to fresh instance");
+    let marker = client
+        .execute_lua("return vim.g.nvim_mcp_reconnect_marker == nil and 'fresh' or 'stale'")
+        .await
+        .expect("fresh request succeeds");
+    assert_eq!(
+        marker.as_str(),
+        Some("fresh"),
+        "reconnected client must not observe old instance state: {marker:?}"
+    );
 }
 
 // ---- Discovery (U4) ----

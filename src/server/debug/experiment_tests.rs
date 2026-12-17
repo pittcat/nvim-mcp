@@ -4498,6 +4498,184 @@ async fn test_t035_t037_t038_t040_t042_live_ui_authorization_lifecycle() -> Test
     Ok(())
 }
 
+/// U3 compatibility: UI attach, local partial redraw, flush and detach work
+/// end to end; detach ends the redraw subscription and leaves no UI consumer.
+#[tokio::test]
+#[traced_test]
+async fn test_u3_ui_attach_partial_redraw_flush_and_detach_cleanup() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let work = start_work_nvim("ui-upgrade-u3")?;
+    let connected = call(&service, "connect", json!({"target": work.socket})).await?;
+    let connection_id = connected["connection_id"].as_str().unwrap().to_string();
+
+    call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "vim.g.nvim_mcp_ui_auto_decision = 'allow'; vim.api.nvim_buf_set_lines(0, 0, -1, false, {'LIVE-A', 'SECOND'}); return true"
+        }),
+    )
+    .await?;
+    let uis_before = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "return #vim.api.nvim_list_uis()",
+            "format": "json"
+        }),
+    )
+    .await?["result"]
+        .as_u64()
+        .expect("ui count");
+
+    let granted = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "request",
+            "connection_id": connection_id,
+            "permissions": ["observe"]
+        }),
+    )
+    .await?;
+    let handle_id = granted["data"]["handle_id"].as_str().unwrap().to_string();
+
+    let attached = call(
+        &service,
+        "debug_ui",
+        json!({"action": "attach", "handle_id": handle_id}),
+    )
+    .await?;
+    assert_eq!(attached["data"]["attached"], json!(true), "{attached}");
+    assert!(
+        attached["data"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "LIVE-A"),
+        "{attached}"
+    );
+
+    // Local partial redraw: only the first row changes, and the frame is
+    // published after the following flush.
+    call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "vim.api.nvim_buf_set_lines(0, 0, 1, false, {'LIVE-B'}); return true"
+        }),
+    )
+    .await?;
+    let waited = call(
+        &service,
+        "debug_ui",
+        json!({
+            "action": "wait",
+            "handle_id": handle_id,
+            "condition": "text_present",
+            "text": "LIVE-B",
+            "timeout_ms": 2000
+        }),
+    )
+    .await?;
+    assert_eq!(waited["data"]["matched"], json!(true), "{waited}");
+    assert!(
+        waited["data"]["matched_frame"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "LIVE-B"),
+        "{waited}"
+    );
+
+    let observed = call(
+        &service,
+        "debug_ui",
+        json!({"action": "observe", "handle_id": handle_id}),
+    )
+    .await?;
+    let lines = observed["data"]["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|line| line == "LIVE-B"), "{observed}");
+    assert!(lines.iter().any(|line| line == "SECOND"), "{observed}");
+
+    let detached = call(
+        &service,
+        "debug_ui",
+        json!({"action": "detach", "handle_id": handle_id}),
+    )
+    .await?;
+    assert_eq!(detached["data"]["detached"], json!(true), "{detached}");
+    assert_eq!(
+        detached["data"]["cleanup"]["owned_ui_attached"],
+        json!(true),
+        "{detached}"
+    );
+    assert_eq!(
+        detached["data"]["cleanup"]["ui_detached"],
+        json!(true),
+        "{detached}"
+    );
+    assert_eq!(
+        detached["data"]["cleanup"]["detach_error"],
+        json!(null),
+        "{detached}"
+    );
+
+    // The grant is revoked, no client UI consumer remains attached, and the
+    // target buffer still holds the updated content.
+    let after_detach = call(
+        &service,
+        "debug_ui",
+        json!({"action": "observe", "handle_id": handle_id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        after_detach.data.as_ref().and_then(|d| d.get("error_type")),
+        Some(&json!("authorization_revoked")),
+        "{after_detach}"
+    );
+    let listed = call(&service, "debug_ui", json!({"action": "list"})).await?;
+    let grant = find(array(&listed["data"]["grants"]), |grant| {
+        grant["handle_id"] == handle_id
+    });
+    assert_eq!(grant["status"], json!("revoked"), "{listed}");
+    let uis_after = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "return #vim.api.nvim_list_uis()",
+            "format": "json"
+        }),
+    )
+    .await?["result"]
+        .as_u64()
+        .expect("ui count");
+    assert_eq!(
+        uis_after, uis_before,
+        "detach must end the UI subscription without a residual consumer"
+    );
+    let content = call(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "return vim.api.nvim_buf_get_lines(0, 0, -1, false)[1]",
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(content["result"], json!("LIVE-B"));
+
+    service.cancel().await?;
+    Ok(())
+}
+
 // =============================================================================
 // Managed terminal (PTY) and image evidence
 // =============================================================================

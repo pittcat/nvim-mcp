@@ -1429,6 +1429,46 @@ mod tests {
     }
 
     #[test]
+    fn t003b_two_partial_batches_then_flush_publish_final_characters_in_order() {
+        let mut processor = UiProcessor::new(20, 2, 1);
+        let first = redraw(vec![
+            grid_line(0, 0, vec![cell("A"), cell("B")]),
+            grid_line(1, 0, vec![cell("X"), cell("Y")]),
+        ]);
+        let second = redraw(vec![
+            grid_line(0, 1, vec![cell("C")]),
+            grid_line(1, 1, vec![cell("Z")]),
+        ]);
+        assert!(
+            processor.apply_notification(&first).unwrap().is_empty(),
+            "no frame before flush"
+        );
+        assert!(
+            processor.apply_notification(&second).unwrap().is_empty(),
+            "no frame before flush"
+        );
+        let flushed = processor
+            .apply_notification(&redraw(vec![flush()]))
+            .unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].seq, 1);
+        assert_eq!(flushed[0].lines[0], "AC");
+        assert_eq!(flushed[0].lines[1], "XZ");
+
+        let next = processor
+            .apply_notification(&redraw(vec![
+                grid_line(0, 0, vec![cell("N"), cell("E")]),
+                grid_line(0, 2, vec![cell("W")]),
+                flush(),
+            ]))
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].seq, 2, "frames stay ordered");
+        assert_eq!(next[0].lines[0], "NEW");
+        assert_eq!(next[0].lines[1], "XZ");
+    }
+
+    #[test]
     fn t004_multiple_resize_and_cursor_groups_in_one_batch() {
         let frame = frame_after(vec![
             ev(

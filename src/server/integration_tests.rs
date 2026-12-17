@@ -3364,6 +3364,361 @@ async fn test_http_stale_connection_hint_is_visible_across_requests()
     Ok(())
 }
 
+// =============================================================================
+// Shipped MCP surface compatibility (nvim-rs upgrade U3)
+// =============================================================================
+
+/// Socket and TCP connections both read a known buffer, survive an explicit
+/// disconnect, and reconnect to the same target without cross-wiring.
+#[tokio::test]
+#[traced_test]
+async fn test_mcp_socket_and_tcp_read_disconnect_reconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let _socket_guard = setup_test_neovim_instance(&ipc_path).await?;
+
+    let tcp_port = PORT_BASE + 260;
+    let tcp_address = format!("{HOST}:{tcp_port}");
+    let tcp_child = setup_neovim_instance(tcp_port).await;
+    let _tcp_guard = NeovimProcessGuard::new(tcp_child, tcp_address.clone());
+
+    let service = create_mcp_service!();
+
+    // Unix socket: connect, write a known buffer, read, disconnect, reconnect.
+    let connected = call_json_tool(&service, "connect", json!({"target": ipc_path})).await?;
+    let socket_id = connected["connection_id"]
+        .as_str()
+        .expect("socket connection_id")
+        .to_string();
+    call_json_tool(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": socket_id,
+            "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'SOCKET-KNOWN'}); return true",
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        call_read_tool(&service, &socket_id, json!({"buffer_id": 0}), 0, -1).await?,
+        "SOCKET-KNOWN"
+    );
+    let disconnected =
+        call_json_tool(&service, "disconnect", json!({"connection_id": socket_id})).await?;
+    assert_eq!(disconnected["status"], "disconnected");
+    let after_disconnect = call_json_tool(
+        &service,
+        "read",
+        json!({
+            "connection_id": socket_id,
+            "document": {"buffer_id": 0},
+            "start": 0,
+            "end": -1
+        }),
+    )
+    .await
+    .expect_err("disconnected socket binding must refuse reads");
+    assert_eq!(
+        error_type(&after_disconnect),
+        Some("unknown_connection"),
+        "{after_disconnect:?}"
+    );
+    let reconnected = call_json_tool(&service, "connect", json!({"target": ipc_path})).await?;
+    let socket_id_again = reconnected["connection_id"]
+        .as_str()
+        .expect("reconnected connection_id")
+        .to_string();
+    assert_eq!(socket_id_again, socket_id, "same target keeps its ID");
+    assert_eq!(
+        call_read_tool(&service, &socket_id_again, json!({"buffer_id": 0}), 0, -1).await?,
+        "SOCKET-KNOWN"
+    );
+
+    // TCP: same lifecycle through the connect_tcp tool.
+    let tcp_connected =
+        call_json_tool(&service, "connect_tcp", json!({"target": tcp_address})).await?;
+    let tcp_id = tcp_connected["connection_id"]
+        .as_str()
+        .expect("tcp connection_id")
+        .to_string();
+    call_json_tool(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": tcp_id,
+            "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'TCP-KNOWN'}); return true",
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        call_read_tool(&service, &tcp_id, json!({"buffer_id": 0}), 0, -1).await?,
+        "TCP-KNOWN"
+    );
+    let tcp_disconnected =
+        call_json_tool(&service, "disconnect", json!({"connection_id": tcp_id})).await?;
+    assert_eq!(tcp_disconnected["status"], "disconnected");
+    let tcp_reconnected =
+        call_json_tool(&service, "connect_tcp", json!({"target": tcp_address})).await?;
+    let tcp_id_again = tcp_reconnected["connection_id"]
+        .as_str()
+        .expect("tcp reconnected connection_id")
+        .to_string();
+    assert_eq!(tcp_id_again, tcp_id, "same TCP target keeps its ID");
+    assert_eq!(
+        call_read_tool(&service, &tcp_id_again, json!({"buffer_id": 0}), 0, -1).await?,
+        "TCP-KNOWN"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
+/// When one target dies, requests bound to it fail instead of falling through
+/// to another live target.
+#[tokio::test]
+#[traced_test]
+async fn test_failed_target_never_routes_to_another_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_a = generate_random_ipc_path();
+    let ipc_b = generate_random_ipc_path();
+    let child_a = setup_neovim_instance_ipc(&ipc_a).await;
+    let mut guard_a = NeovimIpcGuard::new(child_a, ipc_a.clone());
+    let child_b = setup_neovim_instance_ipc(&ipc_b).await;
+    let _guard_b = NeovimIpcGuard::new(child_b, ipc_b.clone());
+    let service = create_mcp_service!();
+
+    let connected_a = call_json_tool(&service, "connect", json!({"target": ipc_a})).await?;
+    let id_a = connected_a["connection_id"]
+        .as_str()
+        .expect("connection a")
+        .to_string();
+    let connected_b = call_json_tool(&service, "connect", json!({"target": ipc_b})).await?;
+    let id_b = connected_b["connection_id"]
+        .as_str()
+        .expect("connection b")
+        .to_string();
+    assert_ne!(id_a, id_b);
+
+    for (id, marker) in [(&id_a, "TARGET-A"), (&id_b, "TARGET-B")] {
+        call_json_tool(
+            &service,
+            "exec_lua",
+            json!({
+                "connection_id": id,
+                "code": format!("vim.g.nvim_mcp_target_marker = '{marker}'; return true"),
+                "format": "json"
+            }),
+        )
+        .await?;
+    }
+
+    guard_a.kill()?;
+
+    // Wait (bounded) until the server observes A as dead; A must never return
+    // B's marker.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = loop {
+        match call_json_tool(
+            &service,
+            "exec_lua",
+            json!({
+                "connection_id": id_a,
+                "code": "return vim.g.nvim_mcp_target_marker",
+                "format": "json"
+            }),
+        )
+        .await
+        {
+            Err(error) => break error,
+            Ok(value) => {
+                assert_eq!(
+                    value["result"], "TARGET-A",
+                    "dead target A must not answer from B: {value}"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "target A remained usable after its process was killed"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    assert!(
+        matches!(
+            error_type(&error),
+            Some("stale_connection") | Some("connection_lost")
+        ),
+        "unexpected error for dead target: {error:?}"
+    );
+
+    // Target B continues to answer with its own state.
+    let b_answer = call_json_tool(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": id_b,
+            "code": "return vim.g.nvim_mcp_target_marker",
+            "format": "json"
+        }),
+    )
+    .await?;
+    assert_eq!(b_answer["result"], "TARGET-B");
+
+    service.cancel().await?;
+    Ok(())
+}
+
+/// Dynamic Lua tools are still discovered from the target plugin, injected
+/// with `connection_id`, listed, and executable after the upgrade.
+#[tokio::test]
+#[traced_test]
+async fn test_dynamic_lua_tool_registers_lists_and_executes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let config_dir = tempfile::TempDir::new()?;
+    let config = config_dir.path().join("init.lua");
+    let repo = env!("CARGO_MANIFEST_DIR");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+vim.opt.runtimepath:append({repo:?})
+vim.env.NVIM_MCP_DISABLE = "1"
+local plugin = require("nvim-mcp")
+plugin.setup({{
+  custom_tools = {{
+    echo_marker = {{
+      description = "Echo marker from dynamic Lua tool",
+      parameters = {{
+        type = "object",
+        properties = {{ marker = {{ type = "string" }} }},
+        required = {{ "marker" }},
+      }},
+      handler = function(params)
+        return plugin.MCP.json({{ marker = params.marker, source = "dynamic" }})
+      end,
+    }},
+  }},
+}})
+"#
+        ),
+    )?;
+    let child = setup_neovim_instance_ipc_advance(&ipc_path, &config.to_string_lossy(), "").await;
+    let _nvim_guard = NeovimIpcGuard::new(child, ipc_path.clone());
+    let service = create_mcp_service!();
+
+    let connected = call_json_tool(&service, "connect", json!({"target": ipc_path})).await?;
+    let connection_id = connected["connection_id"]
+        .as_str()
+        .expect("connection_id")
+        .to_string();
+
+    let tools = service.list_all_tools().await?;
+    let dynamic_tool = tools
+        .iter()
+        .find(|tool| tool.name.as_ref() == "echo_marker")
+        .unwrap_or_else(|| panic!("dynamic tool missing from list: {tools:?}"));
+    assert_eq!(
+        dynamic_tool.description.as_deref(),
+        Some("Echo marker from dynamic Lua tool")
+    );
+    let schema = &dynamic_tool.input_schema;
+    assert_eq!(schema["properties"]["marker"]["type"], "string");
+    assert_eq!(schema["properties"]["connection_id"]["type"], "string");
+    let required = schema["required"].as_array().expect("required array");
+    assert!(required.iter().any(|value| value == "marker"), "{schema:?}");
+    assert!(
+        required.iter().any(|value| value == "connection_id"),
+        "{schema:?}"
+    );
+
+    let result = call_json_tool(
+        &service,
+        "echo_marker",
+        json!({"connection_id": connection_id, "marker": "动态工具"}),
+    )
+    .await?;
+    assert_eq!(result["marker"], "动态工具");
+    assert_eq!(result["source"], "dynamic");
+
+    service.cancel().await?;
+    Ok(())
+}
+
+/// MCP error classification and the connections resource keep their contract:
+/// invalid Lua is api_error, timeout is timeout, and connections report the
+/// bound target.
+#[tokio::test]
+#[traced_test]
+async fn test_mcp_error_classification_and_connections_resource()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+
+    let ipc_path = generate_random_ipc_path();
+    let _nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
+    let service = create_mcp_service!();
+    let connection_id = connect_and_get_id(&service, &ipc_path).await?;
+
+    let invalid = call_json_tool(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "invalid lua syntax !!!",
+            "format": "json"
+        }),
+    )
+    .await
+    .expect_err("invalid Lua must fail");
+    assert_eq!(error_type(&invalid), Some("api_error"), "{invalid:?}");
+
+    let timeout_error = call_json_tool(
+        &service,
+        "exec_lua",
+        json!({
+            "connection_id": connection_id,
+            "code": "vim.wait(500, function() return false end); return 1",
+            "format": "json",
+            "timeout_ms": 50
+        }),
+    )
+    .await
+    .expect_err("bounded Lua must time out");
+    assert_eq!(
+        error_type(&timeout_error),
+        Some("timeout"),
+        "{timeout_error:?}"
+    );
+
+    let connections = read_connections_json(&service).await?;
+    let entries = connections.as_array().expect("connection entries");
+    assert!(
+        entries.iter().any(|entry| entry["id"] == connection_id),
+        "connections resource must report the bound connection: {connections}"
+    );
+    let listed = service.list_resources(None).await?;
+    assert!(
+        listed
+            .resources
+            .iter()
+            .any(|resource| resource.uri == "nvim-connections://"),
+        "connections resource missing from resources/list"
+    );
+
+    service.cancel().await?;
+    Ok(())
+}
+
 // ---- Discovery queries (U5) ----
 
 #[cfg(unix)]

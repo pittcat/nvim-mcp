@@ -138,6 +138,18 @@ impl NeovimIpcGuard {
     pub fn ipc_path(&self) -> &str {
         &self.ipc_path
     }
+
+    /// Terminate the child process immediately, simulating a peer disconnect
+    /// while leaving socket cleanup to `Drop`.
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        if let Some(mut child) = self.child.take() {
+            let kill_result = child.kill();
+            let wait_result = child.wait();
+            kill_result?;
+            wait_result?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for NeovimIpcGuard {
