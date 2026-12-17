@@ -382,9 +382,10 @@ The deterministic acceptance suite was run after U1-U7:
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Template/artifact checks (V/G/A) | `python3 tests/plugin_dev_eval.py` | verified: 24/24 checks passed (picker smoke, G01-G25, template syntax, skill guidance) |
-| Deterministic E/oracle checks | `python3 tests/plugin_dev_oracle.py` | verified: 16/16 checks passed (defect control/combined matrix, E01-E03, E04/E05 scorer calibration, E06-E15) |
-| Full Rust regression suite | `NO_PROXY=127.0.0.1,localhost ./scripts/run-test.sh -- --show-output` | verified: 470 passed, 0 failed, 2 ignored (desktop-only ignored tests) |
+| Template/artifact checks (V/G/A + adversarial) | `python3 tests/plugin_dev_eval.py` | verified: 25/25 checks passed (picker smoke, G01-G25, template syntax/placeholder, skill guidance) |
+| Deterministic E/oracle checks | `python3 tests/plugin_dev_oracle.py` | verified: 16/16 checks passed (installed-skill E2E, defect control/combined matrix, E01-E03, E04/E05 scorer calibration, E06-E15) |
+| Full Rust regression suite | `NO_PROXY=127.0.0.1,localhost ./scripts/run-test.sh -- --show-output` | verified: 471 passed, 0 failed, 2 ignored (desktop-only ignored tests), including adversarial skip/ambiguity/source/run_id/verdict checks |
+| Adversarial re-review | skip scope, ambiguous relative project_dir, tampered runner source, run_id traversal, Lua exit-code conflict, scorer metadata, unedited template | verified: fixes committed and all checks re-run green |
 | Formatting and clippy | `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` | verified clean |
 | Offline package and install | `./scripts/check-skills-package.sh` | verified for Cargo artifact; Nix binary skipped because `nix` is unavailable |
 | Real Agent blind protocol (A01-A20, E04/E05) | isolated evaluation environment | **not run here**: requires a separate history-free container/session without the plan, scoring scripts or defect answers; the oracle verifies defect triggering and scorer calibration only |

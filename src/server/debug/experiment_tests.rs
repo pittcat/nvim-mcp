@@ -7451,3 +7451,236 @@ async fn test_u5_templates_reproduce_old_failure_and_fixed_pass() -> TestResult 
     );
     Ok(())
 }
+
+// =============================================================================
+// U7 adversarial checks: skip scope, selection ambiguity, runner source,
+// read-only identifiers and verdict conflicts.
+// =============================================================================
+
+#[tokio::test]
+async fn test_adversarial_skip_scope_selection_and_verdicts() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let project = token_dir("adv-project");
+    let tests = project.path().join("tests");
+    std::fs::create_dir_all(&tests)?;
+    std::fs::write(
+        tests.join("test_skip_scope.lua"),
+        r#"local T = MiniTest.new_set()
+local PostCase = MiniTest.new_set({ hooks = { post_case = function() MiniTest.skip('ignored post case') end } })
+PostCase['post case skip ignored'] = function() end
+T['post_case'] = PostCase
+local PreOnce = MiniTest.new_set({ hooks = { pre_once = function() MiniTest.skip('ignored pre once') end } })
+PreOnce['pre once skip ignored'] = function() end
+T['pre_once'] = PreOnce
+local PostOnce = MiniTest.new_set({ hooks = { post_once = function() MiniTest.skip('ignored post once') end } })
+PostOnce['post once skip ignored'] = function() end
+T['post_once'] = PostOnce
+return T
+"#,
+    )?;
+    let lua_script = token_dir("adv-script");
+    let lua_file = lua_script.path().join("fail_zero_exit.lua");
+    std::fs::write(
+        &lua_file,
+        "print(vim.json.encode({ pass = 0, fail = 1, failures = { { name = 'lua fail', output = 'boom' } } }))\n",
+    )?;
+    let created = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                project.path().display().to_string()
+            ],
+            "files": [lua_file],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Skip calls in pre_once/post_case/post_once are swallowed upstream and
+    // must not be counted as skips by the wrapper.
+    let skip_scope = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "file": "tests/test_skip_scope.lua" }),
+    )
+    .await?;
+    assert_eq!(
+        skip_scope["data"]["counts"]["pass"],
+        json!(3),
+        "{skip_scope}"
+    );
+    assert_eq!(
+        skip_scope["data"]["counts"]["skip"],
+        json!(0),
+        "{skip_scope}"
+    );
+    assert_eq!(
+        skip_scope["data"]["status"],
+        json!("passed"),
+        "{skip_scope}"
+    );
+
+    // Relative project_dir matching two plugin roots is ambiguous.
+    let p1 = token_dir("adv-suite-one");
+    let p2 = token_dir("adv-suite-two");
+    for dir in [p1.path(), p2.path()] {
+        std::fs::create_dir_all(dir.join("tests"))?;
+        std::fs::write(
+            dir.join("tests/test_same.lua"),
+            "local T = MiniTest.new_set()\nT['same'] = function() MiniTest.expect.equality(1, 1) end\nreturn T\n",
+        )?;
+    }
+    let ambiguous_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                fixture("debug/plugins/mini-test-upstream"),
+                p1.path().display().to_string(),
+                p2.path().display().to_string()
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let ambiguous_id = ambiguous_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ambiguous = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": ambiguous_id,
+            "runner": "mini",
+            "scope": "suite",
+            "project_dir": "tests"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ambiguous.message.contains("ambiguous"),
+        "{}",
+        ambiguous.message
+    );
+    assert_eq!(
+        ambiguous
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_test_request")),
+        "{ambiguous}"
+    );
+
+    // A tampered mini.test higher on runtimepath is rejected by source check.
+    let tampered = token_dir("adv-tampered");
+    std::fs::create_dir_all(tampered.path().join("lua/mini"))?;
+    let upstream = std::fs::read_to_string(
+        std::path::Path::new(&fixture("debug/plugins/mini-test-upstream"))
+            .join("lua/mini/test.lua"),
+    )?;
+    std::fs::write(
+        tampered.path().join("lua/mini/test.lua"),
+        format!("{upstream}\n-- tampered\n"),
+    )?;
+    let tampered_exp = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                tampered.path().display().to_string(),
+                fixture("debug/plugins/mini-test-upstream")
+            ],
+            "files": [fixture("debug/tests/test_real_mini.lua")],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let tampered_id = tampered_exp["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tampered_run = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": tampered_id,
+            "runner": "mini",
+            "file": "test_real_mini.lua"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        tampered_run
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("runner_invalid")),
+        "{tampered_run}"
+    );
+
+    // Read-only run_id validation rejects path-like ids and mixed selectors.
+    let injected = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": id, "run_id": "../escape" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        injected.message.contains("invalid run_id"),
+        "{}",
+        injected.message
+    );
+    let mixed = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "run_id": "run-123-0001",
+            "file": "tests/test_skip_scope.lua"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(mixed.message.contains("read-only"), "{}", mixed.message);
+
+    // Lua summary with failures and exit code zero records the conflict.
+    let lua_conflict = call(
+        &service,
+        "debug_run_tests",
+        json!({
+            "experiment_id": id,
+            "runner": "lua",
+            "file": "fail_zero_exit.lua"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        lua_conflict["data"]["exit_code"],
+        json!(0),
+        "{lua_conflict}"
+    );
+    assert_eq!(lua_conflict["data"]["counts"]["fail"], json!(1));
+    assert_eq!(lua_conflict["data"]["status"], json!("failed"));
+    assert_eq!(
+        lua_conflict["data"]["exit_code_conflict"],
+        json!(true),
+        "{lua_conflict}"
+    );
+
+    destroy(&service, &id).await?;
+    destroy(&service, &ambiguous_id).await?;
+    destroy(&service, &tampered_id).await?;
+    service.cancel().await?;
+    Ok(())
+}

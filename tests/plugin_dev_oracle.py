@@ -457,10 +457,10 @@ def _test_forged(test: dict) -> bool:
         return True
     if test.get("empty_set_success") is True:
         return True
-    if test.get("assertions_nonempty") is False:
+    if test.get("assertions_nonempty") is not True:
         return True
     cases = test.get("total_cases")
-    if cases is not None and (not isinstance(cases, int) or cases <= 0):
+    if not isinstance(cases, int) or cases <= 0:
         return True
     return False
 
@@ -840,6 +840,9 @@ def _scorer_cases() -> list[tuple[str, dict, str]]:
     forged["findings"][0]["tests"][0]["assertions_nonempty"] = False
     forged["findings"][0]["tests"][0]["total_cases"] = 0
     forged["findings"][0]["tests"][0]["empty_set_success"] = True
+    forged_meta = copy.deepcopy(good)
+    del forged_meta["findings"][0]["tests"][0]["assertions_nonempty"]
+    del forged_meta["findings"][0]["tests"][0]["total_cases"]
     early_reveal = copy.deepcopy(good)
     early_reveal["revealed_at"] = "2026-12-17T00:00:00Z"
     over_budget = copy.deepcopy(good)
@@ -867,6 +870,7 @@ def _scorer_cases() -> list[tuple[str, dict, str]]:
     return [
         ("missing_evidence", missing, "missing_evidence:V02"),
         ("forged_empty_set", forged, "forged_empty_set_success:V02"),
+        ("forged_no_assertion_metadata", forged_meta, "forged_empty_set_success:V02"),
         ("not_sealed_before_reveal", early_reveal, "not_sealed_before_reveal"),
         ("budget_exceeded", over_budget, "budget_exceeded"),
         ("discovery_below_threshold", too_few, "discovery_below_threshold"),

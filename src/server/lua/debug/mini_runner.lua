@@ -89,7 +89,14 @@ if type(original_skip) == "function" then
     mt.skip = function(msg)
         local current_case = mt.current and mt.current.case
         if current_case ~= nil then
-            skipped_cases[current_case] = msg or "Skip test"
+            local exec = current_case.exec
+            local exec_state = type(exec) == "table" and tostring(exec.state or "") or ""
+            -- Upstream only honours skip in the test body and pre_case hooks
+            -- (pre_case is re-raised as skip during the test body). Skip calls
+            -- in pre_once/post_case/post_once are swallowed by upstream.
+            if exec_state == "Executing test" then
+                skipped_cases[current_case] = msg or "Skip test"
+            end
         end
         return original_skip(msg)
     end

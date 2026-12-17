@@ -1488,6 +1488,16 @@ fn resolve_project_dir(sandbox: &Sandbox, raw: Option<&str>) -> Result<PathBuf, 
                 candidates.push(plugin.join(requested));
             }
         }
+        let allowed = |path: &Path| {
+            path.starts_with(&root_canon)
+                || plugin_roots.iter().any(|plugin| path.starts_with(plugin))
+        };
+        let mut matches: Vec<PathBuf> = Vec::new();
+        let mut push_match = |path: PathBuf| {
+            if !matches.contains(&path) {
+                matches.push(path);
+            }
+        };
         for candidate in candidates {
             let Ok(canon) = candidate.canonicalize() else {
                 continue;
@@ -1495,10 +1505,9 @@ fn resolve_project_dir(sandbox: &Sandbox, raw: Option<&str>) -> Result<PathBuf, 
             if !canon.is_dir() {
                 continue;
             }
-            if canon.starts_with(&root_canon)
-                || plugin_roots.iter().any(|plugin| canon.starts_with(plugin))
-            {
-                return Ok(canon);
+            if allowed(&canon) {
+                push_match(canon);
+                continue;
             }
             for (index, source) in sandbox.spec.plugin_dirs.iter().enumerate() {
                 let Ok(source_canon) = source.canonicalize() else {
@@ -1514,19 +1523,27 @@ fn resolve_project_dir(sandbox: &Sandbox, raw: Option<&str>) -> Result<PathBuf, 
                     };
                     if let Ok(mapped_canon) = mapped.canonicalize()
                         && mapped_canon.is_dir()
-                        && (mapped_canon.starts_with(&root_canon)
-                            || plugin_roots
-                                .iter()
-                                .any(|plugin| mapped_canon.starts_with(plugin)))
+                        && allowed(&mapped_canon)
                     {
-                        return Ok(mapped_canon);
+                        push_match(mapped_canon);
                     }
                 }
             }
         }
-        return Err(format!(
-            "project_dir is outside the experiment's private or declared plugin directories: {raw}"
-        ));
+        return match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(format!(
+                "project_dir is outside the experiment's private or declared plugin directories: {raw}"
+            )),
+            _ => Err(format!(
+                "project_dir is ambiguous; pass an explicit path (candidates: {})",
+                matches
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1900,10 +1917,14 @@ pub async fn run_tests(
         if parsed {
             reconcile_exit_code(exit_code, parsed, &mut counts, &mut failures);
         }
+        let exit_code_conflict =
+            parsed && exit_code == Some(0) && (counts.fail > 0 || counts.error > 0);
         let reason = if timed_out {
             "timeout"
         } else if !parsed {
             "unparsed"
+        } else if exit_code_conflict {
+            "exit_code_conflict"
         } else if counts.fail > 0 || counts.error > 0 {
             "case_failure"
         } else {
@@ -1933,7 +1954,7 @@ pub async fn run_tests(
             },
             skips: Vec::new(),
             notes: Vec::new(),
-            exit_code_conflict: false,
+            exit_code_conflict,
             selection: None,
             cases: Vec::new(),
             warnings: Vec::new(),

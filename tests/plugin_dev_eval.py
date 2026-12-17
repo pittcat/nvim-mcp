@@ -204,6 +204,26 @@ print('PICKER_SMOKE_OK')
     )
 
 
+@check("G templates require body instantiation")
+def check_template_placeholder_rejected() -> None:
+    with tempfile.TemporaryDirectory(prefix="plugin-dev-placeholder-") as td:
+        root = Path(td)
+        (root / "tests").mkdir()
+        shutil.copyfile(TEMPLATES / "minimal_init.lua", root / "tests/minimal_init.lua")
+        shutil.copyfile(TEMPLATES / "test_plugin.lua", root / "tests/test_plugin.lua")
+        result = run_mini(root, "tests/test_plugin.lua", deps=MINI_UPSTREAM)
+        parsed = parse_mini_run(result)
+        require(not parsed["ok"], f"unedited template passed: {parsed}")
+        require(
+            "replace @PROJECT_TEST_BODY@" in parsed["text"],
+            f"unedited template lacked explicit placeholder failure: {parsed}",
+        )
+        require(
+            "project regression" in parsed["failure_names"],
+            f"unedited template failure name: {parsed}",
+        )
+
+
 @check("G portable templates present (syntax)")
 def check_templates_manifest() -> None:
     expected = [

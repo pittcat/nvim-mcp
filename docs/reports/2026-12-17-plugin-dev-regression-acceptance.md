@@ -23,9 +23,9 @@ BLAKE3 `d34743e60908a0ea1de461316ae739ea60bb1d01fb7a74c537ba5771e6379a9f`.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Deterministic V/G/A checks | `python3 tests/plugin_dev_eval.py` | **24/24 passed** (PickerDemo headless smoke; G01-G25; template syntax; A/V guidance tokens) |
+| Deterministic V/G/A checks | `python3 tests/plugin_dev_eval.py` | **25/25 passed** (PickerDemo headless smoke; G01-G25; template syntax; template placeholder rejection; A/V guidance tokens) |
 | Deterministic E/oracle checks | `NVIM_MCP_BIN=target/debug/nvim-mcp python3 tests/plugin_dev_oracle.py` | **16/16 passed** (installs `nvim-plugin-dev` from the compiled binary, then 8 defect triggers, control pass, combined fail, independent revert/reinject, E01-E03, E04/E05 scorer calibration, E14/E15, exact inverse patches) |
-| Full Rust suite | `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost ./scripts/run-test.sh -- --show-output` | **470 passed, 0 failed, 2 ignored** (desktop-only ignored); exit 0 |
+| Full Rust suite | `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost ./scripts/run-test.sh -- --show-output` | **471 passed, 0 failed, 2 ignored** (desktop-only ignored); exit 0 |
 | Formatting | `cargo fmt --check` | passed |
 | Linting | `cargo clippy --all-targets --all-features -- -D warnings` | passed |
 | Offline distribution | `./scripts/check-skills-package.sh` | passed for Cargo crate/binary (package list, offline release build, installed bytes match, Lua checks 12 passed, install/conflict checks); Nix binary skipped because `nix` is not installed |
@@ -49,6 +49,15 @@ Issues found and fixed during verification:
 - U7 scorer calibration: control reports with hidden-defect findings are
   rejected as false positives; async race test yields scheduled callbacks
   before reading the final state.
+- Adversarial review (post-acceptance): skip calls in `pre_once`/`post_case`/
+  `post_once` were being counted as skips by the wrapper even though upstream
+  swallows them; the wrapper now marks a skip only during `Executing test`
+  (pre_case is re-raised there by upstream). Relative `project_dir` matching
+  two plugin roots now reports ambiguity instead of picking the first.
+  Tampered mini.test source, path-like `run_id`, and legacy Lua failure
+  summaries with exit code zero are covered by an explicit adversarial Rust
+  test; the scorer now also rejects test records missing assertion/case
+  metadata, and unedited templates fail explicitly in `plugin_dev_eval.py`.
 
 ## Requirement and check coverage
 
@@ -58,7 +67,7 @@ Issues found and fixed during verification:
 | M06-M17, P01-P25 | `experiment_tests::test_u2_mini_*`, `tests.rs` event parser unit tests | verified |
 | S01-S20, X01-X15 | existing sandbox tests plus `experiment_tests::test_u3_*` | verified for the covered cases; X14 residual path is in cleanup notes |
 | V01-V30 | `experiment_tests::test_u4_picker_*` + `plugin_dev_eval.py` smoke | verified on normal control |
-| G01-G25 | `plugin_dev_eval.py` (24 checks) + `test_u5_templates_*` | verified deterministically |
+| G01-G25 + adversarial | `plugin_dev_eval.py` (25 checks) + `test_u5_templates_*` + `test_adversarial_*` | verified deterministically |
 | C01-C15 | skills_catalog/skills_cli/skills_install tests + `check-skills-package.sh` | verified for Cargo artifact; Nix artifact unverified |
 | E01-E03, E06-E15 | `plugin_dev_oracle.py` using the installed skill from the binary (defect matrix, old/fail→fixed/pass→reinject, standalone CI red, scorer rejections) | verified deterministically |
 | E04/E05 real Agent blind run | isolated evaluation container per `docs/skills/plugin-dev-evaluation.md` | **not run in this workspace** |
