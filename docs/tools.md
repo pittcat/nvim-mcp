@@ -622,7 +622,11 @@ markers. Truncated responses never claim to be complete.
     exit code and output; a non-zero exit with output reporting no failures
     is conservatively marked failed (`process_exit`). On timeout, completed
     cases are kept. A missing runner returns `error_type:
-    "runner_missing"` and never "0 passed".
+    "runner_missing"` and never "0 passed"; a `mini` source outside the
+    reviewed finite map (`v0.18.0` and the older `4038466` copy) returns
+    `error_type: "runner_invalid"` before execution. The child loads a
+    private snapshot of the verified bytes and rejects runtimepath shadowing
+    or a post-check replacement.
 
 - **`debug_reproduce_issue`**: Replay steps and compare before and after
   - Parameters: `experiment_id`, `steps`, `snapshot_sections`, `timeout_ms`

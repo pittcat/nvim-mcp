@@ -76,11 +76,12 @@ it; do not substitute tools that do not exist.
      `scope: "at_location"` uses `file` plus 1-based `line`. Ambiguous or
      unmatched selections are not silently widened to the full suite.
    - Prerequisites: `plenary` needs `lua/plenary/busted.lua` on the
-     experiment runtimepath (plenary.nvim); `mini` needs the pinned upstream
-     `lua/mini/test.lua` (a simplified stand-in is rejected as
-     `runner_invalid`); `lua` needs no plugin and uses the contract "first
-     stdout line is a JSON object with pass/fail/error/skip and optional
-     failures".
+     experiment runtimepath (plenary.nvim); `mini` needs a reviewed upstream
+     `lua/mini/test.lua` (`mini.nvim v0.18.0` or the older `4038466` copy;
+     unknown, modified or shadowed files are rejected as `runner_invalid`
+     before tests execute and the verified bytes are snapshotted for the
+     child); `lua` needs no plugin and uses the contract "first stdout line
+     is a JSON object with pass/fail/error/skip and optional failures".
    - Missing runner: the call fails with `error_type: "runner_missing"`.
      Never report that as zero passing tests. Degrade by writing a minimal
      `command` or `lua` step sequence that exercises the specific behavior
@@ -199,9 +200,11 @@ failures.
 - Incomplete/empty/skipped run: `complete: false` or `status` of `incomplete`,
   `empty` or `skipped` is never a passing verification; report the reason and
   incomplete reasons, and keep partial skips separate from passes.
-- `runner_invalid`: a mini.test stand-in failed the pinned source check; use
-  the real upstream file instead of treating it as a missing runner or zero
-  passes.
+- `runner_invalid`: the selected `lua/mini/test.lua` is not one of the
+  reviewed upstream files, or it changed or was shadowed after preflight; use
+  the project's pinned `mini.nvim v0.18.0` file and report it separately from
+  missing runners and zero passes (a child run rejection stays in the run
+  result with `reason: "runner_invalid"`).
 - Reload `errors`: fix or report the failing script; other modules and
   scripts still reloaded.
 - Invalid key sequence: the step fails with the original sequence and later

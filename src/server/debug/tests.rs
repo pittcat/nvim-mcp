@@ -29,22 +29,77 @@ const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAILURE_SNIPPET_BYTES: usize = 1024;
 /// Tail of raw output kept when a run cannot be parsed.
 pub const RAW_TAIL_BYTES: usize = 2048;
-/// Pinned upstream `lua/mini/test.lua` checksum (mini.nvim commit
-/// 40384662369322a4f7dfa9323f91e8b0b17b33f0).
-pub const MINI_UPSTREAM_BLAKE3: &str =
-    "d34743e60908a0ea1de461316ae739ea60bb1d01fb7a74c537ba5771e6379a9f";
+/// One reviewed upstream `lua/mini/test.lua` source. The built-in set is a
+/// finite allow-list: a project cannot make its own file trusted by changing
+/// configuration or a live checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiniUpstreamSource {
+    /// Human-readable version label for diagnostics.
+    pub version: &'static str,
+    /// Upstream commit (the peeled commit for annotated tags).
+    pub commit: &'static str,
+    /// Relative path inside the plugin checkout.
+    pub relative_path: &'static str,
+    /// BLAKE3 digest of the exact bytes of that file.
+    pub blake3: &'static str,
+}
 
-/// Reject a simplified or modified mini.test stand-in on the real mini path.
-pub fn verify_mini_upstream(path: &std::path::Path) -> Result<(), String> {
+/// Reviewed mini.nvim `lua/mini/test.lua` copies. Keep this list small and
+/// reviewed; older trusted files stay accepted for compatibility.
+pub const MINI_TRUSTED_SOURCES: &[MiniUpstreamSource] = &[
+    MiniUpstreamSource {
+        version: "v0.18.0",
+        commit: "1345d191bb3da9c7b0e977f4387c5761f9bff68d",
+        relative_path: "lua/mini/test.lua",
+        blake3: "dd27ee6e7c5e375cb1d2133ab6c9c1d9fe139fbf167281941f80a1ebc19b4dd8",
+    },
+    MiniUpstreamSource {
+        version: "4038466",
+        commit: "40384662369322a4f7dfa9323f91e8b0b17b33f0",
+        relative_path: "lua/mini/test.lua",
+        blake3: "d34743e60908a0ea1de461316ae739ea60bb1d01fb7a74c537ba5771e6379a9f",
+    },
+];
+
+/// Identity of a verified upstream mini.test copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMiniSource {
+    pub source: MiniUpstreamSource,
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Read a candidate file once and match its bytes against the finite trusted
+/// map. Returns the matched source together with the exact bytes that were
+/// hashed so callers can hand the same verified copy to the test child.
+pub fn read_and_verify_mini_file(
+    path: &std::path::Path,
+) -> Result<(MiniUpstreamSource, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let actual = blake3::hash(&bytes).to_hex().to_string();
-    if actual != MINI_UPSTREAM_BLAKE3 {
-        return Err(format!(
-            "mini.test at {} does not match the pinned upstream file (blake3 {actual})",
-            path.display()
-        ));
+    match MINI_TRUSTED_SOURCES
+        .iter()
+        .find(|source| source.blake3 == actual)
+    {
+        Some(source) => Ok((*source, bytes)),
+        None => {
+            let trusted: Vec<&str> = MINI_TRUSTED_SOURCES
+                .iter()
+                .map(|source| source.version)
+                .collect();
+            Err(format!(
+                "mini.test at {} does not match a trusted upstream source (blake3 {actual}; trusted versions: {})",
+                path.display(),
+                trusted.join(", ")
+            ))
+        }
     }
-    Ok(())
+}
+
+/// Reject a simplified or modified mini.test stand-in on the real mini path.
+#[cfg(test)]
+pub fn verify_mini_upstream(path: &std::path::Path) -> Result<MiniUpstreamSource, String> {
+    read_and_verify_mini_file(path).map(|(source, _)| source)
 }
 
 /// Test runners supported by the sandbox (R10).
@@ -210,6 +265,7 @@ impl TestRunReport {
                 | "event_write_failed"
                 | "abnormal_exit"
                 | "setup_error"
+                | "runner_invalid"
         ) {
             return "error";
         }
@@ -953,6 +1009,7 @@ pub fn finalize_mini_events(
             "selection" => "selection_error".to_string(),
             "setup" => "setup_error".to_string(),
             "startup" => "startup_error".to_string(),
+            "verify" => "runner_invalid".to_string(),
             _ => "protocol_error".to_string(),
         };
         if let Some(candidates) = extra.get("candidates") {
@@ -1210,9 +1267,9 @@ async fn ensure_runner_available(
     sandbox: &Sandbox,
     runner: TestRunner,
     timeout: Duration,
-) -> Result<(), TestRunError> {
+) -> Result<Option<VerifiedMiniSource>, TestRunError> {
     if runner == TestRunner::Lua {
-        return Ok(());
+        return Ok(None);
     }
     let value = sandbox
         .eval(
@@ -1238,6 +1295,10 @@ async fn ensure_runner_available(
         });
     }
     if runner == TestRunner::Mini {
+        // `nvim_get_runtime_file` returns runtimepath order, so the first entry
+        // is the file the child's require/load would resolve. A higher-priority
+        // shadowing file is therefore what gets verified (and rejected when
+        // unknown), never a trusted copy hidden behind it.
         let first = data
             .get("files")
             .and_then(Value::as_array)
@@ -1247,14 +1308,19 @@ async fn ensure_runner_available(
                 runner: "mini".to_string(),
                 detail: "runtimepath returned no mini.test file".to_string(),
             })?;
-        verify_mini_upstream(std::path::Path::new(first)).map_err(|detail| {
-            TestRunError::RunnerInvalid {
+        let selected = std::path::Path::new(first);
+        let (source, bytes) =
+            read_and_verify_mini_file(selected).map_err(|detail| TestRunError::RunnerInvalid {
                 runner: "mini".to_string(),
                 detail,
-            }
-        })?;
+            })?;
+        return Ok(Some(VerifiedMiniSource {
+            source,
+            path: selected.to_path_buf(),
+            bytes,
+        }));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn capture_stream<R>(mut reader: R, sink: std::sync::Arc<tokio::sync::Mutex<Vec<u8>>>)
@@ -1299,6 +1365,12 @@ fn next_run_id() -> String {
 }
 
 const MINI_EVENT_LAUNCH: &str = "lua local ok, err = pcall(dofile, vim.env.NVIM_MCP_MINI_RUNNER); if not ok then io.stderr:write(tostring(err) .. '\\n'); vim.cmd('cquit 2') end";
+
+/// Executed by `--cmd` before project configuration starts. It re-checks that
+/// the runtimepath still selects the verified path, that the selected file's
+/// bytes still equal the verified snapshot, and preloads `mini.test` from the
+/// snapshot so plugin init cannot intercept `require` with another copy.
+const MINI_PRELOAD_CMD: &str = "lua local ok, err = pcall(function() local source = vim.env.NVIM_MCP_MINI_VERIFIED_SOURCE; local expected = vim.env.NVIM_MCP_MINI_SELECTED_SOURCE; local files = vim.api.nvim_get_runtime_file('lua/mini/test.lua', false); if not files[1] then error('runner_invalid: mini.test module is not available on runtimepath') end; local function resolve(p) return vim.fn.resolve(vim.fn.fnamemodify(p, ':p')) end; if expected and expected ~= '' and resolve(files[1]) ~= resolve(expected) then error('runner_invalid: runtimepath now selects ' .. files[1] .. ' instead of verified ' .. expected) end; local function read(p) local f = io.open(p, 'rb'); if not f then return nil end; local d = f:read('*a'); f:close(); return d end; if read(files[1]) ~= read(source) then error('runner_invalid: selected mini.test changed after verification') end; local chunk, loaderr = loadfile(source, 't'); if not chunk then error('runner_invalid: cannot load verified mini.test: ' .. tostring(loaderr)) end; local mod = chunk(); if type(mod) ~= 'table' then error('runner_invalid: verified mini.test did not return a module') end; package.loaded['mini.test'] = mod; package.preload['mini.test'] = function() return mod end end); if not ok then io.stderr:write('mini runner verify: ' .. tostring(err) .. '\\n'); vim.cmd('cquit 2') end";
 
 /// Descendants of a test process collected before killing it (Linux /proc).
 fn process_descendants(pid: u32) -> Vec<u32> {
@@ -1707,7 +1779,7 @@ pub async fn run_tests(
     let precheck_budget = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(5));
-    ensure_runner_available(sandbox, runner, precheck_budget).await?;
+    let verified_mini = ensure_runner_available(sandbox, runner, precheck_budget).await?;
     let remaining = deadline.saturating_duration_since(Instant::now());
 
     let root = sandbox
@@ -1739,12 +1811,41 @@ pub async fn run_tests(
         command.env(key, value);
     }
     if runner == TestRunner::Mini {
+        let verified = verified_mini
+            .as_ref()
+            .ok_or_else(|| TestRunError::Execution {
+                message: "verified mini.test source was not prepared".to_string(),
+            })?;
         let runner_path = root.join("mcp-mini-runner.lua");
         std::fs::write(&runner_path, super::LUA_MINI_RUNNER).map_err(|e| {
             TestRunError::Execution {
                 message: format!("cannot write mini runner: {e}"),
             }
         })?;
+        // Private snapshot of the exact verified bytes. The child checks the
+        // runtimepath still selects the verified path and that the on-disk
+        // file still matches these bytes before loading this snapshot.
+        let verified_path = root.join(format!("mcp-mini-test-verified-{run_id}.lua"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        {
+            use std::io::Write;
+            let mut file = options
+                .open(&verified_path)
+                .map_err(|e| TestRunError::Execution {
+                    message: format!("cannot create verified mini.test snapshot: {e}"),
+                })?;
+            file.write_all(&verified.bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| TestRunError::Execution {
+                    message: format!("cannot write verified mini.test snapshot: {e}"),
+                })?;
+        }
         let params = json!({
             "run_id": run_id,
             "scope": scope.as_str(),
@@ -1760,12 +1861,22 @@ pub async fn run_tests(
             message: format!("cannot write mini runner parameters: {e}"),
         })?;
         command
+            .arg("--cmd")
+            .arg(MINI_PRELOAD_CMD)
             .arg("-c")
             .arg(MINI_EVENT_LAUNCH)
             .env("NVIM_MCP_MINI_RUNNER", runner_path.display().to_string())
             .env("NVIM_MCP_MINI_PARAMS", params_path.display().to_string())
             .env("NVIM_MCP_MINI_EVENTS", events_path.display().to_string())
-            .env("NVIM_MCP_MINI_RUN_ID", &run_id);
+            .env("NVIM_MCP_MINI_RUN_ID", &run_id)
+            .env(
+                "NVIM_MCP_MINI_VERIFIED_SOURCE",
+                verified_path.display().to_string(),
+            )
+            .env(
+                "NVIM_MCP_MINI_SELECTED_SOURCE",
+                verified.path.display().to_string(),
+            );
     } else {
         let launch_command = match runner {
             TestRunner::Plenary => PLENARY_LAUNCH,
@@ -1844,11 +1955,14 @@ pub async fn run_tests(
             || stream.error.is_some()
             || !stream.protocol_errors.is_empty()
             || !events_text.trim().is_empty();
+        let runner_invalid = stderr.contains("runner_invalid:");
         if events_text.trim().is_empty()
             && !timed_out
-            && (stderr.contains("cannot open event file") || exit_code == Some(2))
+            && (stderr.contains("cannot open event file") || exit_code == Some(2) || runner_invalid)
         {
-            verdict.reason = if stderr.contains("cannot open event file") {
+            verdict.reason = if runner_invalid {
+                "runner_invalid".to_string()
+            } else if stderr.contains("cannot open event file") {
                 "event_write_failed".to_string()
             } else {
                 "startup_error".to_string()
@@ -2305,12 +2419,38 @@ FAIL ||| mini case fails
     }
 
     #[test]
-    fn mini_upstream_fixture_matches_pinned_checksum_and_rejects_stub() {
+    fn mini_trusted_sources_accept_reviewed_fixtures_and_reject_other_bytes() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let upstream = root.join("src/testdata/debug/plugins/mini-test-upstream/lua/mini/test.lua");
-        verify_mini_upstream(&upstream).expect("vendored upstream must match");
+        let old = root.join("src/testdata/debug/plugins/mini-test-upstream/lua/mini/test.lua");
+        let v018 = root.join("src/testdata/debug/plugins/mini-test-v018/lua/mini/test.lua");
+        let old_source = verify_mini_upstream(&old).expect("older vendored upstream must match");
+        assert_eq!(old_source.version, "4038466");
+        assert_eq!(old_source.relative_path, "lua/mini/test.lua");
+        let v018_source = verify_mini_upstream(&v018).expect("v0.18.0 fixture must match");
+        assert_eq!(v018_source.version, "v0.18.0");
+        assert_eq!(
+            v018_source.commit,
+            "1345d191bb3da9c7b0e977f4387c5761f9bff68d"
+        );
+
         let stub = root.join("src/testdata/debug/plugins/test-fixture/lua/mini/test.lua");
         let error = verify_mini_upstream(&stub).expect_err("stub must be rejected");
         assert!(error.contains("does not match"), "{error}");
+        assert!(error.contains("v0.18.0"), "{error}");
+
+        // A single changed byte is not accepted merely because the size is
+        // close or the path looks like a trusted plugin.
+        let temp = tempfile::tempdir().unwrap();
+        let mutated = temp.path().join("test.lua");
+        let mut bytes = std::fs::read(&v018).unwrap();
+        bytes[10] ^= 0x01;
+        std::fs::write(&mutated, bytes).unwrap();
+        let error =
+            read_and_verify_mini_file(&mutated).expect_err("one changed byte must be rejected");
+        assert!(error.contains("does not match a trusted"), "{error}");
+
+        let missing = temp.path().join("absent.lua");
+        let error = read_and_verify_mini_file(&missing).expect_err("missing file is a read error");
+        assert!(error.contains("cannot read"), "{error}");
     }
 }

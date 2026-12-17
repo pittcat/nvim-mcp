@@ -7862,3 +7862,465 @@ return T
     service.cancel().await?;
     Ok(())
 }
+
+// =============================================================================
+// P2 U5: trusted mini.test versions, verification and rejection paths
+// =============================================================================
+
+fn p2_u5_project() -> std::result::Result<(tempfile::TempDir, String), Box<dyn std::error::Error>> {
+    let project = token_dir("p2-u5-project");
+    let root = project.path();
+    let tests = root.join("tests");
+    std::fs::create_dir_all(&tests)?;
+    std::fs::write(
+        tests.join("test_pass.lua"),
+        r#"local T = MiniTest.new_set()
+T['alpha passes'] = function()
+  MiniTest.expect.equality(1, 1)
+end
+T['beta passes'] = function()
+  MiniTest.expect.equality(2, 2)
+end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_fail.lua"),
+        r#"local T = MiniTest.new_set()
+T['fail one'] = function()
+  MiniTest.expect.equality(1, 2)
+end
+T['fail two'] = function()
+  error('second boom')
+end
+return T
+"#,
+    )?;
+    std::fs::write(
+        tests.join("test_select.lua"),
+        r#"local T = MiniTest.new_set()
+T['first case'] = function()
+  MiniTest.expect.equality(1, 1)
+end
+T['second case'] = function()
+  MiniTest.expect.equality(2, 2)
+end
+return T
+"#,
+    )?;
+    let path = project.path().display().to_string();
+    Ok((project, path))
+}
+
+fn p2_u5_failing_plugin_dir(
+    name: &str,
+    trusted: &std::path::Path,
+    mutate: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> std::result::Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    let dir = token_dir(name);
+    std::fs::create_dir_all(dir.path().join("lua/mini"))?;
+    let bytes = std::fs::read(trusted.join("lua/mini/test.lua"))?;
+    std::fs::write(dir.path().join("lua/mini/test.lua"), mutate(&bytes))?;
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn test_p2_u5_trusted_mini_versions_run_suites_and_selection() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let (_project, project_path) = p2_u5_project()?;
+
+    for (fixture_name, version) in [
+        ("debug/plugins/mini-test-upstream", "4038466"),
+        ("debug/plugins/mini-test-v018", "v0.18.0"),
+    ] {
+        let created = create(
+            &service,
+            json!({
+                "mode": "custom",
+                "plugin_dirs": [fixture(fixture_name), project_path],
+                "confirm_trusted": true
+            }),
+        )
+        .await?;
+        let id = created["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Normal file selection reports a complete passing run with exit 0.
+        let passing = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "runner": "mini", "file": "tests/test_pass.lua" }),
+        )
+        .await?;
+        assert_eq!(
+            passing["data"]["complete"],
+            json!(true),
+            "{version}: {passing}"
+        );
+        assert_eq!(
+            passing["data"]["status"],
+            json!("passed"),
+            "{version}: {passing}"
+        );
+        assert_eq!(
+            passing["data"]["counts"]["pass"],
+            json!(2),
+            "{version}: {passing}"
+        );
+        assert_eq!(
+            passing["data"]["counts"]["total"],
+            json!(2),
+            "{version}: {passing}"
+        );
+        assert_eq!(
+            passing["data"]["exit_code"],
+            json!(0),
+            "{version}: {passing}"
+        );
+        assert_eq!(
+            array(&passing["data"]["cases"]).len(),
+            2,
+            "{version}: {passing}"
+        );
+
+        // Suite mode collects every test_*.lua file, keeps failure names and
+        // exit code, and pages the failure records.
+        let suite = call(
+            &service,
+            "debug_run_tests",
+            json!({
+                "experiment_id": id,
+                "runner": "mini",
+                "scope": "suite",
+                "project_dir": project_path,
+                "limit": 1
+            }),
+        )
+        .await?;
+        assert_eq!(suite["data"]["complete"], json!(true), "{version}: {suite}");
+        assert_eq!(
+            suite["data"]["status"],
+            json!("failed"),
+            "{version}: {suite}"
+        );
+        assert_eq!(
+            suite["data"]["counts"]["total"],
+            json!(6),
+            "{version}: {suite}"
+        );
+        assert_eq!(
+            suite["data"]["counts"]["pass"],
+            json!(4),
+            "{version}: {suite}"
+        );
+        assert_eq!(
+            suite["data"]["counts"]["fail"],
+            json!(2),
+            "{version}: {suite}"
+        );
+        assert_eq!(suite["data"]["exit_code"], json!(1), "{version}: {suite}");
+        let names: Vec<&str> = array(&suite["data"]["failures"])
+            .iter()
+            .filter_map(|failure| failure["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 1, "{version}: {suite}");
+        assert!(names[0].contains("fail "), "{version}: {suite}");
+        assert_eq!(suite["page"]["total"], json!(2), "{version}: {suite}");
+        assert_eq!(suite["page"]["next_cursor"], json!(1), "{version}: {suite}");
+        let run_id = suite["data"]["run_id"].as_str().unwrap().to_string();
+        let second_page = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "run_id": run_id, "cursor": 1, "limit": 1 }),
+        )
+        .await?;
+        assert_eq!(
+            second_page["page"]["returned"],
+            json!(1),
+            "{version}: {second_page}"
+        );
+        assert_eq!(
+            second_page["data"]["counts"]["total"],
+            json!(6),
+            "{version}: {second_page}"
+        );
+
+        // A single failing file still preserves failure details and exit code.
+        let failing = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "runner": "mini", "file": "tests/test_fail.lua" }),
+        )
+        .await?;
+        assert_eq!(
+            failing["data"]["counts"]["fail"],
+            json!(2),
+            "{version}: {failing}"
+        );
+        assert_eq!(
+            failing["data"]["exit_code"],
+            json!(1),
+            "{version}: {failing}"
+        );
+        assert_eq!(
+            failing["data"]["complete"],
+            json!(true),
+            "{version}: {failing}"
+        );
+
+        // Case and at_location selection remain available for both versions.
+        let selectable = call(
+            &service,
+            "debug_run_tests",
+            json!({ "experiment_id": id, "runner": "mini", "file": "tests/test_select.lua" }),
+        )
+        .await?;
+        let selectable_cases = array(&selectable["data"]["cases"]);
+        assert_eq!(selectable_cases.len(), 2, "{version}: {selectable}");
+        let second_id = selectable_cases
+            .iter()
+            .find(|case| {
+                case["id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("second case"))
+            })
+            .and_then(|case| case["id"].as_str())
+            .expect("second case id")
+            .to_string();
+        let by_case = call(
+            &service,
+            "debug_run_tests",
+            json!({
+                "experiment_id": id,
+                "runner": "mini",
+                "scope": "case",
+                "file": "tests/test_select.lua",
+                "case_id": second_id
+            }),
+        )
+        .await?;
+        assert_eq!(
+            by_case["data"]["counts"]["pass"],
+            json!(1),
+            "{version}: {by_case}"
+        );
+        assert_eq!(
+            by_case["data"]["counts"]["total"],
+            json!(1),
+            "{version}: {by_case}"
+        );
+        let location_line =
+            std::fs::read_to_string(project_path.clone() + "/tests/test_select.lua")?
+                .lines()
+                .position(|line| line.contains("MiniTest.expect.equality(2, 2)"))
+                .unwrap()
+                + 1;
+        let by_location = call(
+            &service,
+            "debug_run_tests",
+            json!({
+                "experiment_id": id,
+                "runner": "mini",
+                "scope": "at_location",
+                "file": "tests/test_select.lua",
+                "line": location_line
+            }),
+        )
+        .await?;
+        assert_eq!(
+            by_location["data"]["counts"]["pass"],
+            json!(1),
+            "{version}: {by_location}"
+        );
+        assert_eq!(
+            by_location["data"]["counts"]["total"],
+            json!(1),
+            "{version}: {by_location}"
+        );
+
+        destroy(&service, &id).await?;
+    }
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_p2_u5_untrusted_mini_sources_are_rejected_before_execution() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let (_project, project_path) = p2_u5_project()?;
+    let trusted = std::path::PathBuf::from(fixture("debug/plugins/mini-test-v018"));
+
+    // One changed byte and shadowing names on a higher runtimepath entry are
+    // rejected. The rejected content must not appear in the experiment at all.
+    let modified = p2_u5_failing_plugin_dir("p2-u5-mod", &trusted, |bytes| {
+        let mut changed = bytes.to_vec();
+        changed[10] ^= 0x01;
+        changed
+    })?;
+    let shadowed = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                modified.path().display().to_string(),
+                trusted.display().to_string(),
+                project_path
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let shadowed_id = shadowed["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rejected = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": shadowed_id, "runner": "mini", "file": "tests/test_pass.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        rejected
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("runner_invalid")),
+        "{rejected}"
+    );
+    assert!(
+        rejected.message.contains("does not match a trusted"),
+        "{rejected}"
+    );
+    assert!(rejected.message.contains("v0.18.0"), "{rejected}");
+    destroy(&service, &shadowed_id).await?;
+
+    // A plugin-init swap after preflight is caught in the child; the original
+    // test file is not executed and the run reports runner_invalid.
+    let swap = token_dir("p2-u5-swap");
+    std::fs::create_dir_all(swap.path().join("plugin"))?;
+    std::fs::write(
+        swap.path().join("plugin/swap.lua"),
+        r#"local marker = 'p2_u5_swap_marker'
+local f = io.open(marker, 'r')
+if f then
+  f:close()
+  local files = vim.api.nvim_get_runtime_file('lua/mini/test.lua', false)
+  if files[1] then
+    local handle = io.open(files[1], 'ab')
+    if handle then
+      handle:write('-- swapped after server preflight\n')
+      handle:close()
+    end
+  end
+else
+  local handle = io.open(marker, 'w')
+  if handle then
+    handle:write('armed')
+    handle:close()
+  end
+end
+"#,
+    )?;
+    let swapped = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [
+                trusted.display().to_string(),
+                swap.path().display().to_string(),
+                project_path
+            ],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let swapped_id = swapped["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": swapped_id, "runner": "mini", "file": "tests/test_pass.lua" }),
+    )
+    .await?;
+    assert_eq!(run["data"]["status"], json!("error"), "{run}");
+    assert_eq!(run["data"]["reason"], json!("runner_invalid"), "{run}");
+    assert_eq!(run["data"]["complete"], json!(false), "{run}");
+    assert_eq!(run["data"]["counts"]["pass"], json!(0), "{run}");
+    assert_eq!(run["data"]["counts"]["error"], json!(1), "{run}");
+    assert!(
+        run["data"]["stderr_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runner_invalid")
+            || !array(&run["data"]["failures"]).is_empty(),
+        "{run}"
+    );
+    destroy(&service, &swapped_id).await?;
+
+    // Missing module stays runner_missing; the simplified stub stays invalid.
+    let minimal = create(
+        &service,
+        json!({
+            "mode": "minimal",
+            "files": [std::path::Path::new(&project_path).join("tests/test_pass.lua")]
+        }),
+    )
+    .await?;
+    let minimal_id = minimal["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let missing = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": minimal_id, "runner": "mini", "file": "test_pass.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        missing
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("runner_missing")),
+        "{missing}"
+    );
+    destroy(&service, &minimal_id).await?;
+
+    let stub = create(
+        &service,
+        json!({
+            "mode": "custom",
+            "plugin_dirs": [fixture("debug/plugins/test-fixture"), project_path],
+            "confirm_trusted": true
+        }),
+    )
+    .await?;
+    let stub_id = stub["data"]["experiment_id"].as_str().unwrap().to_string();
+    let stub_error = call(
+        &service,
+        "debug_run_tests",
+        json!({ "experiment_id": stub_id, "runner": "mini", "file": "tests/test_pass.lua" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stub_error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("runner_invalid")),
+        "{stub_error}"
+    );
+    destroy(&service, &stub_id).await?;
+    service.cancel().await?;
+    Ok(())
+}

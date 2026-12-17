@@ -62,10 +62,83 @@ local function fail_exit(stage, message, extra)
 end
 
 local scope = params.scope or "file"
+local verified_source = vim.env.NVIM_MCP_MINI_VERIFIED_SOURCE
+local selected_source = vim.env.NVIM_MCP_MINI_SELECTED_SOURCE
+local function verify_verified_copy()
+    if not verified_source or verified_source == "" then
+        return
+    end
+    local files = vim.api.nvim_get_runtime_file("lua/mini/test.lua", false)
+    local selected = files[1]
+    if not selected then
+        fail_exit(
+            "verify",
+            "runner_invalid: mini.test module is not available on runtimepath",
+            { reason = "runner_invalid" }
+        )
+    end
+    local function resolve(path)
+        return vim.fn.resolve(vim.fn.fnamemodify(path, ":p"))
+    end
+    if selected_source and selected_source ~= "" and resolve(selected) ~= resolve(selected_source) then
+        fail_exit(
+            "verify",
+            "runner_invalid: runtimepath now selects "
+                .. tostring(selected)
+                .. " instead of verified "
+                .. tostring(selected_source),
+            { reason = "runner_invalid" }
+        )
+    end
+    local function read(path)
+        local file = io.open(path, "rb")
+        if not file then
+            return nil
+        end
+        local data = file:read("*a")
+        file:close()
+        return data
+    end
+    if read(selected) ~= read(verified_source) then
+        fail_exit(
+            "verify",
+            "runner_invalid: selected mini.test changed after verification",
+            { reason = "runner_invalid" }
+        )
+    end
+end
+
 local function setup()
-    local ok, mt = pcall(require, "mini.test")
-    if not ok then
-        fail_exit("startup", "require mini.test failed: " .. tostring(mt))
+    verify_verified_copy()
+    local mt
+    if verified_source and verified_source ~= "" then
+        local chunk, loaderr = loadfile(verified_source, "t")
+        if not chunk then
+            fail_exit(
+                "verify",
+                "runner_invalid: cannot load verified mini.test: " .. tostring(loaderr),
+                { reason = "runner_invalid" }
+            )
+        end
+        local loaded, mod = pcall(chunk)
+        if not loaded or type(mod) ~= "table" then
+            fail_exit(
+                "verify",
+                "runner_invalid: verified mini.test failed to load: " .. tostring(mod),
+                { reason = "runner_invalid" }
+            )
+        end
+        mt = mod
+        package.loaded["mini.test"] = mt
+        package.preload["mini.test"] = function()
+            return mt
+        end
+    else
+        local ok, mod = pcall(require, "mini.test")
+        if not ok then
+            fail_exit("startup", "require mini.test failed: " .. tostring(mod))
+        end
+        mt = mod
     end
     if type(mt.collect) ~= "function" or type(mt.execute) ~= "function" then
         fail_exit("startup", "mini.test has no collect/execute")
@@ -292,6 +365,15 @@ reporter.finish = function()
     else
         vim.cmd("silent! qa!")
     end
+end
+
+-- mini.nvim v0.18.0 returns from execute() without reporter callbacks when
+-- there are no cases. Emit the same start/finish events directly so zero or
+-- unmatched selections still terminate and report their reason.
+if total == 0 then
+    reporter.start(cases)
+    reporter.finish()
+    return
 end
 
 local execute_ok, execute_err = pcall(mt.execute, cases, { reporter = reporter })
