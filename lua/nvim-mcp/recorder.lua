@@ -273,6 +273,12 @@ local function install_keys(session)
         -- raw typed text; a generic gap records that replay cannot capture it
         -- without storing any raw text.
         if mode ~= "n" then
+            local key = mode:gsub("[^%w]", "_")
+            local reason = "input_mode_" .. key
+            if session.last_untrusted_key_mode ~= reason then
+                session.last_untrusted_key_mode = reason
+                record_gap(session, "keys", reason, "keys typed in " .. key .. " mode are not captured as replay steps")
+            end
             return
         end
         -- `typed` is the pre-mapping key stream. Programmatic/synthetic input

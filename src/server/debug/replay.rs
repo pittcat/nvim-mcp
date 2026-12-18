@@ -4858,6 +4858,328 @@ pub async fn check_health_resolved(
     Ok(report)
 }
 
+/// Optional confirmation attached to `debug_reproduce_issue` when executing a
+/// why-reviewed replay draft. The existing `experiment_id` and `steps` fields
+/// stay required; older callers simply omit this object.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct DraftConfirmation {
+    /// Capture session that produced the draft
+    pub session_id: String,
+    /// Hash returned by debug_session action=draft
+    pub draft_hash: String,
+    /// Trust digest of the executing experiment configuration
+    pub config_digest: String,
+    /// Must be true to execute reviewed steps
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredDraft {
+    pub draft_hash: String,
+    pub steps: Vec<Value>,
+    pub gaps: Vec<Value>,
+    pub required_confirmations: Vec<String>,
+    pub auto_executable: bool,
+    pub from_seq: u64,
+    pub to_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltDraft {
+    pub stored: StoredDraft,
+    pub step_events: Vec<Value>,
+    pub candidate_assertions: Vec<Value>,
+    pub capture_config_digest: String,
+}
+
+const DRAFT_UI_MARKER_PREFIX: &str = "REGRESSION:";
+
+fn normalize_step(value: Value) -> Result<Value, String> {
+    let step: Step = serde_json::from_value(value)
+        .map_err(|error| format!("draft produced an invalid step: {error}"))?;
+    serde_json::to_value(step).map_err(|error| error.to_string())
+}
+
+fn key_lhs_for_action(filters: Option<&Value>, action: &str) -> Option<String> {
+    let allowlist = filters
+        .and_then(|filters| {
+            filters
+                .get("keymap_allowlist")
+                .or_else(|| filters.get("keymaps"))
+        })?
+        .as_array()?;
+    for item in allowlist {
+        match item {
+            Value::String(lhs) if lhs == action => return Some(lhs.clone()),
+            Value::Object(map) => {
+                let item_action = map
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if item_action == action
+                    && let Some(lhs) = map.get("lhs").and_then(Value::as_str)
+                {
+                    return Some(lhs.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Convert a bounded recorded range into a reviewable draft. Only allowlisted
+/// selected keys, a trusted UI marker convention and candidate screen
+/// assertions become steps; anything missing, untrusted or ambiguous becomes a
+/// gap and blocks automatic execution. Log text and event timings are never
+/// converted into commands or fixed sleeps.
+pub fn build_replay_draft(
+    session_id: &str,
+    target: &Value,
+    filters: Option<&Value>,
+    events: &[Value],
+    ui: Option<&Value>,
+    from_seq: u64,
+    to_seq: Option<u64>,
+    extra_gaps: Vec<Value>,
+) -> BuiltDraft {
+    let mut steps: Vec<Value> = Vec::new();
+    let mut step_events: Vec<Value> = Vec::new();
+    let mut gaps: Vec<Value> = extra_gaps;
+    let mut candidate_assertions: Vec<Value> = Vec::new();
+    let mut ordered: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            let seq = event
+                .get("receive_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            seq >= from_seq && to_seq.is_none_or(|end| seq <= end)
+        })
+        .collect();
+    ordered.sort_by_key(|event| {
+        event
+            .get("receive_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    });
+    for event in ordered {
+        let seq = event.get("receive_seq").cloned().unwrap_or(Value::Null);
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "key" => {
+                let action = event
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let mapping = event
+                    .get("mapping")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unresolved");
+                if mapping != "selected" {
+                    gaps.push(json!({
+                        "kind": "unresolved_key_mapping",
+                        "receive_seq": seq,
+                        "action": action,
+                        "mapping": mapping,
+                        "reason": "only selected allowlisted normal-mode mappings are converted to replay keys",
+                    }));
+                    continue;
+                }
+                let Some(lhs) = key_lhs_for_action(filters, &action) else {
+                    gaps.push(json!({
+                        "kind": "unknown_key_action",
+                        "receive_seq": seq,
+                        "action": action,
+                        "reason": "key action has no matching allowlist lhs in this capture",
+                    }));
+                    continue;
+                };
+                match normalize_step(json!({"type": "keys", "keys": lhs, "mode": "input"})) {
+                    Ok(step) => {
+                        let index = steps.len();
+                        steps.push(step);
+                        step_events.push(json!({
+                            "step_index": index,
+                            "source": "key",
+                            "event_ids": [seq],
+                            "action": action,
+                            "lhs": lhs,
+                        }));
+                    }
+                    Err(error) => gaps.push(json!({
+                        "kind": "invalid_step",
+                        "receive_seq": seq,
+                        "reason": error,
+                    })),
+                }
+            }
+            "coverage_gap" => gaps.push(json!({
+                "kind": "coverage_gap",
+                "receive_seq": seq,
+                "channel": event.get("channel").cloned().unwrap_or(Value::Null),
+                "reason": event.get("reason").cloned().unwrap_or(Value::Null),
+                "detail": event.get("detail").cloned().unwrap_or(Value::Null),
+            })),
+            "error" => gaps.push(json!({
+                "kind": "untrusted_error_log",
+                "receive_seq": seq,
+                "reason": "error log text is evidence only and is never converted into a replay command",
+            })),
+            "event" | "marker" => {
+                // Event/marker metadata is trusted evidence; UI transitions
+                // are handled from the captured frame below rather than by
+                // replaying arbitrary event payloads or timing gaps.
+            }
+            "hit" | "call_enter" | "call_return" | "call_incomplete" => gaps.push(json!({
+                "kind": "non_replayable_evidence",
+                "receive_seq": seq,
+                "event_type": event.get("type").cloned().unwrap_or(Value::Null),
+                "reason": "call/breakpoint evidence cannot be converted into a replay operation",
+            })),
+            other => gaps.push(json!({
+                "kind": "unrecognized_event",
+                "receive_seq": seq,
+                "event_type": other,
+                "reason": "this event type is not a recognized trusted fixture action",
+            })),
+        }
+    }
+    // Trusted fixture UI markers become conditional waits + candidate
+    // assertions after the wait; no fixed sleeps are generated.
+    if let Some(lines) = ui.and_then(|ui| ui.get("lines")).and_then(Value::as_array) {
+        let mut seen_markers = Vec::new();
+        for line in lines {
+            let Some(text) = line.as_str() else {
+                continue;
+            };
+            let Some(start) = text.find(DRAFT_UI_MARKER_PREFIX) else {
+                continue;
+            };
+            let marker = text[start..]
+                .trim()
+                .trim_end_matches(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '|' | '│' | '┃' | '║' | '─' | '┌' | '┐' | '└' | '┘' | '├' | '┤'
+                        )
+                })
+                .to_string();
+            if !seen_markers.iter().any(|seen| seen == &marker) && seen_markers.len() < 4 {
+                seen_markers.push(marker.clone());
+                match normalize_step(json!({
+                    "type": "screen_wait",
+                    "condition": "text_present",
+                    "text": marker,
+                    "timeout_ms": 2000,
+                })) {
+                    Ok(wait_step) => {
+                        let wait_index = steps.len();
+                        steps.push(wait_step);
+                        step_events.push(json!({
+                            "step_index": wait_index,
+                            "source": "ui_frame",
+                            "frame_id": ui.and_then(|ui| ui.get("frame_id")).cloned().unwrap_or(Value::Null),
+                            "ui_seq": ui.and_then(|ui| ui.get("seq")).cloned().unwrap_or(Value::Null),
+                            "event_ids": [],
+                            "marker": marker,
+                        }));
+                        match normalize_step(json!({
+                            "type": "screen_assert",
+                            "frame_id": format!("step:{wait_index}"),
+                            "text": marker,
+                        })) {
+                            Ok(assert_step) => {
+                                let assert_index = steps.len();
+                                candidate_assertions.push(json!({
+                                    "step_index": assert_index,
+                                    "type": "screen_assert",
+                                    "text": marker,
+                                    "reason": "trusted captured UI marker remained visible after the conditional wait",
+                                }));
+                                steps.push(assert_step);
+                                step_events.push(json!({
+                                    "step_index": assert_index,
+                                    "source": "ui_frame",
+                                    "event_ids": [],
+                                    "marker": marker,
+                                }));
+                            }
+                            Err(error) => gaps.push(json!({
+                                "kind": "invalid_assertion",
+                                "reason": error,
+                            })),
+                        }
+                    }
+                    Err(error) => gaps.push(json!({
+                        "kind": "invalid_step",
+                        "reason": error,
+                    })),
+                }
+            }
+        }
+    }
+    if steps.is_empty() && gaps.is_empty() {
+        gaps.push(json!({
+            "kind": "no_convertible_events",
+            "reason": "the requested range contains no recognized trusted fixture action or UI assertion",
+        }));
+    }
+    let mut required_confirmations = vec![
+        "confirm_draft_hash".to_string(),
+        "confirm_trusted_configuration".to_string(),
+    ];
+    if !gaps.is_empty() {
+        required_confirmations.push("review_gaps_before_replay".to_string());
+    }
+    if !candidate_assertions.is_empty() {
+        required_confirmations.push("review_ui_candidate_assertions".to_string());
+    }
+    let auto_executable = gaps.is_empty();
+    let capture_config_digest = {
+        let payload = json!({
+            "target": target,
+            "filters": filters,
+        });
+        blake3::hash(&serde_json::to_vec(&payload).unwrap_or_default())
+            .to_hex()
+            .to_string()
+    };
+    let hash_payload = json!({
+        "session_id": session_id,
+        "target": target,
+        "from_seq": from_seq,
+        "to_seq": to_seq,
+        "steps": steps,
+        "step_events": step_events,
+        "gaps": gaps,
+        "candidate_assertions": candidate_assertions,
+        "required_confirmations": required_confirmations,
+        "auto_executable": auto_executable,
+        "capture_config_digest": capture_config_digest,
+    });
+    let draft_hash = blake3::hash(&serde_json::to_vec(&hash_payload).unwrap_or_default())
+        .to_hex()
+        .to_string();
+    let stored = StoredDraft {
+        draft_hash: draft_hash.clone(),
+        steps,
+        gaps,
+        required_confirmations,
+        auto_executable,
+        from_seq,
+        to_seq,
+    };
+    BuiltDraft {
+        stored,
+        step_events,
+        candidate_assertions,
+        capture_config_digest,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
