@@ -12,6 +12,7 @@
 //! disconnect, session destruction or target replacement refuses reads and
 //! clears the copy immediately.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use super::live::{
     DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
     plugin_call_shared, probe_identity_dedicated, resolve_target,
 };
+use super::replay::{StoredDraft, build_replay_draft};
 use super::session::ConnectionRef;
 use super::source::{SourceRegistry, calls_filters_configured};
 use super::timeline::{
@@ -113,6 +115,7 @@ pub enum DebugSessionAction {
     Wait,
     Mark,
     Read,
+    Draft,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -149,6 +152,12 @@ pub struct DebugSessionRequest {
     /// Label stored with an Agent marker.
     #[serde(default, alias = "message")]
     pub label: Option<String>,
+    /// Optional draft range start receive sequence (default 0)
+    #[serde(default, alias = "start_seq")]
+    pub from_seq: Option<u64>,
+    /// Optional draft range end receive sequence inclusive (default latest)
+    #[serde(default, alias = "end_seq")]
+    pub to_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +260,7 @@ pub struct RecordingSession {
     sources: StdMutex<SourceRegistry>,
     pub(crate) breakpoints: StdMutex<BreakpointStore>,
     pub(crate) stack_store: StdMutex<Option<Value>>,
+    pub(crate) drafts: StdMutex<BTreeMap<String, StoredDraft>>,
     changes: tokio::sync::watch::Sender<u64>,
     inner: AsyncMutex<RecordingInner>,
     invalidated: AtomicBool,
@@ -313,6 +323,10 @@ impl RecordingSession {
     /// spawned on the current runtime when one is available.
     pub fn mark_invalidated(&self, reason: impl Into<String>, code: &'static str) -> bool {
         self.clear_stack_cache();
+        self.drafts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let first = !self.invalidated.swap(true, Ordering::SeqCst);
         if first {
             let reason = reason.into();
@@ -838,6 +852,7 @@ pub async fn handle_debug_session(
         DebugSessionAction::Wait => wait_session(server, &request).await,
         DebugSessionAction::Mark => mark_session(server, &request).await,
         DebugSessionAction::Read => read_session(server, &request).await,
+        DebugSessionAction::Draft => draft_session(server, &request).await,
     }
 }
 
@@ -1459,6 +1474,7 @@ async fn start_session(
         sources: StdMutex::new(source_registry),
         breakpoints: StdMutex::new(BreakpointStore::default()),
         stack_store: StdMutex::new(None),
+        drafts: StdMutex::new(BTreeMap::new()),
         changes: tokio::sync::watch::channel(0).0,
         inner: AsyncMutex::new(RecordingInner {
             state: CaptureState::Recording,
@@ -2479,6 +2495,11 @@ async fn clear_session(
     let state = inner.state.as_str();
     drop(inner);
     session.clear_stack_cache();
+    session
+        .drafts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     Ok(tool_result(envelope(
         json!({
             "session_id": session.id,
@@ -2710,6 +2731,116 @@ async fn wait_session(
             _ = tokio::time::sleep(sleep_for) => {}
         }
     }
+}
+
+async fn draft_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    prepare_stack_read(server, &session).await?;
+    let from_seq = req.from_seq.unwrap_or(0);
+    if let Some(to_seq) = req.to_seq
+        && to_seq < from_seq
+    {
+        return Err(denied(
+            "invalid_params",
+            "draft to_seq must be greater than or equal to from_seq",
+            json!({ "session_id": session.id, "from_seq": from_seq, "to_seq": to_seq }),
+        ));
+    }
+    let (events, ui, extra_gaps, target) = {
+        let inner = session.inner.lock().await;
+        let events = inner.timeline.entries().to_vec();
+        let ui = session.describe_ui(&inner);
+        let summary = inner.summary();
+        let mut extra_gaps = Vec::new();
+        let evicted_total = summary["evicted"]["total"].as_u64().unwrap_or(0);
+        let evicted_from = summary["evicted"]["from_seq"].as_u64();
+        let evicted_to = summary["evicted"]["to_seq"].as_u64();
+        if evicted_total > 0 && evicted_to.is_none_or(|to| to >= from_seq) {
+            extra_gaps.push(json!({
+                "kind": "evicted_events",
+                "reason": "requested draft range includes evicted timeline events",
+                "evicted_total": evicted_total,
+                "evicted_from_seq": evicted_from,
+                "evicted_to_seq": evicted_to,
+            }));
+        }
+        if let Some(first) = summary["first_receive_seq"].as_u64()
+            && from_seq > 0
+            && from_seq < first
+        {
+            extra_gaps.push(json!({
+                "kind": "range_starts_before_retained",
+                "reason": "requested range starts before the retained timeline range",
+                "first_receive_seq": first,
+                "from_seq": from_seq,
+            }));
+        }
+        let target = json!({
+            "connection_id": session.connection.connection_id,
+            "generation": session.connection.generation,
+            "address": session.target,
+            "identity": session.identity,
+        });
+        (events, ui, extra_gaps, target)
+    };
+    let built = build_replay_draft(
+        &session.id,
+        &target,
+        session.filters.as_ref(),
+        &events,
+        (!ui.is_null()).then_some(&ui),
+        from_seq,
+        req.to_seq,
+        extra_gaps,
+    );
+    let stored = built.stored.clone();
+    {
+        let mut drafts = session
+            .drafts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if drafts.len() >= 64
+            && let Some(first) = drafts.keys().next().cloned()
+        {
+            drafts.remove(&first);
+        }
+        drafts.insert(stored.draft_hash.clone(), stored.clone());
+    }
+    let mut warnings = Vec::new();
+    if !stored.gaps.is_empty() {
+        warnings.push(
+            "draft contains gaps; gaps must be reviewed and block automatic replay execution"
+                .to_string(),
+        );
+    }
+    if !built.candidate_assertions.is_empty() {
+        warnings.push(
+            "draft includes candidate UI assertions derived from a captured trusted fixture marker; review them before execution"
+                .to_string(),
+        );
+    }
+    tool_result(envelope(
+        session_target(&session),
+        json!({
+            "session_id": session.id,
+            "draft_hash": stored.draft_hash,
+            "steps": stored.steps,
+            "step_events": built.step_events,
+            "gaps": stored.gaps,
+            "required_confirmations": stored.required_confirmations,
+            "auto_executable": stored.auto_executable,
+            "candidate_assertions": built.candidate_assertions,
+            "capture_config_digest": built.capture_config_digest,
+            "from_seq": stored.from_seq,
+            "to_seq": stored.to_seq,
+            "config_digest_source": "pass the executing experiment plan trust_digest as draft.config_digest",
+        }),
+        warnings,
+        None,
+    ))
 }
 
 async fn read_session(

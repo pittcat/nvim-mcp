@@ -156,3 +156,34 @@ callback ran. Ask for a narrower reproduction or use P1 call/breakpoint tools
 only when the published schema and installed skill advertise them. Finish with
 the selected target, scopes, deadlines, sequences cited, gaps/eviction,
 cleanup status and the exact next check.
+
+## Draft replay and verification (P1)
+
+A capture is evidence; it is not automatic permission to replay. After the
+user has reproduced a transient action and the UI scope or approved shortcut
+keys captured enough context, call `debug_session` with `action: "draft"`
+(optionally `from_seq`/`to_seq`). The response is a reviewable draft: `steps`
+lists candidate replay primitives, `step_events` maps each step to its key or
+UI-frame source and receive sequence, `candidate_assertions` names assertions
+derived from captured trusted fixture markers, and `gaps` lists anything that
+cannot be converted safely.
+
+Any gap — evicted or out-of-range records, insert/command/terminal/paste input,
+synthetic keys, unmatched or recursive shortcut mappings, untrusted error-log
+text, or non-replayable call evidence — must be shown to the user and makes
+`auto_executable` false. Error-log text is never executed as a command or
+script. A draft with gaps is refused by `debug_reproduce_issue` with
+`draft_gaps_blocked` before any step runs.
+
+To execute a gap-free draft in an isolated experiment created with
+`debug_sandbox`, pass the draft's exact `steps` and a `draft` confirmation
+object containing `session_id`, `draft_hash`, `config_digest` (the experiment
+plan's current `trust_digest`) and `confirm: true`. Missing confirmation returns
+`confirmation_required`; a changed plan digest returns `configuration_changed`;
+changed, tampered, expired or cleared draft steps return `draft_changed` or
+`draft_not_found`. These checks happen before execution. A replay timeout stops
+at the failed step, reports its index and status, and does not run later steps;
+destroy the experiment and report cleanup. Compare an original failing version,
+a candidate fixed version and a reverted version on the same scenario rather
+than treating one passing run as proof. Legacy `debug_reproduce_issue` calls
+without `draft` keep the original response shape and validation path.

@@ -270,7 +270,8 @@ local function install_keys(session)
         local mode = vim.api.nvim_get_mode().mode
         -- Only normal mode can resolve an approved shortcut. Insert, command,
         -- terminal, prompt, visual and replace input is discarded, as is all
-        -- raw typed text.
+        -- raw typed text; a generic gap records that replay cannot capture it
+        -- without storing any raw text.
         if mode ~= "n" then
             return
         end
@@ -279,6 +280,15 @@ local function install_keys(session)
         -- is dropped rather than attributed to the user or matched by guess.
         if type(typed) ~= "string" or typed == "" then
             session.synthetic_dropped = (session.synthetic_dropped or 0) + 1
+            if not session.synthetic_key_gap then
+                session.synthetic_key_gap = true
+                record_gap(
+                    session,
+                    "keys",
+                    "synthetic_or_paste_input",
+                    "programmatic or paste input has no verifiable pre-mapping origin and is not captured as a replay step"
+                )
+            end
             return
         end
         for _, item in ipairs(allowlist) do
@@ -299,6 +309,15 @@ local function install_keys(session)
             end
         end
         session.unmatched_dropped = (session.unmatched_dropped or 0) + 1
+        if not session.unmatched_key_gap then
+            session.unmatched_key_gap = true
+            record_gap(
+                session,
+                "keys",
+                "unmatched_key",
+                "normal-mode key is outside the allowlist and cannot be mapped to a trusted action"
+            )
+        end
     end)
     vim.on_key(session.on_key_fn, session.key_namespace)
     return true

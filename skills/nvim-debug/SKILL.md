@@ -88,6 +88,14 @@ contract.
    makes reads and waits fail without returning cached evidence; never reuse
    the session after reconnect.
 
+For a captured transient action that should become a regression check, use
+`debug_session` `action: "draft"` and review its steps, sources, candidate UI
+assertions and gaps before confirming execution in an isolated experiment with
+`debug_reproduce_issue` (`draft` supplied). A gapped draft is blocked; fix or
+reproduce the missing evidence instead of weakening the check. See
+`references/live-debug.md` for the draft confirmation fields, error codes and
+timeout semantics.
+
 ## Temporary observation
 
 Use `debug_trace` only when the static probes cannot answer whether an event

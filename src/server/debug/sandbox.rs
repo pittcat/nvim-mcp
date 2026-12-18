@@ -1308,6 +1308,12 @@ impl ResolvedInput {
 
 /// Describe what a spec will run. Nothing is started.
 #[allow(dead_code)]
+/// Digest of the currently resolved plan for an existing experiment. Used to
+/// re-verify a reviewed replay draft against the confirmed configuration.
+pub fn trust_digest_for_spec(spec: &SandboxSpec) -> Result<String, String> {
+    Ok(plan(spec)?.trust_digest)
+}
+
 pub fn plan(spec: &SandboxSpec) -> Result<SandboxPlan, String> {
     let resolved = resolve(spec)?;
     Ok(resolved.plan(spec))

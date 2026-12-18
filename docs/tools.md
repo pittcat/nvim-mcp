@@ -647,22 +647,32 @@ markers. Truncated responses never claim to be complete.
     or a post-check replacement.
 
 - **`debug_reproduce_issue`**: Replay steps and compare before and after
-  - Parameters: `experiment_id`, `steps`, `snapshot_sections`, `timeout_ms`
+  - Parameters: `experiment_id`, `steps`, `draft`, `snapshot_sections`,
+    `timeout_ms`
   - Returns: step results with messages, the verdict, and the snapshot
     difference between before and after (bounded to 64 KiB)
   - Notes: the first step that fails, times out or errors ends the run.
     Steps can run arbitrary Lua (`lua`, `wait`, `assert.lua`) and Ex
     commands (`command`) inside the experiment instance with the current
-    user's permissions and side effects; only use steps you trust
+    user's permissions and side effects; only use steps you trust. When a
+    `draft` confirmation object is supplied (`session_id`, `draft_hash`,
+    `config_digest`, `confirm: true`), the server requires explicit
+    confirmation, re-verifies the executing experiment's confirmed plan
+    digest, rejects evicted/mismatched steps (`draft_changed`) and refuses
+    drafts with gaps (`draft_gaps_blocked`) before running any step; legacy
+    requests that omit `draft` keep the original validation and response
+    shape. The response includes a `draft` verification block only when a
+    draft was supplied; a run that times out still reports the failed step
+    index/status and never replays uncertain input
 
 - **`debug_session`**: Consent-gated live capture session for transient editor
   faults
   - Parameters: `action` (`start`, `status`, `stop`, `clear`, `wait`, `mark`,
-    `read`), `connection_id` or `target`, `capture` (`events`, `errors` and
-    explicit optional scopes `ui`, `keys`, `calls`, `variables`),
+    `read`, `draft`), `connection_id` or `target`, `capture` (`events`, `errors`
+    and explicit optional scopes `ui`, `keys`, `calls`, `variables`),
     `duration_ms` (default `120000`, maximum `300000`),
     `approval_timeout_ms`, `session_id`, `filters`, `cursor`, `around_event`,
-    `limit`, `after`, `until`, `timeout_ms`, `label`
+    `limit`, `after`, `until`, `timeout_ms`, `label`, `from_seq`, `to_seq`
   - Returns for `start`: a recording `session_id`, `handle_id`, target
     connection/generation/identity, granted `scopes`, capture/authorization
     deadlines, target `capabilities`, a maximum `60000` ms read-only window
@@ -705,7 +715,18 @@ markers. Truncated responses never claim to be complete.
     tool records visible events, errors, approved shortcut actions, local and
     Agent markers and opted-in UI frames; it does not identify or attribute a
     Lua callback as the caller, and `calls`/`variables` capabilities are
-    published only when a later P1 target and schema support them.
+    published only when a later P1 target and schema support them. `draft`
+    converts a bounded `from_seq`/`to_seq` range of a readable session into
+    reviewable replay `steps`: selected allowlisted normal-mode key events
+    become `keys` steps, trusted `REGRESSION:` UI marker lines become a
+    conditional `screen_wait` plus candidate `screen_assert`, intervals never
+    become fixed sleeps, and error log text is never converted into commands.
+    The result includes `draft_hash`, `step_events` mapping steps to receive
+    sequences/frame ids, `gaps`, `required_confirmations`, `auto_executable`
+    and `capture_config_digest`; missing, evicted, unresolved or non-replayable
+    evidence becomes an explicit gap that blocks automatic execution. Pass the
+    returned steps and hash with the experiment's confirmed plan trust digest
+    as `draft.config_digest` to `debug_reproduce_issue`
 
 - **`debug_breakpoint`**: Manage non-blocking Lua line breakpoints for a live
   capture session with the `variables` scope

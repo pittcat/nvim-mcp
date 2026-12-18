@@ -29,7 +29,8 @@ use super::live::{LiveUiRequest, handle_debug_ui};
 use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
 use super::recording::{DebugSessionRequest, handle_debug_session};
 use super::replay::{
-    DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health_resolved, run_steps,
+    DEFAULT_STEP_TIMEOUT, DraftConfirmation, MAX_STEP_TIMEOUT, RunReport, Step,
+    check_health_resolved, run_steps,
 };
 use super::sandbox::{
     LaunchOptions, PluginSource, PluginSpec, Sandbox, SandboxMode, SandboxSpec, resolve,
@@ -408,6 +409,9 @@ pub struct RunTestsRequest {
 pub struct ReproduceRequest {
     pub experiment_id: String,
     pub steps: Vec<Step>,
+    /// Optional confirmation of a reviewed live-capture draft
+    #[serde(default)]
+    pub draft: Option<DraftConfirmation>,
     /// Snapshot sections compared before and after the steps
     pub snapshot_sections: Option<Vec<String>>,
     pub timeout_ms: Option<u64>,
@@ -2229,6 +2233,7 @@ impl NeovimMcpServer {
         Parameters(ReproduceRequest {
             experiment_id,
             steps,
+            draft,
             snapshot_sections,
             timeout_ms,
         }): Parameters<ReproduceRequest>,
@@ -2299,27 +2304,26 @@ impl NeovimMcpServer {
                 report.failed_index.unwrap_or(0)
             ));
         }
-        tool_result(envelope(
-            target,
-            json!({
-                "run": report.to_json(),
-                "verdict": match report.verdict() {
-                    super::replay::Verdict::Pass => "pass",
-                    super::replay::Verdict::Fail(_) => "fail",
-                    super::replay::Verdict::Invalid(_) => "invalid",
-                },
-                "snapshot_diff": {
-                    "sections": diffs.iter().map(|diff| diff.to_json()).collect::<Vec<_>>(),
-                },
-            }),
-            warnings,
-            None,
-        ))
+        let mut data = json!({
+            "run": report.to_json(),
+            "verdict": match report.verdict() {
+                super::replay::Verdict::Pass => "pass",
+                super::replay::Verdict::Fail(_) => "fail",
+                super::replay::Verdict::Invalid(_) => "invalid",
+            },
+            "snapshot_diff": {
+                "sections": diffs.iter().map(|diff| diff.to_json()).collect::<Vec<_>>(),
+            },
+        });
+        if let Some(meta) = draft_meta {
+            data["draft"] = meta;
+        }
+        tool_result(envelope(target, data, warnings, None))
     }
 
     #[tool(
         name = "debug_session",
-        description = "Runs configuration: start, check status, stop, clear, mark, wait or read a consent-gated live capture session on a working Neovim instance. Start requires an explicit target (ambiguous targets are refused), capture scopes (events and errors by default; ui, keys, calls and variables must be requested explicitly), a finite duration (default 120000 ms, maximum 300000 ms) and local confirmation in Neovim through the nvim-mcp.ui plugin. The target reserves a single active capture owner atomically before confirmation and reports busy to a second owner; denial, timeout, missing or old plugin, forged fields and activation failure leave no half-created session. Stop is idempotent and freezes the already collected copy for at most 60000 ms of read-only access; clear is irreversible. Mark distinguishes Agent and local origin markers; wait wakes for marker/error/hit after a cursor and returns the last cursor on timeout without stopping capture; read pages events by a session/filter/upper-bound cursor or around_event with summary, gaps, eviction range and at most 2000 entries or 4 MiB retained. Revocation, expiration, disconnect, session destruction or connection replacement immediately refuse reads and release owned collectors while preserving the target process, buffers and windows",
+        description = "Runs configuration: start, check status, stop, clear, mark, wait, read or draft a consent-gated live capture session on a working Neovim instance. Start requires an explicit target (ambiguous targets are refused), capture scopes (events and errors by default; ui, keys, calls and variables must be requested explicitly), a finite duration (default 120000 ms, maximum 300000 ms) and local confirmation in Neovim through the nvim-mcp.ui plugin. The target reserves a single active capture owner atomically before confirmation and reports busy to a second owner; denial, timeout, missing or old plugin, forged fields and activation failure leave no half-created session. Stop is idempotent and freezes the already collected copy for at most 60000 ms of read-only access; clear is irreversible. Mark distinguishes Agent and local origin markers; wait wakes for marker/error/hit after a cursor and returns the last cursor on timeout without stopping capture; read pages events by a session/filter/upper-bound cursor or around_event with summary, gaps, eviction range and at most 2000 entries or 4 MiB retained. Revocation, expiration, disconnect, session destruction or connection replacement immediately refuse reads and release owned collectors while preserving the target process, buffers and windows",
         output_schema = crate::server::debug::structured_output_schema(),
         annotations(title = "Debug: live session", read_only_hint = false)
     )]
