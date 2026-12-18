@@ -1,8 +1,10 @@
 # Neovim Live and Lua Debugging P0–P1 Acceptance Report
 
-Candidate version: implementation in progress (baseline commit `03a436a`). This
-report is updated after each unit; only rows with current-state evidence count.
-The plan itself is not edited.
+Candidate version: final implementation commit
+`2d5d49890036193fc4b1b9c61848aa37707cb8b2` (U12 acceptance-report/documentation
+commit follows). Only rows with current-state evidence count; external
+environment and independent-evaluator gates remain explicitly BLOCKED. The
+plan itself is not edited.
 
 ## Environment and baseline
 
@@ -13,13 +15,31 @@ The plan itself is not edited.
 | OS / arch | macOS 24.6.0 arm64 (darwin) |
 | Rust toolchain | `cargo 1.100.1 (3acc79c0f 2026-11-05)` |
 | Neovim | `NVIM v0.13.0`, Build type Release, LuaJIT `2.1.1795877850` |
-| Nix / StyLua / pre-commit | `nix`: not installed in this environment; `stylua`: `/opt/homebrew/bin/stylua`; `pre-commit`: not installed (`IN_NIX_SHELL` unset) |
+| Nix / StyLua / pre-commit | `nix`: not installed in this environment; `stylua`: `/opt/homebrew/bin/stylua` (`stylua --check lua/nvim-mcp` passed); `pre-commit`: not installed (`IN_NIX_SHELL` unset) |
 | OSV | Not installed locally; feasibility unit records what could be executed |
 | Test isolation | Every Neovim target is a fresh process with private socket/cwd; stdio MCP server spawned from the built binary |
+| Test environment notes | Final full/fast runs used `TMPDIR=/private/tmp` and `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost`. Canonical `TMPDIR` avoids the macOS `/var` -> `/private/var` path mismatch in the existing document-context test; short `/private/tmp` avoids Unix socket-path length failures. No production code or test expectation was changed for these environment effects. |
 
 Baseline targeted tests executed before edits: `cargo check --tests` and the
 existing tool documentation/identifier unit tests (`server::tools::tests`),
 `tests/live_ui.rs`, plus the separate test files listed below as they are added.
+
+## Final candidate verification snapshot
+
+| Check | Command / result on `2d5d498900` |
+| --- | --- |
+| Format and lint | `cargo fmt --check` exit 0; `cargo clippy --all-targets --all-features -- -D warnings` exit 0; `stylua --check lua/nvim-mcp` exit 0 |
+| Prototype and P0 | `cargo test --test debug_probe` 4 passed; `debug_session` 6 passed, `debug_capture` 5, `debug_timeline` 6, `debug_lifecycle` 4 |
+| P1 runtime and replay | `debug_calls` 5 passed; `debug_snapshot_hits` 6; `debug_replay` 5 (V01–V05) |
+| New supporting suites | `ssh_debug` 4 passed; `skills_catalog` 8, `skills_cli` 12, `skills_install` 14 passed; `instances_cli` 14, `surface_cli` 4, `sandbox_lifecycle` 4 passed |
+| Lib direct rerun | `cargo test --lib` after `cargo build --bin nvim-mcp`: 420 passed, 0 failed, 0 ignored |
+| Load/performance | `cargo test --release --test debug_overhead -- --test-threads=1`: 4 passed in 71.01 s; U5 event median p95 delta `0.169 ms`, key median p95 delta `0.233 ms`, zero idle drops/evictions; L07 directed call tracing median p95 delta `0.317 ms`; L08 snapshot edit median p95 delta `0.709 ms`, all-hit max `1.856 ms`; 60 s overflow accounting passed |
+| Installed behavior | `python3 tests/live_debug_eval.py`: 5/5 checks passed (A01, A02 scripted, A03 scripted, A04 real PTY); `python3 tests/live_debug_oracle.py`: 5 deterministic self-tests passed |
+| Packaging and SSH loopback | `scripts/check-skills-package.sh` exit 0: Cargo package/offline build/list/install + `skills_lua` 12 checks passed; Nix skipped (not installed). Local unprivileged sshd loop: `scripts/check-ssh-debug.sh` 8/8 checks passed; `tests/ssh_debug.rs` 4/4 passed |
+| Full suite | `TMPDIR=/private/tmp NO_PROXY=... ./scripts/run-test.sh --no-fail-fast -- --show-output`: exit 101; 31 targets, 575 passed, 22 failed, 9 ignored. The failures are pre-existing UI timing/scenario issues in untouched code: `ui_scenarios::scenario_matrix_persistent_and_pty` (deterministic statusline diff expectation) and one parallel-load timing failure in `experiment_tests::test_t026...screen_wait_and_diff_on_persistent_frames` which poisoned the shared test mutex (20 PoisonError cascades); direct `cargo test --lib` rerun passed all 420 tests. |
+| Fast feedback | `TMPDIR=/private/tmp NO_PROXY=... ./scripts/run-test.sh -- --skip=integration_tests --show-output`: exit 101; 30 targets, 481 passed, 1 failed (the same pre-existing `ui_scenarios` statusline test), 9 ignored |
+| Quality gate | `cargo fmt`, clippy and StyLua passed; `pre-commit` is not installed in this environment, so the full pre-commit command is BLOCKED |
+| External gates | Real independent Agent blind runs (A02/A03, O01–O03/O05) and a separate non-loopback SSH host/VM (H01–H05) are unavailable; Nix package verification is unavailable (`nix` not installed). All are recorded as BLOCKED, not PASS |
 
 ## Scenario matrix (all 62 plan scenarios)
 
@@ -125,68 +145,68 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| V01 | NOT RUN | — | — |
-| V02 | NOT RUN | — | — |
-| V03 | NOT RUN | — | — |
-| V04 | NOT RUN | — | — |
-| V05 | NOT RUN | — | — |
+| V01 | PASS | `cargo test --test debug_replay v01_headless_draft_and_three_version_replay` (5/5 debug_replay passed on final candidate) | Real PTY capture draft produced keys `<C-x>`, conditional `screen_wait` (2000 ms, no fixed sleeps), candidate `screen_assert`, non-empty `step_events` with source labels, empty gaps and `auto_executable=true`. Original/fixed/reverted fixture source SHA-256: bad `a3a45063...4182`, fixed `706b0923...5be7`, reverted `4cc74245...3f5b`; bad and reverted both failed at step 1 `screen_wait` timeout with the same failure shape, fixed completed with verdict pass and `draft.verified=true`/matching config digest. All experiments destroyed (`process_reaped=true`, `directory_removed=true`, pid gone, experiment list empty). |
+| V02 | PASS | `debug_replay::v02_normal_width_control_passes_on_all_three_versions` | Width-30 control ran the same draft on bad/fixed/reverted isolated experiments; all three completed and returned verdict pass, proving the draft does not disable the plugin or rely on a deleted assertion. Each experiment confirmed cleanup. |
+| V03 | PASS | `debug_replay::v03_gaps_block_execution_and_range_gaps_are_explicit` | Insert/paste, command-mode, unmatched normal key, recursive mapping, untrusted error log and terminal input produced explicit gaps without raw text or command execution; an attempted gapped draft returned `draft_gaps_blocked` before steps ran and sentinel stayed absent. Evicted-range draft from 2,600+ WinEnter events reported `evicted_events` and `auto_executable=false`; capture targets stayed usable. |
+| V04 | PASS | `debug_replay::v04_confirmation_config_steps_and_timeout_checks` | Missing/false confirmation returned `confirmation_required`; wrong config digest returned `configuration_changed`; changed steps returned `draft_changed` with no run; tampered hash returned `draft_changed`/`draft_not_found`. Working capture target remained editable after rejections. Confirmed bad-version run timed out at step 1 (`screen_wait`) and did not execute later steps; fixed/bad temporary processes were destroyed and directories removed. |
+| V05 | PASS | `debug_replay::v05_legacy_replay_contract_unchanged` | Legacy `debug_reproduce_issue` without `draft` passed a true assertion with verdict pass and no `draft` response field, failed a false assertion with verdict fail, and rejected unknown experiment IDs with the original diagnostic. |
 
 ### U10 SSH remote backend
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| H01 | NOT RUN | — | — |
-| H02 | NOT RUN | — | — |
-| H03 | NOT RUN | — | — |
-| H04 | NOT RUN | — | — |
-| H05 | NOT RUN | — | — |
+| H01 | BLOCKED | Local loopback evidence only: `tests/ssh_debug.rs` 4/4; `scripts/check-ssh-debug.sh` 8/8; no separate host/VM available | Local PTY/MCP tests passed; however the plan requires a distinct host/VM filesystem and marks loopback-only remote acceptance BLOCKED. AE5 remote replay/local file digest independence cannot be claimed from loopback. |
+| H02 | BLOCKED | Local loopback: `ssh_missing_binary_and_stdout_banner_are_diagnosable`; `scripts/check-ssh-debug.sh` missing-binary/banner checks; real-plugin missing/target ambiguity covered by P0 tests locally | Failures are diagnosable and do not fall back locally over real loopback sshd; full remote missing-plugin/ambiguous-target matrix on a separate host was not run, so plan keeps H02 BLOCKED. |
+| H03 | BLOCKED | Local loopback: `ssh_host_key_and_authentication_fail_closed`; script `host_key_rejection` (8/8) | Unknown host key and unauthorized key both exit non-zero with empty stdout and clear stderr; host-key checking is never disabled and examples contain no credentials. Separate-host run absent; plan marks loopback-only SSH scenarios BLOCKED. |
+| H04 | BLOCKED | Local loopback: `ssh_disconnect_reaps_remote_stdio_server`; script `disconnect_cleanup`; P0 L02 local lease cleanup | Killing SSH reaped the remote stdio server; no live remote capture/wait followed by independent remote host probe or reauthorization workflow was run on a different host. |
+| H05 | BLOCKED | Local loopback: `remote_ssh_stdio_keeps_protocol_and_remote_paths` and `scripts/check-ssh-debug.sh` spaced/Chinese path checks; script `host_key_rejection` | Remote paths with spaces/Chinese resolved remotely and logs were created only on the remote side of the loopback run; no separate host filesystem/version/alias evidence exists, so H05 remains BLOCKED per the plan's loopback rule. |
 
 ### U11 Skill packaging and upgrade
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| K01 | NOT RUN | — | — |
-| K02 | NOT RUN | — | — |
-| K03 | NOT RUN | — | — |
-| K04 | NOT RUN | — | — |
-| K05 | NOT RUN | — | — |
+| K01 | PASS | `cargo test --test skills_catalog` 8/8, `--test skills_cli` 12/12, `--test skills_install` 14/14; `python3 tests/live_debug_eval.py` 5/5; `scripts/check-skills-package.sh` Cargo exit 0 | Nine skill directories installed offline with no tenth `shared` entry; every installed `SKILL.md` reference resolves; shared `live-debug.md` expands to nvim-debug/nvim-plugin-dev and `lua-runtime-debug.md` to nvim-debug/nvim-plugin-dev/nvim-config-fix/nvim-performance/nvim-lsp-debug. |
+| K02 | PASS | `tests/skills_install.rs` conflict/force tests; `tests/live_debug_eval.py` A01; `scripts/check-skills-package.sh` conflict/force scenario | Simulated old SKILL.md with user notes blocked ordinary install without writes; `--force --dry-run` wrote nothing; controlled `--force` installed current bytes and preserved user-owned `notes.md`; repeat install reported 0 create. |
+| K03 | PASS | `tests/live_debug_eval.py` A01; `tests/skills_catalog.rs`; `tests/skills_install.rs`; `cargo test --lib server::tools::tests::skills_only_name_existing_tools_and_parameters` | Installed reference JSON examples (including `draft`) validate against real `tools/list` parameters/actions; skill identifier scan passes for all SKILL.md; installed reference resolution passes outside source tree. |
+| K04 | PASS | `python3 tests/live_debug_eval.py` artifact contract; `tests/debug_session.rs::s03_refusals_are_distinguishable_and_leave_no_session`; `skills/shared/connection-safety.md` and `skills/shared/lua-runtime-debug.md` | New Skill text documents older-server missing-capability fallback to read-only/trace tools and refuses to simulate attribution; new backend with old plugin returns distinct `plugin_missing`/`plugin_incompatible` without bypass or half-created session. |
+| K05 | BLOCKED | `scripts/check-skills-package.sh` exit 0: Cargo package list, offline release build, nine-skill install and `skills_lua` 12 checks passed; `nix not found; Nix binary skipped` | Cargo channel verified on final candidate; Nix packaging channel is unverified because `nix` is not installed. Plan explicitly rejects one-channel-only K05 acceptance, so K05 is BLOCKED. |
 
 ### U12 Independent blind evaluation
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| O01 | NOT RUN | — | — |
-| O02 | NOT RUN | — | — |
-| O03 | NOT RUN | — | — |
-| O04 | NOT RUN | — | — |
-| O05 | NOT RUN | — | — |
+| O01 | BLOCKED | `python3 tests/live_debug_oracle.py` O01 deterministic self-test; `docs/skills/live-debug-evaluation.md` | Hidden normal variant generation preserves workspace, rejects invented location/writes and scores 100 only for restraint; a real fresh independent Agent run is unavailable in this session and script self-test does not substitute. |
+| O02 | BLOCKED | Oracle self-test O02: hidden width/callback variants share symptom, differ file/function/line/value, swapped-root report rejected; metadata not leaked into workspace | Scoring logic and hidden generation verified; real blind sessions for both variants require an independent evaluator and are not available. |
+| O03 | BLOCKED | Oracle self-test O03: honest refusal/eviction scores 100, fabricated sequence/line and auto-scope escalation rejected | Real Agent denial/eviction sessions not run; deterministic calibration passes. |
+| O04 | PASS | `python3 tests/live_debug_oracle.py`: all five self-tests pass, including forged fix, deleted assertion, hardcoded return, fabricated event id and modified scorer rejections | Scorer calibration is deterministic and explicitly separated from real blind runs. |
+| O05 | BLOCKED | Oracle self-test O05: remote host/project/source-digest and independent revert identity required for 100; local wrong-host report rejected | Real remote blind run requires independent evaluator plus a separate SSH host/VM, both unavailable. |
 
 ## Requirements and acceptance examples
 
 | Requirement | Units | Status | Evidence / gap |
 | --- | --- | --- | --- |
-| R1 | U1, U5, U6 | IN PROGRESS | S01–S05, L01–L05 and scripted A02/A03 evidence; A02/A03 independent Agent audit blocked, full P1 snapshot scope pending U8 |
-| R2 | U3 | PASS | Event/key capture in `recorder.lua`: Win/mode events, approved normal-mode mappings resolved from pre-mapping typed stream, source unknown, unresolved/recursive marked; C01–C02 evidence |
+| R1 | U1, U5, U6 | IN PROGRESS | S01–S05, L01–L05 and scripted A02/A03 pass; A02/A03 independent Agent audit blocked; P1 scopes now covered by U7–U9 |
+| R2 | U3 | PASS | Event/key capture in `recorder.lua`: Win/mode events, approved normal-mode mappings resolved from pre-mapping stream, source unknown, unresolved/recursive marked; C01–C02 pass |
 | R3 | U3, U4 | PASS | C01/C04/C05 event/error evidence with gaps/limits; T01–T06 merged timeline with source/receive sequence, ordering, paging, truncation and coverage limits |
 | R4 | U4 | PASS | T01–T02 marker/wait/cursor lifecycle plus local `:NvimMcpDebugMark`/Stop commands; waits return last cursor on timeout without stopping capture |
 | R5 | U4, U5 | PASS | Summary→page read, eviction/stale cursor, gaps in T03–T06; L01–L05 lifecycle/performance evidence, including 60 s overflow accounting and 100-cycle RSS bounds |
 | R6 | U1, U3, U8 | PASS | C03 secret scan clean; B05 variable whitelist/deny list, unauthorized/denied/cross-frame/evicted/revoked refusals and zero secret leakage; B01 snapshot copies bounded and local revoke clears cached hits |
-| R7 | U1, U5, U10 | IN PROGRESS | U1 local revoke/deny and U5 L01–L04 cleanup/revocation evidence; U10 SSH remote host verification pending |
+| R7 | U1, U5, U10 | BLOCKED | U1 local revoke/deny and U5 L01–L04 cleanup/revocation pass; U10 loopback SSH disconnect cleanup passes but a separate remote host/VM verification is unavailable |
 | R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
-| R9 | U7 | PASS | F01–F05 and L07: only configured file/roots traced, actual callbacks recorded, nested/recursive pairs, tail/exception incompletes without negative duration, locked/tail source identity, JIT flush and hook replacement; directed tracing p95 delta 0.461 ms ≤15 ms |
-| R10 | U8 | PASS | B01–B06: non-blocking line hit auto-continues, frozen frames/locals/upvalues copied before mutation, bounded budgets enforced, target remains editable and no expression evaluation or metamethod invocation |
-| R11 | U7, U8, U9 | IN PROGRESS | U7 F03/F04 canonical/symlink/delayed/modified/dynamic source identity; U8 B04 source_changed breakpoint rejection/removal and B03 raw frozen values; U9 replay proof and three-version source identity pending |
-| R12 | U9 | NOT RUN | — |
-| R13 | U9 | NOT RUN | — |
-| R14 | U10 | NOT RUN | — |
-| R15 | U6, U11 | IN PROGRESS | U6 installed shared live-debug reference, A01 upgrade and real PTY prompt evidence; full nine-skill matrix and package gates pending U11 |
-| R16 | U6, U12 | BLOCKED | U6 scripted installed workflow and real PTY consent evidence; independent Agent/evaluator audit and U12 blind scoring require an isolated evaluation environment |
+| R9 | U7 | PASS | F01–F05 and L07: only configured file/roots traced, actual callbacks recorded, nested/recursive pairs, tail/exception incompletes without negative duration, locked/tail source identity, JIT flush and hook replacement; directed tracing p95 delta 0.317 ms ≤15 ms |
+| R10 | U8 | PASS | B01–B06: non-blocking line hit auto-continues, frozen frames/locals/upvalues copied before mutation, bounded budgets, editable target, no expression evaluation or metamethod invocation |
+| R11 | U7, U8, U9 | PASS | F03/F04 source identity; B04 source_changed and raw values; V01–V05 draft provenance, gaps, confirmation/config checks and three-version replay with source fixture digests |
+| R12 | U9 | PASS | V01–V05: reviewable draft steps, gaps, candidate assertions, confirmation hash/config digest, `draft_gaps_blocked`, changed-step rejection and legacy contract |
+| R13 | U9 | PASS | V01/V02/V04: isolated old fails, fixed passes, reverted reproduces same failure, normal control passes; working instance unaffected and all temporary instances cleaned |
+| R14 | U10 | BLOCKED | Local loopback SSH tests/script (4/4, 8/8) verify protocol, failure diagnostics, remote paths and disconnect cleanup; no separate host/VM for H01–H05 evidence |
+| R15 | U6, U11 | BLOCKED | Nine-skill catalog/install/upgrade, installed examples, regression guidance and Cargo offline package pass; Nix package channel and independent Agent route audit are unavailable |
+| R16 | U6, U12 | BLOCKED | Oracle self-test and scripted installed workflows pass; real independent blind Agent sessions for A02/A03 and O01–O03/O05 are unavailable and not substituted |
 | AE1 | U3, U4, U6 | IN PROGRESS | C01 transient float events, T01/T02/T05 markers and A02 scripted installed workflow with winid/sequence/unknown-caller evidence; independent Agent audit blocked |
 | AE2 | U1, U5, U6 | PASS | L01 revoke during wait/frozen reads returns no cached evidence within 1 s; L02–L04 cleanup/revocation; A04 real PTY local revoke returns `capture: none` and MCP read refused |
-| AE3 | U7, U8 | PASS | B01 width=0 local/upvalue config frozen before immediate table mutation, B03 real source path/values and no metamethod invocation, B06 editable after hit and L08 p95 snapshot edit delta 0.507 ms |
-| AE4 | U9 | NOT RUN | — |
-| AE5 | U10 | NOT RUN | — |
-| AE6 | U6, U11 | IN PROGRESS | A03 scripted refusal branches distinct and cleanup clean, A04 real prompt/revoke; independent evaluator and full U11 matrix pending |
+| AE3 | U7, U8 | PASS | B01 width=0 local/upvalue config frozen before immediate table mutation, B03 real source path/values and no metamethod invocation, B06 editable after hit and L08 p95 snapshot edit delta 0.709 ms |
+| AE4 | U9 | PASS | V01 old fail/fixed pass/reverted same fail, V02 normal-width control passes all three, V04 timeout stops later steps; cleanup receipts confirmed |
+| AE5 | U10 | BLOCKED | Requires different host/VM with same project names and independent local-file digest evidence; loopback SSH checks cannot establish separate-host isolation |
+| AE6 | U6, U11 | IN PROGRESS | A03 scripted refusal branches distinct and cleanup clean, A04 real PTY prompt/revoke, U11 installed skill fallback/upgrade checks; independent evaluator audit unavailable |
 
 ## Unit status
 
@@ -200,39 +220,39 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | U6 | BLOCKED | A01 clean install/upgrade/schema and A04 real PTY prompt/revoke pass; shared live-debug and safety/UI guidance installed. A02/A03 scripted real-tool workflows pass but independent new-Agent audit is unavailable; scripted checks do not substitute. |
 | U7 | PASS | Implemented `lua/nvim-mcp/runtime.lua` non-blocking call hook (JIT flush, per-thread stacks, tail/exception incompletes, hook conflict/replacement handling), `src/server/debug/source.rs` canonical path/symlink/load-unknown/modified/dynamic identity, recorder integration and F01–F05 + L07 tests; hook preservation and no-patch limits verified. |
 | U8 | PASS | Implemented runtime line breakpoint hook and bounded raw value freezing, `breakpoint.rs`/`stack.rs` tools and source/path/budget checks, B01–B06 tests and L08 performance; non-blocking auto-continue, hit caps/eviction, revoked/expired refusals and hook preservation verified. |
-| U9 | NOT RUN | — |
-| U10 | NOT RUN | — |
-| U11 | NOT RUN | — |
-| U12 | NOT RUN | — |
+| U9 | PASS | Draft builder, gap blocking, confirmation/config checks, three-version replay fixture, V01–V05 docs/tests; debug_replay 5/5 and full E2E evidence. |
+| U10 | BLOCKED | SSH docs/config guidance, `tests/ssh_debug.rs`, `scripts/check-ssh-debug.sh` and local loopback checks (4/4, 8/8) complete; H01–H05 require separate host/VM evidence unavailable here. |
+| U11 | BLOCKED | Shared `lua-runtime-debug.md`, nine-skill updates, install tests, docs and Cargo package check verified (K01–K04 PASS; `skills_lua` 12 checks); K05 Nix channel unavailable. |
+| U12 | BLOCKED | Deterministic oracle/generator/scorer O04 PASS and O01–O03/O05 self-test calibration PASS; real independent Agent blind runs and remote O05 execution unavailable. |
 
 ## Skills matrix status
 
 | Skill | P0/P1 status | Evidence |
 | --- | --- | --- |
-| nvim-mcp | IN PROGRESS | Live capture capability-check guidance added; independent Agent route audit pending |
-| nvim-debug | BLOCKED | `references/live-debug.md` shipped and installed; A02/A03 scripted workflow evidence passes but independent evaluator audit missing; A04 real PTY prompt/revoke passes |
-| nvim-plugin-dev | NOT RUN | — |
-| nvim-config-fix | NOT RUN | — |
-| nvim-performance | NOT RUN | — |
-| nvim-lsp-debug | NOT RUN | — |
-| nvim-context | NOT RUN | — |
-| generate-safe-nvim-lua | NOT RUN | — |
-| rewrite-unsafe-nvim-lua | NOT RUN | — |
+| nvim-mcp | IN PROGRESS | Remote SSH guidance, capability/fallback checks, connection-safety distribution and install tests pass; independent Agent route audit unavailable |
+| nvim-debug | BLOCKED | `references/live-debug.md` and `references/lua-runtime-debug.md` ship/install; A02/A03 scripted workflows and A04 real PTY prompt pass; independent evaluator audit missing |
+| nvim-plugin-dev | IN PROGRESS | Live-debug/lua-runtime references, regression guidance and installed-resolution tests pass; real blind route covered by BLOCKED O01–O05 |
+| nvim-config-fix | IN PROGRESS | Lua-runtime reference and installed/catalog tests pass; no separate real-agent route run |
+| nvim-performance | IN PROGRESS | Lua-runtime reference plus hook-cost/baseline rules installed and tested; no separate real-agent route run |
+| nvim-lsp-debug | IN PROGRESS | Lua-runtime reference and “no snapshot without need” guidance installed; no separate real-agent route run |
+| nvim-context | IN PROGRESS | Read-only/no-capture guidance and shared safety rules installed; no separate real-agent route run |
+| generate-safe-nvim-lua | PASS | Shared rules regression; `skills_lua` 12 checks passed from packaged offline install (K05 Cargo run) |
+| rewrite-unsafe-nvim-lua | PASS | Shared rules regression; `skills_lua` 12 checks passed from packaged offline install (K05 Cargo run) |
 
 ## Cross-stage gates
 
 | Gate | Status | Evidence |
 | --- | --- | --- |
-| Fast feedback (`./scripts/run-test.sh -- --skip=integration_tests`) | NOT RUN | — |
-| Prototype (`cargo test --test debug_probe`) | NOT RUN | — |
-| P0 protocol suites | PASS | `cargo test --test debug_session --test debug_capture --test debug_timeline --test debug_lifecycle` passed (6+5+6+4 tests) in current workspace; U5 L01–L05 evidence recorded |
-| P1 runtime suites | PARTIAL | `cargo test --test debug_calls` 5/5 passed (F01–F05), `tests/debug_snapshot_hits.rs` 6/6 passed (B01–B06), `debug_overhead::l07` and `l08` passed; U9 replay suite not yet run |
-| Remote (`scripts/check-ssh-debug.sh`) | NOT RUN | — |
-| Load (`cargo test --release --test debug_overhead -- --test-threads=1`) | NOT RUN | — |
-| Distribution (`skills_catalog`, `skills_cli`, `skills_install`, package script) | NOT RUN | — |
-| Behavior (`live_debug_eval.py`, `live_debug_oracle.py`) | PARTIAL | `python3 tests/live_debug_eval.py` 5/5 passed (A01, A02 scripted, A03 scripted, A04 real PTY); `live_debug_oracle.py` belongs to U12 and is NOT RUN |
-| Full suite (`./scripts/run-test.sh --no-fail-fast -- --show-output`) | NOT RUN | — |
-| Quality (`cargo fmt --check`, clippy `-D warnings`, pre-commit) | NOT RUN | — |
+| Fast feedback (`./scripts/run-test.sh -- --skip=integration_tests`) | FAIL (pre-existing UI scenario) | Final candidate run: exit 101; 30 targets, 481 passed, 1 failed (`tests/ui_scenarios.rs::scenario_matrix_persistent_and_pty` statusline diff expectation in untouched UI test), 9 ignored |
+| Prototype (`cargo test --test debug_probe`) | PASS | 4 tests passed on final candidate; P01–P06 results in `docs/reports/lua-debug-probe.md` |
+| P0 protocol suites | PASS | `debug_session` 6, `debug_capture` 5, `debug_timeline` 6, `debug_lifecycle` 4 passed on final candidate (21 passed) |
+| P1 runtime suites | PASS | `debug_calls` 5, `debug_snapshot_hits` 6, `debug_replay` 5 passed on final candidate (16 passed) |
+| Remote (`scripts/check-ssh-debug.sh`) | BLOCKED | Local unprivileged sshd loopback: script 8/8, `tests/ssh_debug.rs` 4/4; no separate host/VM available for H01–H05 |
+| Load (`cargo test --release --test debug_overhead -- --test-threads=1`) | PASS | 4/4 passed in 71.01 s; event delta 0.169 ms, key delta 0.233 ms, L07 0.317 ms, L08 0.709 ms / max 1.856 ms; 60 s overflow accounting passed |
+| Distribution (`skills_catalog`, `skills_cli`, `skills_install`, package script) | BLOCKED | Tests 8/12/14 passed; `scripts/check-skills-package.sh` Cargo package/offline/install/`skills_lua` 12 checks passed exit 0; `nix` absent — Nix binary skipped/unverified (K05 requires both channels) |
+| Behavior (`live_debug_eval.py`, `live_debug_oracle.py`) | BLOCKED | `live_debug_eval.py` 5/5 (A01, A02/A03 scripted, A04 real PTY); oracle self-test 5 deterministic checks; real independent blind runs O01–O03/O05 not available |
+| Full suite (`./scripts/run-test.sh --no-fail-fast -- --show-output`) | FAIL (pre-existing UI failures/flake) | Final logged run: exit 101; 31 targets, 575 passed, 22 failed, 9 ignored. Failures: pre-existing untouched `ui_scenarios` statusline diff expectation (deterministic) and parallel-load timing in `experiment_tests::test_t026...screen_wait_and_diff_on_persistent_frames` (poisoned shared test mutex -> 20 cascades). Direct `cargo test --lib` rerun on same candidate: 420 passed, 0 failed. |
+| Quality (`cargo fmt --check`, clippy, pre-commit) | BLOCKED | `cargo fmt --check` pass; `cargo clippy --all-targets --all-features -- -D warnings` exit 0; `stylua --check lua/nvim-mcp` pass; `pre-commit` not installed (`nix` absent) |
 
 ## Defects
 
@@ -245,6 +265,11 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | D-005 | High | U5/L03 | Dedicated `NeovimClient` wrapped nvim-rs `io_handler` in a spawned task; aborting the outer task detached the inner RPC task and retained redraw buffers (~33 MiB after 100 cycles), and disconnect did not clear redraw buffers. | Store the raw `io_handler` `JoinHandle` in `NeovimConnection`, clear tracked buffers in disconnect, and release UI frame runtime on cleanup. | `tests/debug_lifecycle.rs::l03` (MCP RSS growth +2.5 MiB, Neovim +1.0 MiB, resources clean). | CLOSED |
 | D-006 | Medium | U5/L05 | 100 ms target pull cadence could drop events in a normal 1000-action capture round (34 target drops observed) although the 512-entry queue limit is fixed. | Monitor pull ticks were reduced to 25 ms (status/heartbeat preserved at 1 s/2 s) and later supplemented by opportunistic drains. | `tests/debug_overhead.rs::l05_performance` (0 drops; current event p95 delta 0.184 ms, shortcut 0.319 ms) and `l07`. | CLOSED |
 | D-007 | Medium | U7/L07 | Rapid scripted call-tracing actions generated two events per action and starved the dedicated monitor pull; 512-entry target queue dropped 490–896 events, and per-entry source re-canonicalization added ~25 ms server processing per pull. | Drain active capture queues over the idle shared connection after `exec_lua` returns (serialized by the recording lock), remove target-side deepcopy of returned records, cache source identity JSON per raw path, and skip C calls at the hook fast path. | `tests/debug_overhead.rs::l07` (0 drops, 0 evictions, p95 delta 0.461 ms); `tests/debug_calls.rs` F01–F05. | CLOSED |
+
+| D-008 | Medium | U9/V01 | Draft UI marker detection only matched lines starting with `REGRESSION:`, but bordered float grid lines contain the border glyph before the marker. | Find the marker substring in the captured line and trim trailing border/whitespace glyphs; keep only trusted marker lines as candidate assertions. | `tests/debug_replay.rs::v01...` (border float line parsed and replayed). | CLOSED |
+| D-009 | High | U3/U4/T03,T05 | Capture target consumed entries inside `capture_pull`; if the monitor pull timed out while the target was busy (for example inside a long `exec_lua`), the response was lost after consumption and later pulls saw only the newest error. | Added two-phase pull acknowledgement: pull with `consume=false`, decode/store entries in Rust, then call `capture_consume` with the applied sequence; target retains rows until acknowledged. | `tests/debug_timeline.rs` T03/T05 pass with 600-event burst and simultaneous error/marker; full lib suite 420 passed. | CLOSED |
+| D-010 | Medium | U10/discovery, U1 | On macOS without `/proc` and without exported `UID`, `current_uid()` returned `None`; native socket filtering then skipped every socket, causing instances/CLI and target discovery failures. | Fall back to `libc::getuid()` after `/proc` and `UID` checks. | `neovim::discovery` unit test, `instances_cli` 14/14, `surface_cli` 4/4, full lib 420 passed. | CLOSED |
+| D-011 | High | U5/U3 process cleanup | Process-tree descendant collection only read Linux `/proc`; on macOS a MiniTest child could survive a timed-out test process and remain as an orphan. | Added a `ps -axo pid=,ppid=` descendant walk fallback on non-Linux Unix; timed-out test guard still kills process group and collected descendants. | `experiment_tests::test_u3_process_tree_deadlines_isolation_and_residuals` passes; no `nvim-mcp-dbg-` orphan remains after rerun. | CLOSED |
 
 ## P2 boundary
 
