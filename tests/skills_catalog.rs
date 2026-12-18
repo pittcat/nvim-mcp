@@ -131,6 +131,8 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                             .is_file()
                     } else if relative == "references/live-debug.md" {
                         source_root().join("shared").join("live-debug.md").is_file()
+                    } else if relative == "references/lua-runtime-debug.md" {
+                        source_root().join("shared").join("lua-runtime-debug.md").is_file()
                     } else {
                         skill_dir.join(relative).is_file()
                     };
@@ -151,12 +153,18 @@ fn plugin_dev_skill_ships_references_and_templates() {
         "references/ui-testing.md",
         "references/mini-test.md",
         "references/regression.md",
+        "references/live-debug.md",
+        "references/lua-runtime-debug.md",
         "templates/minimal_init.lua",
         "templates/test_plugin.lua",
         "templates/test_ui.lua",
     ] {
         let path = if relative == "references/connection-safety.md" {
             source_root().join("shared").join("connection-safety.md")
+        } else if relative == "references/live-debug.md" {
+            source_root().join("shared").join("live-debug.md")
+        } else if relative == "references/lua-runtime-debug.md" {
+            source_root().join("shared").join("lua-runtime-debug.md")
         } else {
             plugin_dev.join(relative)
         };
@@ -209,7 +217,7 @@ fn ui_automation_reference_is_distributed_to_the_four_role_skills() {
 }
 
 #[test]
-fn live_debug_reference_is_distributed_to_nvim_debug_only_in_p0() {
+fn live_debug_and_lua_runtime_references_are_distributed_for_p1() {
     let shared = fs::read_to_string(source_root().join("shared").join("live-debug.md")).unwrap();
     for needle in [
         "debug_session",
@@ -220,21 +228,60 @@ fn live_debug_reference_is_distributed_to_nvim_debug_only_in_p0() {
         "NvimMcpDebugRevoke",
         "pending",
         "confirmed",
+        "debug_breakpoint",
+        "debug_stack",
+        "draft_hash",
+        "draft_gaps_blocked",
+        "hook_replaced",
+        "jit.flush",
     ] {
         assert!(shared.contains(needle), "live-debug lacks {needle}");
     }
-    let nvim_debug = fs::read_to_string(source_root().join("nvim-debug").join("SKILL.md")).unwrap();
-    assert!(nvim_debug.contains("references/live-debug.md"));
+    let runtime =
+        fs::read_to_string(source_root().join("shared").join("lua-runtime-debug.md")).unwrap();
+    for needle in [
+        "debug_breakpoint",
+        "debug_stack",
+        "hit_id",
+        "source_changed",
+        "hook_conflict",
+        "hook_replaced",
+        "jit.flush",
+        "denied_variable",
+        "unauthorized_variable",
+        "hit_evicted",
+        "draft_gaps_blocked",
+        "confirmation_required",
+        "plugin_incompatible",
+        "older server",
+        "Interactive DAP pause",
+    ] {
+        assert!(runtime.contains(needle), "lua-runtime-debug lacks {needle}");
+    }
+    let live_skills = ["nvim-debug", "nvim-plugin-dev"];
+    let runtime_skills = [
+        "nvim-debug",
+        "nvim-plugin-dev",
+        "nvim-config-fix",
+        "nvim-performance",
+        "nvim-lsp-debug",
+    ];
     for name in source_skill_names() {
-        if name == "nvim-debug" {
-            continue;
-        }
         let contents = fs::read_to_string(source_root().join(&name).join("SKILL.md")).unwrap();
-        assert!(
-            !contents.contains("references/live-debug.md"),
-            "{name} should not carry live-debug before plugin-dev regression wiring"
+        assert_eq!(
+            contents.contains("references/live-debug.md"),
+            live_skills.contains(&name.as_str()),
+            "{name} live-debug distribution"
+        );
+        assert_eq!(
+            contents.contains("references/lua-runtime-debug.md"),
+            runtime_skills.contains(&name.as_str()),
+            "{name} lua-runtime-debug distribution"
         );
     }
+    let nvim_debug = fs::read_to_string(source_root().join("nvim-debug").join("SKILL.md")).unwrap();
+    assert!(nvim_debug.contains("references/live-debug.md"));
+    assert!(nvim_debug.contains("references/lua-runtime-debug.md"));
 }
 
 #[test]
@@ -252,6 +299,9 @@ fn shared_safety_defines_old_server_fallbacks() {
         "Live capture consent",
         "debug_session",
         "fabricate an event sequence",
+        "Remote hosts over SSH",
+        "StrictHostKeyChecking=yes",
+        "remote host",
     ] {
         assert!(contents.contains(needle), "shared safety lacks: {needle}");
     }

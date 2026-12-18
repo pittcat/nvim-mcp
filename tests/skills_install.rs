@@ -97,10 +97,24 @@ fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
             source_root().join("shared").join("connection-safety.md"),
         ));
     }
-    if skill == "nvim-debug" {
+    if ["nvim-debug", "nvim-plugin-dev"].contains(&skill) {
         files.push((
             PathBuf::from("references/live-debug.md"),
             source_root().join("shared").join("live-debug.md"),
+        ));
+    }
+    if [
+        "nvim-debug",
+        "nvim-plugin-dev",
+        "nvim-config-fix",
+        "nvim-performance",
+        "nvim-lsp-debug",
+    ]
+    .contains(&skill)
+    {
+        files.push((
+            PathBuf::from("references/lua-runtime-debug.md"),
+            source_root().join("shared").join("lua-runtime-debug.md"),
         ));
     }
     if [
@@ -165,12 +179,21 @@ fn full_install_is_byte_identical_in_a_directory_with_spaces_and_chinese() {
             .join("live-debug.md")
             .is_file()
     );
+    assert!(
+        target
+            .join("nvim-debug")
+            .join("references")
+            .join("lua-runtime-debug.md")
+            .is_file()
+    );
     for relative in [
         "references/connection-safety.md",
         "references/exploration.md",
         "references/ui-testing.md",
         "references/mini-test.md",
         "references/regression.md",
+        "references/live-debug.md",
+        "references/lua-runtime-debug.md",
         "templates/minimal_init.lua",
         "templates/test_plugin.lua",
         "templates/test_ui.lua",
@@ -603,14 +626,39 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
         );
         if skill == "nvim-debug" {
             assert!(skill_dir.join("references").join("symptoms.md").is_file());
-            assert!(skill_dir.join("references").join("live-debug.md").is_file());
-            assert!(skill_md.contains("references/live-debug.md"));
-        } else {
-            assert!(
-                !skill_dir.join("references").join("live-debug.md").exists(),
-                "{skill} should not install live-debug before U11"
-            );
         }
+        let has_live_debug = ["nvim-debug", "nvim-plugin-dev"].contains(&skill);
+        assert_eq!(
+            skill_dir.join("references").join("live-debug.md").is_file(),
+            has_live_debug,
+            "{skill} live-debug installation"
+        );
+        assert_eq!(
+            skill_md.contains("references/live-debug.md"),
+            has_live_debug,
+            "{skill} live-debug reference"
+        );
+        let has_lua_runtime = [
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-config-fix",
+            "nvim-performance",
+            "nvim-lsp-debug",
+        ]
+        .contains(&skill);
+        assert_eq!(
+            skill_dir
+                .join("references")
+                .join("lua-runtime-debug.md")
+                .is_file(),
+            has_lua_runtime,
+            "{skill} lua-runtime-debug installation"
+        );
+        assert_eq!(
+            skill_md.contains("references/lua-runtime-debug.md"),
+            has_lua_runtime,
+            "{skill} lua-runtime-debug reference"
+        );
         let ui_automation = skill_dir.join("references").join("ui-automation.md");
         if [
             "nvim-mcp",

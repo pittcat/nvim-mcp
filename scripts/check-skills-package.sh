@@ -12,6 +12,7 @@ say() { printf '%s\n' "$*"; }
 expected=(
   "skills/shared/connection-safety.md"
   "skills/shared/live-debug.md"
+  "skills/shared/lua-runtime-debug.md"
   "skills/nvim-mcp/SKILL.md"
   "skills/nvim-context/SKILL.md"
   "skills/nvim-debug/SKILL.md"
@@ -98,6 +99,12 @@ check_binary() {
     done
     test -s "$run_dir/skills/nvim-debug/references/symptoms.md"
     test -s "$run_dir/skills/nvim-debug/references/live-debug.md"
+    test -s "$run_dir/skills/nvim-debug/references/lua-runtime-debug.md"
+    test -s "$run_dir/skills/nvim-plugin-dev/references/live-debug.md"
+    test -s "$run_dir/skills/nvim-plugin-dev/references/lua-runtime-debug.md"
+    test -s "$run_dir/skills/nvim-config-fix/references/lua-runtime-debug.md"
+    test -s "$run_dir/skills/nvim-performance/references/lua-runtime-debug.md"
+    test -s "$run_dir/skills/nvim-lsp-debug/references/lua-runtime-debug.md"
     test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
     for rel in \
       nvim-plugin-dev/references/exploration.md \

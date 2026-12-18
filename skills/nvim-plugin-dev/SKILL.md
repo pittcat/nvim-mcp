@@ -12,7 +12,9 @@ current user's permissions, so process isolation is not permission isolation.
 Read `references/connection-safety.md` first, especially the trusted
 configuration rule. For open-ended discovery and anomaly minimization read
 `references/exploration.md`; for screen/floating-window assertions read
-`references/ui-testing.md`.
+`references/ui-testing.md`; for transient live captures and runtime call or
+breakpoint evidence read `references/live-debug.md` and
+`references/lua-runtime-debug.md`.
 
 ## User instance and sandbox
 
@@ -190,6 +192,23 @@ templates under `templates/` on demand without overwriting existing files. It
 must fail on the old version for the original reason and pass on the fixed
 version in a fresh process, and the full existing suite must show no new
 failures.
+
+## From live evidence to a regression
+
+Use `debug_session` only after reading the live-debug references. A transient
+fault captured with `events`, `keys`, `ui` and optional `errors` can be turned
+into a reviewable draft with `action: "draft"`. Check `steps`, `step_events`,
+`candidate_assertions` and `gaps`: gaps such as evicted records, raw input,
+unmatched/recursive mappings or error-log commands block execution
+(`draft_gaps_blocked`). Execute a gap-free draft with `debug_reproduce_issue`
+by passing the exact draft steps and a `draft` confirmation object
+(`session_id`, `draft_hash`, `config_digest` equal to the experiment plan's
+current `trust_digest`, `confirm: true`). Confirmation/config/hash failures
+happen before any step runs. Prove the original failure, fixed pass and
+reverted failure; keep a normal-width or normal-input control passing on all
+three versions, then destroy every experiment and report cleanup. For runtime
+call/breakpoint evidence, keep only authorized files/variables, respect
+`hook_conflict`/`source_changed` and verify the actual loaded source identity.
 
 ## Failure branches
 

@@ -64,6 +64,32 @@ Example batch interaction (see each skill's `references/ui-automation.md`):
 }
 ```
 
+## Live capture and Lua runtime debugging
+
+- `debug_session` records consent-gated, bounded live evidence from one
+  working Neovim instance: events, error messages, approved normal-mode
+  shortcut actions, local/Agent markers and, when explicitly requested, UI
+  frames. The target confirms the listed scopes through the local plugin
+  prompt; one capture owner is enforced, stop/revoke/expiry/disconnect release
+  the target and produce auditable cleanup.
+- P1 adds scoped Lua runtime evidence when the server and target plugin
+  advertise it: call tracing for authorized files/roots with actual source
+  identity, hook-conflict/replacement and JIT-flush reporting; non-blocking
+  line breakpoint snapshots with frozen local/upvalue copies, bounded hits
+  and no editor pause.
+- `debug_session` `action: "draft"` turns reviewable captured evidence into
+  bounded replay steps and explicit gaps. `debug_reproduce_issue` executes a
+  confirmed draft only in an isolated experiment after checking the draft hash
+  and current plan trust digest; gaps, changed steps, config drift and missing
+  confirmation are refused before execution. The same draft can prove old
+  failure, fixed pass and reverted failure with a passing normal control.
+- Remote hosts use a preconfigured fixed SSH stdio launch command: the MCP
+  server and every path/sandbox run on the remote host, host-key checking is
+  never disabled, and failures never fall back to a local instance.
+- Nine bundled Skills document the live-capture, runtime-debug and remote
+  workflows; install them offline with `nvim-mcp skills install --dir ...`.
+  Explicit interactive DAP pause/multi-language debugging remain P2 scope.
+
 ## Features
 
 - **Multi-Connection Support**: Manage multiple concurrent Neovim instances

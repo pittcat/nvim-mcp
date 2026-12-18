@@ -27,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
 LIVE_DEBUG = SKILLS / "shared" / "live-debug.md"
+LUA_RUNTIME_DEBUG = SKILLS / "shared" / "lua-runtime-debug.md"
 NVIM_DEBUG = SKILLS / "nvim-debug" / "SKILL.md"
 
 checks: list[tuple[str, object]] = []
@@ -325,17 +326,59 @@ def check_artifacts() -> None:
         "unknown",
         "never set or simulate",
         "exec_lua",
+        "debug_breakpoint",
+        "debug_stack",
+        "draft_hash",
+        "draft_gaps_blocked",
+        "hook_replaced",
+        "jit.flush",
     ):
         require(needle.lower() in shared.lower(), f"live-debug.md lacks {needle}")
+    require(LUA_RUNTIME_DEBUG.is_file(), "skills/shared/lua-runtime-debug.md is missing")
+    runtime = LUA_RUNTIME_DEBUG.read_text(encoding="utf-8")
+    for needle in (
+        "debug_breakpoint",
+        "debug_stack",
+        "hit_id",
+        "source_changed",
+        "hook_conflict",
+        "hook_replaced",
+        "jit.flush",
+        "denied_variable",
+        "unauthorized_variable",
+        "hit_evicted",
+        "draft_gaps_blocked",
+        "confirmation_required",
+        "plugin_incompatible",
+        "older server",
+    ):
+        require(needle.lower() in runtime.lower(), f"lua-runtime-debug.md lacks {needle}")
     nvim_debug = NVIM_DEBUG.read_text(encoding="utf-8")
     require("references/live-debug.md" in nvim_debug, "nvim-debug does not reference live-debug")
+    require(
+        "references/lua-runtime-debug.md" in nvim_debug,
+        "nvim-debug does not reference lua-runtime-debug",
+    )
+    plugin_dev = (SKILLS / "nvim-plugin-dev" / "SKILL.md").read_text(encoding="utf-8")
+    for reference in ("references/live-debug.md", "references/lua-runtime-debug.md"):
+        require(reference in plugin_dev, f"nvim-plugin-dev lacks {reference}")
+    nvim_mcp = (SKILLS / "nvim-mcp" / "SKILL.md").read_text(encoding="utf-8")
+    require(
+        "when it is missing, report that live capture is unavailable"
+        in nvim_mcp,
+        "nvim-mcp skill lacks old-backend capability fallback",
+    )
+    require(
+        "Remote and runtime capability checks" in nvim_mcp,
+        "nvim-mcp skill lacks remote/capability guidance",
+    )
     safety = (SKILLS / "shared" / "connection-safety.md").read_text(encoding="utf-8")
     require("Live capture consent" in safety, "connection-safety lacks live capture consent")
+    require("Remote hosts over SSH" in safety, "connection-safety lacks remote SSH rules")
     ui = (SKILLS / "shared" / "ui-automation.md").read_text(encoding="utf-8")
     require("Live capture UI scope" in ui, "ui-automation lacks live capture scope")
-    # P0 guidance must not promise P1 capabilities.
-    for forbidden in ("debug_breakpoint", "debug_stack", "automatic pause"):
-        require(forbidden not in shared, f"P0 live-debug promises {forbidden}")
+    # P1 guidance still must not promise an interactive DAP pause.
+    require("automatic pause" not in shared, "live-debug promises automatic pause")
 
 
 @check("A01 clean install, old-version upgrade and installed schema examples")
@@ -365,6 +408,15 @@ def check_install_upgrade() -> None:
         require(
             installed_live_debug.read_bytes() == LIVE_DEBUG.read_bytes(),
             "installed live-debug differs from source",
+        )
+        for skill in ("nvim-debug", "nvim-plugin-dev", "nvim-config-fix", "nvim-performance", "nvim-lsp-debug"):
+            require(
+                (target / skill / "references" / "lua-runtime-debug.md").is_file(),
+                f"{skill} lacks installed lua-runtime-debug.md",
+            )
+        require(
+            (target / "nvim-plugin-dev" / "references" / "live-debug.md").is_file(),
+            "nvim-plugin-dev lacks installed live-debug.md",
         )
         # Every reference used from installed SKILL.md must resolve inside that skill.
         for skill_dir in sorted(target.iterdir()):
@@ -445,6 +497,7 @@ def check_install_upgrade() -> None:
                     "wait",
                     "mark",
                     "read",
+                    "draft",
                 }
                 for example in examples:
                     require(

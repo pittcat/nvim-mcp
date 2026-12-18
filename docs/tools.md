@@ -711,11 +711,20 @@ markers. Truncated responses never claim to be complete.
     `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and `:NvimMcpDebugRevoke` show,
     stop or revoke the active capture on the target. The authorization is not
     a sandbox and does not change the target's Lua execution boundary; a
-    session handle is private to the MCP session that created it. In P0 this
-    tool records visible events, errors, approved shortcut actions, local and
-    Agent markers and opted-in UI frames; it does not identify or attribute a
-    Lua callback as the caller, and `calls`/`variables` capabilities are
-    published only when a later P1 target and schema support them. `draft`
+    session handle is private to the MCP session that created it. On a P0
+    target/plugin this tool records visible events, errors, approved shortcut
+    actions, local and Agent markers and opted-in UI frames; it does not
+    identify a Lua callback as the caller and reports the caller as `unknown`.
+    When the server and target plugin publish the P1 capabilities, explicitly
+    requesting `calls` records scoped `call_enter`/`call_return` events for the
+    authorized files/roots with source identity, `call_incomplete` outcomes
+    for exceptions/tail calls, `hook_conflict`/`hook_replaced` coverage limits
+    and `jit.flush` evidence; explicitly requesting `variables` enables
+    non-blocking `debug_breakpoint` hits and frozen `debug_stack` reads under
+    the authorized file/root and variable-name allowlist. Unsupported or older
+    combinations report `unsupported_capability` or `plugin_incompatible`
+    instead of simulating attribution or pausing the working editor;
+    interactive pause remains P2 research. `draft`
     converts a bounded `from_seq`/`to_seq` range of a readable session into
     reviewable replay `steps`: selected allowlisted normal-mode key events
     become `keys` steps, trusted `REGRESSION:` UI marker lines become a

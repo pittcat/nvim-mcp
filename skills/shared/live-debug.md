@@ -1,4 +1,4 @@
-# Live transient-fault capture (P0)
+# Live transient-fault capture and runtime diagnosis (P0–P1)
 
 Use `debug_session` for a fault that already happened or flashes past before
 static probes, `debug_trace` or `debug_snapshot` can answer. It records a
@@ -23,9 +23,12 @@ code or add a callback attribution mechanism.
      never raw typed text, insert-mode keys or the caller;
    - `ui` attaches the server's own temporary UI frame observer; it is separate
      from `debug_ui` input/observe grants and never grants input;
-   - `variables` is not a P0 capability;
-   - `calls` requires the P1 call-tracing capability when the server and target
-     plugin both publish it. In P0, report a callback's identity as unknown.
+   - `variables` requires the P1 breakpoint-snapshot capability when the server
+     and target plugin both publish it; it is never implied by `events`;
+   - `calls` requires the P1 scoped call-tracing capability when the server and
+     target plugin both publish it. On an older server/plugin, report the
+     missing capability and keep a callback's identity `unknown` instead of
+     requesting an unsupported scope.
 4. Explain the requested target, scopes, duration and the read-only window
    before starting. The target must show the local `nvim-mcp.ui` confirmation
    prompt. Never set or simulate `nvim_mcp_ui_auto_decision`, inject approval
@@ -105,6 +108,15 @@ approved `debug_ui` grant instead. A transient window's WinNew/WinClosed
 events carry its window id; the absence of a callback in those records means
 the caller is unknown, not that one of the surrounding callbacks caused it.
 
+A draft request (review the response before any replay):
+
+```json
+{
+  "action": "draft",
+  "session_id": "<session_id>"
+}
+```
+
 ## Stop, cleanup and revocation
 
 A normal `stop` releases target listeners, the dedicated UI and channel, and
@@ -156,6 +168,32 @@ callback ran. Ask for a narrower reproduction or use P1 call/breakpoint tools
 only when the published schema and installed skill advertise them. Finish with
 the selected target, scopes, deadlines, sequences cited, gaps/eviction,
 cleanup status and the exact next check.
+
+## Scoped call tracing and breakpoint snapshots (P1)
+
+When the published schema and target capabilities advertise `calls` or
+`variables`, use them only for the narrowest authorized file or source root.
+`calls` records `call_enter`/`call_return` pairs for configured files with a
+real loaded source identity and explicit `call_incomplete` outcomes for
+exceptions and tail calls; an external hook causes `hook_conflict` and a
+mid-session replacement is reported as `hook_replaced` coverage gap. LuaJIT
+compiled traces require the runtime's `jit.flush` fallback, whose cost is
+reported rather than hidden. A same-name copy outside the scope must produce
+no events, and a changed source path reports `verified: false` instead of a
+guessed line.
+
+`variables` enables `debug_breakpoint` line hits that copy bounded raw
+locals/upvalues and immediately continue execution; the working editor is
+never paused. Read frozen frames with `debug_stack` by `hit_id`, `frame_id`
+and `ref`; references are bound to the hit and cross-frame or unauthorized
+requests fail without data. Variable names use an explicit allowlist and
+sensitive names are denied; no expression evaluation or metamethod invocation
+is performed. `max_hits` auto-completes the breakpoint, stale sources are
+removed with `source_changed`, and old hits return `hit_evicted`. On older
+server/plugin pairs report the missing capability and use static probes,
+`debug_trace` or `debug_snapshot`; do not fabricate attribution or inject
+hooks through `exec_lua`. For the complete runtime contract see
+`lua-runtime-debug.md` in the installed references when present.
 
 ## Draft replay and verification (P1)
 

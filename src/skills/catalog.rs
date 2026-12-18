@@ -18,6 +18,8 @@ const UI_AUTOMATION: &str = include_str!("../../skills/shared/ui-automation.md")
 const UI_AUTOMATION_PATH: &str = "references/ui-automation.md";
 const LIVE_DEBUG: &str = include_str!("../../skills/shared/live-debug.md");
 const LIVE_DEBUG_PATH: &str = "references/live-debug.md";
+const LUA_RUNTIME_DEBUG: &str = include_str!("../../skills/shared/lua-runtime-debug.md");
+const LUA_RUNTIME_DEBUG_PATH: &str = "references/lua-runtime-debug.md";
 
 pub const SKILLS: &[Skill] = &[
     Skill {
@@ -69,6 +71,10 @@ pub const SKILLS: &[Skill] = &[
                 contents: LIVE_DEBUG,
             },
             SkillFile {
+                relative_path: LUA_RUNTIME_DEBUG_PATH,
+                contents: LUA_RUNTIME_DEBUG,
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
@@ -85,6 +91,14 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: "SKILL.md",
                 contents: include_str!("../../skills/nvim-plugin-dev/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: LIVE_DEBUG_PATH,
+                contents: LIVE_DEBUG,
+            },
+            SkillFile {
+                relative_path: LUA_RUNTIME_DEBUG_PATH,
+                contents: LUA_RUNTIME_DEBUG,
             },
             SkillFile {
                 relative_path: "references/exploration.md",
@@ -133,6 +147,10 @@ pub const SKILLS: &[Skill] = &[
                 contents: include_str!("../../skills/nvim-config-fix/SKILL.md"),
             },
             SkillFile {
+                relative_path: LUA_RUNTIME_DEBUG_PATH,
+                contents: LUA_RUNTIME_DEBUG,
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
@@ -151,6 +169,10 @@ pub const SKILLS: &[Skill] = &[
                 contents: include_str!("../../skills/nvim-lsp-debug/SKILL.md"),
             },
             SkillFile {
+                relative_path: LUA_RUNTIME_DEBUG_PATH,
+                contents: LUA_RUNTIME_DEBUG,
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
@@ -163,6 +185,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: "SKILL.md",
                 contents: include_str!("../../skills/nvim-performance/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: LUA_RUNTIME_DEBUG_PATH,
+                contents: LUA_RUNTIME_DEBUG,
             },
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,

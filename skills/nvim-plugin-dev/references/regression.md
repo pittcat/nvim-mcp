@@ -71,3 +71,34 @@ module source check, per-side exit codes and structured failures, full-suite
 baseline/result, five-run consistency, restored-defect checks, cleanup and
 any coverage limitation. Screenshot baselines follow the candidate/approval
 rules in `references/mini-test.md`.
+
+
+## 5. Live capture drafts as regression input
+
+A transient UI or shortcut fault can become a regression input through the
+reviewable draft flow. Start `debug_session` with the smallest scopes that
+observe the fault (for example `events`, `keys`, `ui` and optional `errors`),
+reproduce the user action, and call `action: "draft"` over the bounded range.
+Review `steps`, `step_events` and `candidate_assertions`; never treat the draft
+as already executed. Any gap — evicted or truncated records, paste/terminal or
+insert-mode input, synthetic keys, unmatched or recursive mappings, error-log
+text or non-replayable call evidence — is evidence that the draft cannot auto
+replay. `debug_reproduce_issue` refuses a draft with gaps using
+`draft_gaps_blocked` before running a step; do not silently weaken assertions,
+strip gaps, or execute log text as a command.
+
+Execute a gap-free draft only in an isolated experiment after confirming the
+plan trust digest. Pass the draft steps unchanged plus a `draft` object with
+`session_id`, `draft_hash`, `config_digest` (the executing experiment plan's
+current `trust_digest`) and `confirm: true`. Missing confirmation returns
+`confirmation_required`; changed configuration returns
+`configuration_changed`; changed, tampered, expired or cleared draft steps
+return `draft_changed` or `draft_not_found` before execution. A replay timeout
+stops at the failed step and reports its index/status without running later
+steps. For a fix proof, run the same draft against the original failing
+version, the candidate fixed version and a reverted version, plus a normal
+control input/width that must pass on all three; only matching old failure,
+fixed pass and reverted failure counts as proof. Destroy every experiment and
+record its cleanup receipt. Read `references/live-debug.md` and
+`references/lua-runtime-debug.md` when those references are installed with
+this skill.

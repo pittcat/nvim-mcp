@@ -226,6 +226,13 @@ If `nvim-connections://` is unavailable, discover the target with
 then continue with `debug_get_environment` and `read`. Report that the resource
 listing was not available.
 
+## Do not start capture from this skill
+
+Context reads are read-only and do not start `debug_session`, call tracing,
+breakpoints or any event listener. If the user needs a transient fault or
+runtime value captured, hand off to `nvim-debug` (and `nvim-plugin-dev` for an
+isolated regression) so consent, scope and cleanup are handled there.
+
 ## Limits
 
 - Long files must be read in ranges; do not dump the whole buffer.

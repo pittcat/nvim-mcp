@@ -9,7 +9,8 @@ This skill measures an isolated copy and reports what the sample supports. It
 never instruments the working instance.
 
 Read `references/connection-safety.md` first, especially the trusted
-configuration rule.
+configuration rule. For runtime hook ownership, JIT flush cost and snapshot
+latency boundaries read `references/lua-runtime-debug.md`.
 
 ## Measure
 
@@ -43,6 +44,20 @@ configuration rule.
    match the per-entry and per-plugin sums. Do not extend a conclusion beyond
    the measured measures.
 6. **Clean up.** Destroy the experiment and report any residue.
+
+## Capture hooks and baseline discipline
+
+Stop any live `debug_session` call tracing or `debug_breakpoint` hook before
+measuring a performance baseline, and report the shutdown/cleanup state. Hook
+installation flushes LuaJIT compiled traces (`jit.flush`) and carries explicit
+overhead; record that cost rather than comparing a hooked run with an
+unhooked baseline. If another profiler or tool owns the Lua hook, accept
+`hook_conflict` and do not install a competing hook; a mid-capture
+`hook_replaced` gap means collection stopped. Breakpoint snapshots are
+non-blocking and auto-continue, but still copy bounded values on each hit;
+measure snapshot hit latency separately and never claim pause-free means
+zero cost. When capabilities are absent on an older backend/plugin, report
+the limitation and use static timing or sandbox profiling instead.
 
 ## Trace ownership
 

@@ -60,7 +60,9 @@ When the user reports that something flashed past, the editor stayed usable
 and static probes now show only the aftermath, use `debug_session` instead of
 guessing from the current state or repeated polling. Read
 `references/live-debug.md` for the full consent, cursor, gap and cleanup
-contract.
+contract, and `references/lua-runtime-debug.md` when the published schema and
+target capabilities advertise scoped call tracing (`calls`) or breakpoint
+variable snapshots (`variables`).
 
 1. Identify and bind one target first. Ask the user when two instances share
    the project or directory; never choose the first connection.
@@ -95,6 +97,20 @@ assertions and gaps before confirming execution in an isolated experiment with
 reproduce the missing evidence instead of weakening the check. See
 `references/live-debug.md` for the draft confirmation fields, error codes and
 timeout semantics.
+
+## Runtime call tracing and breakpoint snapshots (P1)
+
+Only when the server and target plugin publish these capabilities, narrow a
+`debug_session` scope to an explicit file/root (and variable name allowlist
+for `variables`) and use `debug_breakpoint` / `debug_stack` to inspect frozen
+raw locals and upvalues at a hit. Hits continue automatically: the working
+editor is never paused. Respect `hook_conflict`, `hook_replaced`,
+`source_changed`, `unauthorized_variable`, `denied_variable`, `hit_evicted`
+and `invalid_ref` without working around them with `exec_lua` or raw hooks.
+For older server/plugin pairs, report the missing capability and use static
+probes or bounded `debug_trace`; label unknown callbacks `unknown` and never
+invent line numbers or values. Read `references/lua-runtime-debug.md` for the
+complete source-identity, JIT flush, hook ownership and replay contract.
 
 ## Temporary observation
 

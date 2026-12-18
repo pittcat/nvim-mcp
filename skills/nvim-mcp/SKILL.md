@@ -74,6 +74,21 @@ and produce no input; fixed-frame resources are not subscribable. Treat
 authorization failures as JSON-RPC errors with stable `error_type` data and
 never bypass them with `exec_lua`.
 
+## Remote and runtime capability checks
+
+When the MCP server is launched over SSH, every target, socket, project root
+and sandbox path belongs to the remote host. Use a preconfigured fixed SSH
+command/alias, verify the remote binary and plugin version, then select a
+remote target through `get_targets`/`list_instances`/`resolve_instance` and
+confirm its remote PID, cwd and buffer. Never feed a local socket path to a
+remote server or fall back to a local instance when SSH, authentication, host
+key verification, the remote binary or remote plugin fails. Remote consent
+prompts appear on the remote Neovim UI; after disconnect, rediscover and
+re-request consent rather than reusing old session identifiers. Check the
+actual schema for scoped `calls`/`variables` capabilities and report missing
+capabilities for older server/plugin pairs instead of promising P1 runtime
+snapshots or interactive pause.
+
 ## Live capture capability check
 
 Before routing a transient-fault request to `nvim-debug`, inspect the

@@ -9,7 +9,9 @@ This skill follows the F1 flow: read-only diagnosis on the working instance →
 sandbox reproduction with the host data directory → verify a candidate fix on
 a copy → output a diff suggestion.
 
-Read `references/connection-safety.md` first. The default is read-only.
+Read `references/connection-safety.md` first. The default is read-only. When
+runtime variable snapshots or call tracing are involved, also read
+`references/lua-runtime-debug.md`.
 
 ## Rules
 
@@ -102,6 +104,19 @@ Read `references/connection-safety.md` first. The default is read-only.
    `confirm_cleanup: true`, its `candidate_id` and fresh `cleanup_digest`;
    report non-reclaimable reasons and never delete by prefix/PID. Leave the
    scratch copy paths in the report so the user can remove them if needed.
+
+## Runtime values and hook boundaries
+
+Use `debug_session` live capture only with explicit consent and the smallest
+scopes, and breakpoint snapshots only with an authorized file/root, variable
+allowlist and bounded `max_hits`. Frozen stack values from `debug_stack` are
+read-only evidence, never a reason to write the user's live config. Respect
+`hook_conflict`/`hook_replaced`: if another plugin or profiler owns the Lua
+hook, stop and report it instead of installing a competing hook. Missing
+capabilities on older server/plugin pairs are reported and routed to
+read-only probes or a controlled sandbox reproduction; never bypass consent
+or inject hooks through `exec_lua`. Candidate fixes are applied only to a
+copy/sandbox and proven with matching failure and pass evidence.
 
 ## Failure branches
 

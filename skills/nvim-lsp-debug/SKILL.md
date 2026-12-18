@@ -9,7 +9,8 @@ This skill answers one question: what does the LSP layer of the current buffer
 actually look like, and which of its parts explains the failure? It never
 starts a client and never formats a file.
 
-Read `references/connection-safety.md` first.
+Read `references/connection-safety.md` first. For runtime variable snapshots
+or call tracing see `references/lua-runtime-debug.md`.
 
 ## Workflow
 
@@ -46,6 +47,15 @@ Read `references/connection-safety.md` first.
 5. **Report.** Give the buffer, the attached client list, the root directory,
    the capability evidence, the most likely cause class and the next check.
    Say explicitly what remains unknown.
+
+## Prefer existing LSP evidence over runtime snapshots
+
+When `debug_inspect_lsp`, diagnostics, existing LSP logs or read-only probes
+already answer the question, do not request a `variables` snapshot or start a
+breakpoint. There is no need to inspect Lua locals for an LSP attachment,
+capability or formatter question. If the user later needs runtime values,
+narrow the question and use an explicitly authorized scope/allowlist; never
+expand permissions just because an LSP probe was inconclusive.
 
 ## What not to do
 

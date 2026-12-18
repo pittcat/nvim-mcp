@@ -1,6 +1,6 @@
 # Skill scenarios and evidence
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-19.
 
 This file records how each bundled skill and the install path were checked.
 Status labels:
@@ -434,3 +434,26 @@ observation-only UI scope rules. The deterministic installed-workflow check is
 The PTY check emulates terminal replies to Neovim's startup capability/DSR
 queries and sends real `y`, `:NvimMcpDebugStatus` and `:NvimMcpDebugRevoke`
 input; it uses a disposable Neovim process and removes it after the run.
+
+
+## P1 live debugging skill update (U11)
+
+`skills/shared/lua-runtime-debug.md` expands only into the skills that
+reference it: `nvim-debug`, `nvim-plugin-dev`, `nvim-config-fix`,
+`nvim-performance` and `nvim-lsp-debug`. `skills/shared/live-debug.md` now
+expands into `nvim-debug` and `nvim-plugin-dev`; the other seven entries are
+unchanged in distribution and do not acquire new permissions. Shared
+`connection-safety.md` carries remote SSH rules for all nine skills.
+
+| Scenario | Evidence | Status |
+| --- | --- | --- |
+| K01 nine-skill offline install and shared reference resolution | `cargo test --test skills_catalog` (8 passed), `--test skills_cli` (12 passed), `--test skills_install` (14 passed); `python3 tests/live_debug_eval.py` (5/5); `scripts/check-skills-package.sh` (Cargo) | verified on U11 working tree |
+| K02 old install + user changes, preview/conflict/force/reinstall | `tests/skills_install.rs`; `tests/live_debug_eval.py` A01; `scripts/check-skills-package.sh` | verified: conflict blocked writes, force dry-run wrote nothing, force preserved notes, reinstall skipped identical |
+| K03 installed examples match `tools/list` schema and error recovery | `tests/live_debug_eval.py` A01 (installed examples including action=draft checked against `tools/list`); `tests/skills_catalog.rs` | verified |
+| K04 new skill with old backend/plugin capability fallback | `tests/live_debug_eval.py` artifact contract (old-backend fallback + remote/capability guidance); `tests/debug_session.rs::s03_refusals_are_distinguishable_and_leave_no_session` (`plugin_incompatible`/`plugin_missing`); `references/lua-runtime-debug.md` | verified: new skill documents capability checks and never simulates missing attribution; new backend rejects old plugin |
+| K05 Cargo and Nix packaged resources offline | `scripts/check-skills-package.sh`: Cargo package list + offline release build + nine-entry install passed (`skills_lua: 12 checks passed`); `nix` unavailable locally (`nix not found; Nix binary skipped`) | Cargo PASS; Nix BLOCKED (single channel is insufficient for K05 PASS) |
+
+The P1 matrix target/success/failure boundaries are in
+`docs/plans/2026-12-18-2323-feat-neovim-live-lua-debugging-plan.md`; evidence
+is recorded in `docs/reports/live-debug-acceptance.md` after the candidate
+checks run.
