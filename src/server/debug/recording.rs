@@ -30,6 +30,10 @@ use super::live::{
     probe_identity_dedicated, resolve_target,
 };
 use super::session::ConnectionRef;
+use super::timeline::{
+    DEFAULT_READ_LIMIT, DEFAULT_WAIT_MS, MAX_READ_LIMIT, MAX_WAIT_MS, ReadFilter, Timeline,
+    TimelineError, compact_summary, normalize_wait_until,
+};
 use super::{envelope, now_rfc3339, tool_result};
 
 /// Default capture duration (2 minutes).
@@ -104,6 +108,9 @@ pub enum DebugSessionAction {
     Status,
     Stop,
     Clear,
+    Wait,
+    Mark,
+    Read,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -125,6 +132,21 @@ pub struct DebugSessionRequest {
     /// Optional collection filters; stored with the session and bound to cursors.
     #[serde(default)]
     pub filters: Option<Value>,
+    /// Opaque cursor returned by a previous `read`; bound to session, filter and upper bound.
+    pub cursor: Option<String>,
+    /// Event receive sequence whose context should be returned by `read`.
+    pub around_event: Option<u64>,
+    /// Records per read page (default 50, maximum 100, also bounded by 64 KiB).
+    pub limit: Option<usize>,
+    /// Only wait for marker/error/hit events with receive sequence greater than this cursor.
+    pub after: Option<u64>,
+    /// Wait rules: marker, error, hit or any (default marker and error).
+    pub until: Option<Vec<String>>,
+    /// Wait timeout in milliseconds (default 30000, maximum 120000).
+    pub timeout_ms: Option<u64>,
+    /// Label stored with an Agent marker.
+    #[serde(default, alias = "message")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,58 +201,30 @@ struct RecordingInner {
     reason: Option<String>,
     cleared: bool,
     release_attempted: bool,
-    /// Pulled events with a Rust-assigned receive sequence; bounded in U3.
-    events: Vec<Value>,
-    receive_seq: u64,
+    timeline: Timeline,
     next_source_seq: u64,
     target_dropped: Value,
     gaps: Vec<Value>,
     coverage: Option<Value>,
     queue: Option<Value>,
-    rust_evicted: u64,
 }
 
 impl RecordingInner {
     fn clear_data(&mut self) {
-        self.events.clear();
+        self.timeline.clear();
         self.gaps.clear();
     }
 
     fn summary(&self) -> Value {
-        let mut by_type = serde_json::Map::new();
-        for entry in &self.events {
-            let kind = entry
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let count = by_type.entry(kind.to_string()).or_insert_with(|| json!(0));
-            if let Some(number) = count.as_u64() {
-                *count = json!(number + 1);
-            }
+        let mut summary = self.timeline.summary();
+        if let Some(map) = summary.as_object_mut() {
+            map.insert("last_source_seq".to_string(), json!(self.next_source_seq));
+            map.insert("target_dropped".to_string(), self.target_dropped.clone());
+            map.insert("gaps".to_string(), json!(self.gaps));
+            map.insert("coverage".to_string(), json!(self.coverage));
+            map.insert("queue".to_string(), json!(self.queue));
         }
-        let mut by_event = serde_json::Map::new();
-        for entry in &self.events {
-            if entry.get("type").and_then(Value::as_str) == Some("event")
-                && let Some(name) = entry.get("event").and_then(Value::as_str)
-            {
-                let count = by_event.entry(name.to_string()).or_insert_with(|| json!(0));
-                if let Some(number) = count.as_u64() {
-                    *count = json!(number + 1);
-                }
-            }
-        }
-        json!({
-            "count": self.events.len(),
-            "by_type": by_type,
-            "by_event": by_event,
-            "receive_seq": self.receive_seq,
-            "last_source_seq": self.next_source_seq,
-            "target_dropped": self.target_dropped,
-            "rust_evicted": self.rust_evicted,
-            "gaps": self.gaps,
-            "coverage": self.coverage,
-            "queue": self.queue,
-        })
+        compact_summary(summary)
     }
 }
 
@@ -252,6 +246,7 @@ pub struct RecordingSession {
     pub dedicated: Arc<DedicatedClient>,
     pub ui: Option<Arc<UiRuntime>>,
     pub ui_attached: AtomicBool,
+    changes: tokio::sync::watch::Sender<u64>,
     inner: AsyncMutex<RecordingInner>,
     invalidated: AtomicBool,
     invalidate_reason: StdMutex<Option<String>>,
@@ -295,8 +290,15 @@ impl RecordingSession {
                 .invalidate_code
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+            self.notify();
         }
         first
+    }
+
+    fn notify(&self) {
+        let _ = self
+            .changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn authorization_deadline(&self) -> Instant {
@@ -589,6 +591,9 @@ pub async fn handle_debug_session(
         DebugSessionAction::Status => status_session(server, &request).await,
         DebugSessionAction::Stop => stop_session(server, &request).await,
         DebugSessionAction::Clear => clear_session(server, &request).await,
+        DebugSessionAction::Wait => wait_session(server, &request).await,
+        DebugSessionAction::Mark => mark_session(server, &request).await,
+        DebugSessionAction::Read => read_session(server, &request).await,
     }
 }
 
@@ -1190,6 +1195,7 @@ async fn start_session(
         dedicated,
         ui: ui_runtime,
         ui_attached: AtomicBool::new(ui_attached),
+        changes: tokio::sync::watch::channel(0).0,
         inner: AsyncMutex::new(RecordingInner {
             state: CaptureState::Recording,
             read_deadline: None,
@@ -1197,14 +1203,12 @@ async fn start_session(
             reason: None,
             cleared: false,
             release_attempted: false,
-            events: Vec::new(),
-            receive_seq: 0,
+            timeline: Timeline::new(),
             next_source_seq: 0,
             target_dropped: json!({ "total": 0, "by_type": {} }),
             gaps: Vec::new(),
             coverage: None,
             queue: None,
-            rust_evicted: 0,
         }),
         invalidated: AtomicBool::new(false),
         invalidate_reason: StdMutex::new(None),
@@ -1311,25 +1315,17 @@ async fn pull_target(
             ));
         }
     };
+    let mut added = 0usize;
     if let Some(entries) = value.get("entries").and_then(Value::as_array) {
         for entry in entries {
-            let mut entry = entry.clone();
+            let entry = entry.clone();
             if let Some(source_seq) = entry.get("source_seq").and_then(Value::as_u64)
                 && source_seq > inner.next_source_seq
             {
                 inner.next_source_seq = source_seq;
             }
-            inner.receive_seq += 1;
-            if let Value::Object(map) = &mut entry {
-                map.insert("receive_seq".to_string(), json!(inner.receive_seq));
-            }
-            inner.events.push(entry);
-            if inner.events.len() > 2000 {
-                if let Some(index) = inner.events.iter().position(|_| true) {
-                    inner.events.remove(index);
-                }
-                inner.rust_evicted += 1;
-            }
+            inner.timeline.push(entry);
+            added += 1;
         }
     }
     if let Some(next_seq) = value.get("next_seq").and_then(Value::as_u64)
@@ -1348,6 +1344,9 @@ async fn pull_target(
     }
     if let Some(queue) = value.get("queue") {
         inner.queue = Some(queue.clone());
+    }
+    if added > 0 {
+        session.notify();
     }
     Ok(())
 }
@@ -1995,4 +1994,310 @@ async fn clear_session(
         warnings,
         None,
     ))?)
+}
+
+fn session_target(session: &RecordingSession) -> Value {
+    json!({
+        "session_id": session.id,
+        "mcp_session_id": session.mcp_session_id,
+        "handle_id": session.handle_id,
+        "connection_id": session.connection.connection_id,
+    })
+}
+
+fn timeline_denied(error: TimelineError) -> McpError {
+    denied(error.code(), error.message(), error.data())
+}
+
+fn retained_until_value(inner: &RecordingInner, now: Instant) -> Value {
+    inner
+        .read_deadline
+        .map(|deadline| {
+            let remaining = deadline.saturating_duration_since(now);
+            json!(
+                (chrono::Utc::now() + chrono::Duration::milliseconds(remaining.as_millis() as i64))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            )
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn mark_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let mut inner = session.inner.lock().await;
+    if session.is_invalidated() {
+        let (reason, code) = session.invalidate_reason().unwrap_or_else(|| {
+            (
+                "authorization invalidated".to_string(),
+                "authorization_invalidated",
+            )
+        });
+        close_monitor_session(&mut inner, reason.clone());
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(&session, &reason).await);
+        }
+        return Err(denied(
+            code,
+            "capture authorization is no longer valid",
+            json!({ "session_id": session.id, "cleanup": inner.cleanup }),
+        ));
+    }
+    refresh_session(server, &session, &mut inner).await?;
+    if inner.state != CaptureState::Recording {
+        return Err(denied(
+            "not_recording",
+            "markers require an active recording session",
+            json!({ "session_id": session.id, "state": inner.state.as_str() }),
+        ));
+    }
+    let raw_label = req
+        .label
+        .clone()
+        .unwrap_or_else(|| "agent-marker".to_string());
+    let label = super::truncate_string(raw_label.trim(), 256);
+    let label = if label.is_empty() {
+        "agent-marker".to_string()
+    } else {
+        label
+    };
+    let stored = inner.timeline.push(json!({
+        "type": "marker",
+        "origin": "agent",
+        "source": "server",
+        "label": label,
+        "source_clock_ms": wall_clock_ms(),
+    }));
+    let cursor = stored
+        .get("receive_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let summary = inner.summary();
+    drop(inner);
+    session.notify();
+    tool_result(envelope(
+        session_target(&session),
+        json!({
+            "session_id": session.id,
+            "marked": true,
+            "marker": stored,
+            "cursor": cursor,
+            "summary": summary,
+        }),
+        Vec::new(),
+        None,
+    ))
+}
+
+async fn wait_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let until = normalize_wait_until(req.until.as_deref()).map_err(timeline_denied)?;
+    let after = req.after.unwrap_or(0);
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_WAIT_MS)
+        .clamp(1, MAX_WAIT_MS);
+    let started = Instant::now();
+    let requested_deadline = started + Duration::from_millis(timeout_ms);
+    let mut changes = session.changes.subscribe();
+    loop {
+        let mut inner = session.inner.lock().await;
+        refresh_session(server, &session, &mut inner).await?;
+        if let Some(matched) = inner.timeline.next_match(after, &until) {
+            let cursor = matched
+                .get("receive_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let state = inner.state.as_str();
+            let summary = inner.summary();
+            let retained_until = retained_until_value(&inner, Instant::now());
+            drop(inner);
+            return tool_result(envelope(
+                session_target(&session),
+                json!({
+                    "session_id": session.id,
+                    "matched": true,
+                    "timed_out": false,
+                    "event": matched,
+                    "cursor": cursor,
+                    "after": after,
+                    "until": until,
+                    "state": state,
+                    "summary": summary,
+                    "retained_until": retained_until,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }),
+                Vec::new(),
+                None,
+            ));
+        }
+        let state = inner.state;
+        let cursor = inner.timeline.next_seq();
+        let reason = inner.reason.clone();
+        let summary = inner.summary();
+        let retained_until = retained_until_value(&inner, Instant::now());
+        drop(inner);
+        let now = Instant::now();
+        if state != CaptureState::Recording {
+            return tool_result(envelope(
+                session_target(&session),
+                json!({
+                    "session_id": session.id,
+                    "matched": false,
+                    "timed_out": true,
+                    "cursor": cursor,
+                    "after": after,
+                    "until": until,
+                    "state": state.as_str(),
+                    "reason": reason,
+                    "summary": summary,
+                    "retained_until": retained_until,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }),
+                vec!["wait ended because the session is no longer recording".to_string()],
+                None,
+            ));
+        }
+        let authorization_remaining = session
+            .authorization_deadline()
+            .saturating_duration_since(now);
+        let effective_deadline = requested_deadline.min(now + authorization_remaining);
+        if now >= effective_deadline {
+            return tool_result(envelope(
+                session_target(&session),
+                json!({
+                    "session_id": session.id,
+                    "matched": false,
+                    "timed_out": true,
+                    "cursor": cursor,
+                    "after": after,
+                    "until": until,
+                    "state": state.as_str(),
+                    "reason": reason,
+                    "summary": summary,
+                    "retained_until": retained_until,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "timeout_ms": timeout_ms,
+                }),
+                Vec::new(),
+                None,
+            ));
+        }
+        let sleep_for =
+            Duration::from_millis(50).min(effective_deadline.saturating_duration_since(now));
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+            _ = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}
+
+async fn read_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let filter = ReadFilter::parse(&req.filters).map_err(timeline_denied)?;
+    let mut inner = session.inner.lock().await;
+    refresh_session(server, &session, &mut inner).await?;
+    if inner.state == CaptureState::Closed || inner.cleared {
+        let expired = inner
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("read deadline"));
+        let (code, message) = if expired {
+            (
+                "authorization_expired",
+                "the read-only window for this capture session has expired",
+            )
+        } else {
+            (
+                "session_closed",
+                "this capture session is closed or was cleared and cannot be read",
+            )
+        };
+        return Err(denied(
+            code,
+            message,
+            json!({
+                "session_id": session.id,
+                "state": inner.state.as_str(),
+                "reason": inner.reason,
+                "cleanup": inner.cleanup,
+            }),
+        ));
+    }
+    let page = inner
+        .timeline
+        .read(
+            &session.id,
+            req.cursor.as_deref(),
+            req.around_event,
+            req.limit,
+            &filter,
+        )
+        .map_err(timeline_denied)?;
+    let limit = req
+        .limit
+        .unwrap_or(DEFAULT_READ_LIMIT)
+        .clamp(1, MAX_READ_LIMIT);
+    let state = inner.state.as_str();
+    let summary = inner.summary();
+    let (available_from, available_to) = inner.timeline.available_range();
+    let available_from = (!inner.timeline.entries().is_empty()).then_some(available_from);
+    let available_to = (!inner.timeline.entries().is_empty()).then_some(available_to);
+    let retained_until = retained_until_value(&inner, Instant::now());
+    let events = page.records.clone();
+    let data = json!({
+        "session_id": session.id,
+        "state": state,
+        "summary": summary,
+        "events": events,
+        "next_cursor": page.next_cursor,
+        "around_event": page.around_event,
+        "total_matching": page.total_matching,
+        "upper_seq": page.upper_seq,
+        "truncated_record": page.truncated_record,
+        "filter": page.filter_signature,
+        "available": { "from": available_from, "to": available_to },
+        "retained_until": retained_until,
+        "cleared": inner.cleared,
+    });
+    let page_info = json!({
+        "returned": page.records.len(),
+        "limit": limit,
+        "total_matching": page.total_matching,
+        "next_cursor": page.next_cursor,
+        "upper_seq": page.upper_seq,
+        "around_event": page.around_event,
+    });
+    let warnings = if page.truncated_record {
+        vec!["a record exceeded the page budget and was shortened".to_string()]
+    } else {
+        Vec::new()
+    };
+    drop(inner);
+    tool_result(envelope(
+        session_target(&session),
+        data,
+        warnings,
+        Some(page_info),
+    ))
 }

@@ -657,10 +657,12 @@ markers. Truncated responses never claim to be complete.
 
 - **`debug_session`**: Consent-gated live capture session for transient editor
   faults
-  - Parameters: `action` (`start`, `status`, `stop`, `clear`),
-    `connection_id` or `target`, `capture` (`events`, `errors` and explicit
-    optional scopes `ui`, `keys`, `calls`, `variables`), `duration_ms` (default
-    `120000`, maximum `300000`), `approval_timeout_ms`, `session_id`, `filters`
+  - Parameters: `action` (`start`, `status`, `stop`, `clear`, `wait`, `mark`,
+    `read`), `connection_id` or `target`, `capture` (`events`, `errors` and
+    explicit optional scopes `ui`, `keys`, `calls`, `variables`),
+    `duration_ms` (default `120000`, maximum `300000`),
+    `approval_timeout_ms`, `session_id`, `filters`, `cursor`, `around_event`,
+    `limit`, `after`, `until`, `timeout_ms`, `label`
   - Returns for `start`: a recording `session_id`, `handle_id`, target
     connection/generation/identity, granted `scopes`, capture/authorization
     deadlines, target `capabilities`, a maximum `60000` ms read-only window
@@ -677,7 +679,23 @@ markers. Truncated responses never claim to be complete.
     authorization lifetime capped at 60 seconds; cleanup is reported as
     `confirmed`, `pending` or `failed`, and only a target receipt or verified
     absence is `confirmed`. `clear` is irreversible. `status` reports the
-    state, deadlines, cleanup evidence and reason. Revocation, authorization
+    state, deadlines, cleanup evidence and reason. `mark` inserts an Agent
+    marker (origin `agent`) into the Rust timeline; the target command
+    `:NvimMcpDebugMark` inserts a local marker (origin `local`) into the target
+    queue, distinguished by origin. `wait` waits after `after` for `until`
+    rules (marker, error, hit or any; default marker and error) for
+    `timeout_ms` (default `30000`, maximum `120000`, capped by the session
+    remaining lifetime); a timeout returns `matched: false`, `timed_out: true`
+    and the last cursor without stopping collection. `read` returns a summary
+    and `events` from `cursor` or `around_event` with `limit` (default `50`,
+    maximum `100`, also bounded to `64 KiB`); the Rust timeline retains at most
+    `2000` entries or `4 MiB` and evicts the oldest entries, invalidating
+    cursors that would skip evicted data (`evicted` with available range).
+    Cursors are bound to the session, read filter and query upper bound, so
+    appending events does not move an earlier page; `next_cursor` advances or
+    `around_event` selects bounded context. A normal stop leaves the frozen
+    copy readable until its read deadline; revocation, expiry, disconnect or
+    clearing refuses reads. Revocation, authorization
     expiry, disconnect, MCP session destruction or a replaced connection
     generation immediately refuse reads and clear cached data. Local commands
     `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and `:NvimMcpDebugRevoke` show,

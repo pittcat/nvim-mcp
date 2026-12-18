@@ -694,6 +694,14 @@ function M.capture_pull(handle_id, after_seq, limit)
     }
 end
 
+function M.capture_mark(label)
+    local owner = M._capture_owner
+    if not owner or owner.state ~= "active" then
+        return { marked = false, reason = "no active capture owner" }
+    end
+    return call_recorder("mark", owner.handle_id, label)
+end
+
 function M.debug_status_text()
     local lines = {}
     local owner = M._capture_owner
@@ -757,6 +765,14 @@ local function register_commands()
         vim.g.nvim_mcp_debug_status_text = text
         vim.api.nvim_echo({ { text, "None" } }, true, {})
     end, { desc = "Revoke active nvim-mcp debug authorization locally" })
+    pcall(vim.api.nvim_create_user_command, "NvimMcpDebugMark", function(opts)
+        local label = opts.args and opts.args ~= "" and opts.args or "local-marker"
+        local result = M.capture_mark(label)
+        local text = result and result.marked and ("nvim-mcp marker: " .. tostring(label))
+            or "nvim-mcp marker: no active capture"
+        vim.g.nvim_mcp_debug_status_text = text
+        vim.api.nvim_echo({ { text, "None" } }, true, {})
+    end, { nargs = "*", desc = "Insert a local capture marker for the active session" })
 end
 
 function M.reset_for_tests()

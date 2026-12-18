@@ -68,12 +68,12 @@ remain green.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| T01 | NOT RUN | — | — |
-| T02 | NOT RUN | — | — |
-| T03 | NOT RUN | — | — |
-| T04 | NOT RUN | — | — |
-| T05 | NOT RUN | — | — |
-| T06 | NOT RUN | — | — |
+| T01 | PASS | `cargo test --test debug_timeline -- --test-threads=1`; `tests/debug_timeline.rs::t01_marks_before_during_and_after_wait_are_located_by_cursor` | Local mark before wait, concurrent during wait, timeout then mark after wait; same `after` cursor finds correct marker each time; Agent mark origin `agent` distinct from local origin `local` | Disposable target/driver sessions closed |
+| T02 | PASS | `tests/debug_timeline.rs::t02_cancel_timeout_and_duplicate_read_do_not_stop_collection` | Client-cancelled wait, empty wait timeout (returns last cursor, state recording) and duplicate read return stable sequence; subsequent mark still collected | Disposable processes closed |
+| T03 | PASS | `tests/debug_timeline.rs::t03_capacity_eviction_truncation_and_stale_cursor`; unit `timeline_truncates_oversized_entry_and_caps_bytes` | 600 target events overflow 512 queue with dropped count and byte cap; measured events flush past 2000 Rust cap with eviction reported ≤ 4 MiB; stale cursor returns `evicted` with available range; oversized error line truncated (≤2048) and summary ≤4096 bytes | Disposable processes closed |
+| T04 | PASS | `tests/debug_timeline.rs::t04_pagination_upper_bound_filter_binding_and_around_event`; unit `cursor_keeps_old_upper_bound_and_rejects_filter_or_session_changes` | Page 1 cursor retains upper bound while a new mark arrives; pages strictly advance covering 5 bound events; cursor with different filter returns `cursor_filter_mismatch`; `around_event` returns bounded context; limit clamped to 100 | Disposable processes closed |
+| T05 | PASS | `tests/debug_timeline.rs::t05_error_and_marker_use_receive_order_without_causal_edges` | Simultaneous error+marker return in receive-sequence order; second wait with first cursor gets the other item; no synthesized causal edge fields | Disposable processes closed |
+| T06 | PASS | `tests/debug_timeline.rs::t06_normal_stop_keeps_frozen_copy_readable_and_clear_refuses_reads`; unit `controlled_clock_read_deadline_takes_smaller_of_grace_and_authorization` | Normal stop freezes and retains marker readable with `retained_until`; clear makes reads fail (`session_closed`); independent target edit still works; controlled-clock test verifies read deadline = min(remaining authorization, 60000) and refusal after expiry | Disposable processes closed |
 
 ### U5 Cleanup and performance
 
@@ -161,9 +161,9 @@ remain green.
 | --- | --- | --- | --- |
 | R1 | U1 | IN PROGRESS | S01–S05 evidence exists; full scope authorization continues in U3/U8 |
 | R2 | U3 | PASS | Event/key capture in `recorder.lua`: Win/mode events, approved normal-mode mappings resolved from pre-mapping typed stream, source unknown, unresolved/recursive marked; C01–C02 evidence |
-| R3 | U3, U4 | IN PROGRESS | U3 event/error evidence and gaps/limits implemented (C01/C04/C05); timeline paging/ordering lands in U4 |
-| R4 | U4 | NOT RUN | — |
-| R5 | U4, U5 | NOT RUN | — |
+| R3 | U3, U4 | PASS | C01/C04/C05 event/error evidence with gaps/limits; T01–T06 merged timeline with source/receive sequence, ordering, paging, truncation and coverage limits |
+| R4 | U4 | PASS | T01–T02 marker/wait/cursor lifecycle plus local `:NvimMcpDebugMark`/Stop commands; waits return last cursor on timeout without stopping capture |
+| R5 | U4, U5 | IN PROGRESS | Summary→page read, official shape, eviction/stale cursor and gap distinctions in T03–T06; lifecycle/performance evidence lands in U5 |
 | R6 | U1, U3, U8 | IN PROGRESS | U3 C03 secret scan across queue/responses/log clean; variable white-list/redaction pending U8 |
 | R7 | U1, U5, U10 | NOT RUN | U1 local revoke/disconnect paths partly covered; lifecycle/SSH pending |
 | R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
@@ -175,7 +175,7 @@ remain green.
 | R14 | U10 | NOT RUN | — |
 | R15 | U6, U11 | NOT RUN | — |
 | R16 | U6, U12 | NOT RUN | — |
-| AE1 | U3, U4, U6 | NOT RUN | — |
+| AE1 | U3, U4, U6 | IN PROGRESS | C01 transient float events and T01/T02/T05 marker/wait evidence; installed workflow + blind evaluation lands in U6 |
 | AE2 | U1, U5 | NOT RUN | U1 revoke/deny basics present; full cached-frame and reconnect checks pending U5 |
 | AE3 | U7, U8 | NOT RUN | — |
 | AE4 | U9 | NOT RUN | — |
@@ -189,7 +189,7 @@ remain green.
 | U1 | PASS | Implemented `recording.rs` session lifecycle/consent, target-side reservation/commands (`ui.lua`, `init.lua`), `debug_session` start/status/stop/clear tool schema/docs, routing and tests. |
 | U2 | PASS | Implemented `tests/debug_probe.rs`, `src/testdata/debug/runtime/probe.lua`, vendored fixed OSV fixture and `docs/reports/lua-debug-probe.md`; all P01–P06 executed on disposable processes. |
 | U3 | PASS | Implemented target recorder (`recorder.lua`), transient fixture, filtered keys/events/errors/UI attach, incremental Rust pull and background ownership monitor; C01–C05 tests pass and U1 regression passes. |
-| U4 | NOT RUN | — |
+| U4 | PASS | Added `timeline.rs`, wait/mark/read actions, local `:NvimMcpDebugMark`, bounded cursors/filters, eviction/around-event handling, unit tests and T01–T06 integration tests; U1/U3 regressions pass. |
 | U5 | NOT RUN | — |
 | U6 | NOT RUN | — |
 | U7 | NOT RUN | — |

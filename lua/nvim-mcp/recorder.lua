@@ -495,6 +495,24 @@ function M.stop(handle_id, reason)
     return { stopped = true, state = session.state, stop_reason = reason }
 end
 
+function M.mark(handle_id, label)
+    local session = sessions[handle_id]
+    if not session then
+        return { marked = false, reason = "unknown capture session" }
+    end
+    if session.state ~= "active" then
+        return { marked = false, reason = "capture is not recording", state = session.state }
+    end
+    local marker = {
+        type = "marker",
+        origin = "local",
+        source = "editor",
+        label = truncate_text(label and tostring(label) or "local-marker", 256),
+    }
+    push_entry(session, marker)
+    return { marked = true, marker = vim.deepcopy(marker), source_seq = marker.source_seq }
+end
+
 function M.release(handle_id, reason)
     local session = sessions[handle_id]
     if not session then

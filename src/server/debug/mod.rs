@@ -18,6 +18,7 @@ pub mod sandbox;
 pub mod session;
 pub mod snapshot;
 pub mod terminal;
+pub mod timeline;
 pub mod tests;
 pub mod tools;
 
