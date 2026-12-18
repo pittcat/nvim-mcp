@@ -119,6 +119,30 @@ async fn start_capture(
     ))
 }
 
+async fn start_calls_capture(
+    session: &mut McpSession,
+    connection_id: &str,
+    fixture: &std::path::Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let started = session
+        .call(
+            "debug_session",
+            json!({
+                "action": "start",
+                "connection_id": connection_id,
+                "capture": ["calls"],
+                "duration_ms": 120000,
+                "filters": {"calls": {"files": [fixture.display().to_string()]}}
+            }),
+        )
+        .await?;
+    assert_eq!(started["data"]["state"], json!("recording"), "{started}");
+    Ok((
+        started["data"]["session_id"].as_str().unwrap().to_string(),
+        started["data"]["handle_id"].as_str().unwrap().to_string(),
+    ))
+}
+
 async fn stop_and_clear(
     session: &mut McpSession,
     session_id: &str,
@@ -513,6 +537,126 @@ async fn l05_performance_matrix_baseline_capture_shortcut_and_idle()
     assert!(
         key_p95_delta <= 5.0,
         "shortcut capture p95 delta {key_p95_delta:.3} ms exceeds 5 ms: {summary}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn l07_directed_call_tracing_latency_within_budget() -> Result<(), Box<dyn std::error::Error>>
+{
+    const ROUNDS: usize = 5;
+    const ACTIONS: usize = 1000;
+    const WARMUP: usize = 100;
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path().join("call_perf.lua");
+    let fixture_source = r#"local M = {}
+function M.work()
+    local value = 1
+    return value
+end
+return M
+"#;
+    std::fs::write(&fixture, fixture_source)?;
+    let target = start_target(dir.path(), "call_overhead")?;
+    let mut session = McpSession::start().await?;
+    let conn = connect(&mut session, &target).await?;
+    set_allow(&mut session, &conn).await?;
+    exec_lua(
+        &mut session,
+        &conn,
+        &format!(
+            "local M = dofile({}); _G.CALLS_PERF = M; return true",
+            serde_json::to_string(&fixture.display().to_string())?
+        ),
+    )
+    .await?;
+    let action = "local value = _G.CALLS_PERF.work(); return value";
+    let mcp_pid = session.pid().ok_or("missing MCP pid")?;
+    let nvim_pid = target.child.id();
+
+    timed_round(&mut session, &conn, action, WARMUP).await?;
+    let (warm_session, _warm_handle) = start_calls_capture(&mut session, &conn, &fixture).await?;
+    timed_round(&mut session, &conn, action, WARMUP).await?;
+    stop_and_clear(&mut session, &warm_session).await?;
+
+    let mut baseline_rounds = Vec::new();
+    let mut capture_rounds = Vec::new();
+    let mut report_rounds = Vec::new();
+    for round in 0..ROUNDS {
+        let (session_id, _handle) = start_calls_capture(&mut session, &conn, &fixture).await?;
+        let (mut samples, last) = timed_round(&mut session, &conn, action, ACTIONS).await?;
+        let (p50, p95, max) = percentiles(&mut samples);
+        let status = session
+            .call(
+                "debug_session",
+                json!({"action": "status", "session_id": session_id}),
+            )
+            .await?;
+        let captured = &status["data"]["captured"];
+        assert_eq!(captured["target_dropped"]["total"], json!(0), "{captured}");
+        assert_eq!(captured["evicted"]["total"], json!(0), "{captured}");
+        assert_eq!(
+            captured["count"],
+            json!(ACTIONS * 2),
+            "each traced action must yield one enter and one return: {captured}"
+        );
+        let calls = &captured["coverage"]["calls"];
+        assert_eq!(calls["stats"]["faults"], json!(0), "{captured}");
+        assert!(
+            calls["stats"]["calls"].as_u64().unwrap_or(0) >= ACTIONS as u64,
+            "{captured}"
+        );
+        stop_and_clear(&mut session, &session_id).await?;
+        report_rounds.push(json!({
+            "kind": "calls",
+            "round": round,
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "max_ms": max,
+            "mcp_cpu_percent": cpu_percent(mcp_pid)?,
+            "mcp_rss_kib": rss_kib(mcp_pid)?,
+            "nvim_cpu_percent": cpu_percent(nvim_pid)?,
+            "nvim_rss_kib": rss_kib(nvim_pid)?,
+            "target_dropped": captured["target_dropped"]["total"],
+            "evicted": captured["evicted"]["total"],
+            "observed_state": last["result"],
+        }));
+        capture_rounds.push(p95);
+
+        let (mut samples, last) = timed_round(&mut session, &conn, action, ACTIONS).await?;
+        let (p50, p95, max) = percentiles(&mut samples);
+        report_rounds.push(json!({
+            "kind": "baseline_calls",
+            "round": round,
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "max_ms": max,
+            "mcp_cpu_percent": cpu_percent(mcp_pid)?,
+            "mcp_rss_kib": rss_kib(mcp_pid)?,
+            "nvim_cpu_percent": cpu_percent(nvim_pid)?,
+            "nvim_rss_kib": rss_kib(nvim_pid)?,
+            "target_dropped": 0,
+            "evicted": 0,
+            "observed_state": last["result"],
+        }));
+        baseline_rounds.push(p95);
+    }
+    let deltas: Vec<f64> = capture_rounds
+        .iter()
+        .zip(baseline_rounds.iter())
+        .map(|(on, off)| on - off)
+        .collect();
+    let delta = median(deltas);
+    let summary = json!({
+        "baseline_p95_ms": baseline_rounds,
+        "capture_p95_ms": capture_rounds,
+        "median_p95_delta_ms": delta,
+        "rounds": report_rounds,
+    });
+    println!("U7_L07_LATENCY {}", serde_json::to_string(&summary)?);
+    assert!(
+        delta <= 15.0,
+        "call tracing p95 delta {delta:.3} ms exceeds 15 ms: {summary}"
     );
     Ok(())
 }

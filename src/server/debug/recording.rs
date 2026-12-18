@@ -23,13 +23,14 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use crate::neovim::ui::UiRuntime;
-use crate::server::core::{NeovimMcpServer, identity_scope_for};
+use crate::server::core::{NeovimMcpServer, SharedNeovimClient, identity_scope_for};
 
 use super::live::{
     DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
     plugin_call_shared, probe_identity_dedicated, resolve_target,
 };
 use super::session::ConnectionRef;
+use super::source::{SourceRegistry, calls_filters_configured};
 use super::timeline::{
     DEFAULT_READ_LIMIT, DEFAULT_WAIT_MS, MAX_READ_LIMIT, MAX_WAIT_MS, ReadFilter, Timeline,
     TimelineError, compact_summary, normalize_wait_until,
@@ -246,6 +247,7 @@ pub struct RecordingSession {
     pub dedicated: Arc<DedicatedClient>,
     pub ui: StdMutex<Option<Arc<UiRuntime>>>,
     pub ui_attached: AtomicBool,
+    sources: StdMutex<SourceRegistry>,
     changes: tokio::sync::watch::Sender<u64>,
     inner: AsyncMutex<RecordingInner>,
     invalidated: AtomicBool,
@@ -254,6 +256,20 @@ pub struct RecordingSession {
 }
 
 impl RecordingSession {
+    fn enrich_source_entry(&self, entry: &mut Value) {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enrich_entry(entry);
+    }
+
+    fn source_summary(&self) -> Value {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .summary()
+    }
+
     pub fn scope_names(&self) -> Vec<&'static str> {
         self.scopes.iter().map(|scope| scope.as_str()).collect()
     }
@@ -340,6 +356,7 @@ impl RecordingSession {
             "cleanup": inner.cleanup,
             "captured": inner.summary(),
             "ui": self.describe_ui(inner),
+            "sources": self.source_summary(),
         })
     }
 }
@@ -615,6 +632,13 @@ async fn start_session(
     let resolved = resolve_target(server, req.connection_id.as_deref(), req.target.as_deref())
         .map_err(LiveDenied::into_mcp)?;
     let scopes = normalize_scopes(req.capture.clone());
+    if scopes.contains(&CaptureScope::Calls) && !calls_filters_configured(req.filters.as_ref()) {
+        return Err(denied(
+            "invalid_params",
+            "calls capture requires filters.calls.files or filters.calls.roots naming at least one traced file or directory",
+            json!({ "connection_id": resolved.connection_id, "scope": "calls" }),
+        ));
+    }
     let scope_names: Vec<String> = scopes
         .iter()
         .map(|scope| scope.as_str().to_string())
@@ -1185,6 +1209,7 @@ async fn start_session(
         }
     }
 
+    let source_registry = SourceRegistry::new(identity.cwd.as_deref(), req.filters.as_ref());
     let recording = Arc::new(RecordingSession {
         id: session_id.clone(),
         handle_id: handle_id.clone(),
@@ -1206,6 +1231,7 @@ async fn start_session(
         dedicated,
         ui: StdMutex::new(ui_runtime),
         ui_attached: AtomicBool::new(ui_attached),
+        sources: StdMutex::new(source_registry),
         changes: tokio::sync::watch::channel(0).0,
         inner: AsyncMutex::new(RecordingInner {
             state: CaptureState::Recording,
@@ -1315,6 +1341,33 @@ async fn pull_target(
         Duration::from_millis(800),
     )
     .await;
+    apply_pull_result(session, inner, result).await
+}
+
+async fn pull_target_shared(
+    session: &RecordingSession,
+    inner: &mut RecordingInner,
+    client: &SharedNeovimClient,
+) -> Result<(), McpError> {
+    let result = plugin_call_shared(
+        client,
+        "capture_pull",
+        vec![
+            json!(session.handle_id),
+            json!(inner.next_source_seq),
+            json!(512),
+        ],
+        Duration::from_millis(800),
+    )
+    .await;
+    apply_pull_result(session, inner, result).await
+}
+
+async fn apply_pull_result(
+    session: &RecordingSession,
+    inner: &mut RecordingInner,
+    result: Result<Value, LiveDenied>,
+) -> Result<(), McpError> {
     let value = match result {
         Ok(value) => value,
         Err(error) if error.code == "target_rpc_failed" => return Ok(()),
@@ -1329,7 +1382,8 @@ async fn pull_target(
     let mut added = 0usize;
     if let Some(entries) = value.get("entries").and_then(Value::as_array) {
         for entry in entries {
-            let entry = entry.clone();
+            let mut entry = entry.clone();
+            session.enrich_source_entry(&mut entry);
             if let Some(source_seq) = entry.get("source_seq").and_then(Value::as_u64)
                 && source_seq > inner.next_source_seq
             {
@@ -1360,6 +1414,32 @@ async fn pull_target(
         session.notify();
     }
     Ok(())
+}
+
+/// Drain active capture queues after a normal `exec_lua` tool call returns.
+///
+/// The independent client is waiting for the action response while the
+/// target is idle, so pulling over the same shared connection avoids starving
+/// the background dedicated monitor during rapid scripted interactions and
+/// keeps the short target queue from overflowing.
+pub async fn drain_for_exec_lua(
+    server: &NeovimMcpServer,
+    connection_id: &str,
+    client: &SharedNeovimClient,
+) {
+    let recordings = server
+        .debug_session
+        .recordings_for_connection(connection_id);
+    for recording in recordings {
+        let Ok(mut inner) = timeout(Duration::from_millis(120), recording.inner.lock()).await
+        else {
+            continue;
+        };
+        if inner.state != CaptureState::Recording || inner.release_attempted {
+            continue;
+        }
+        let _ = pull_target_shared(&recording, &mut inner, client).await;
+    }
 }
 
 /// Frozen copies keep a local revocation entry on the target. After the
@@ -1690,9 +1770,9 @@ async fn refresh_session(
 }
 
 async fn monitor_loop(server: NeovimMcpServer, weak: Weak<RecordingSession>) {
-    let mut tick = 0u64;
+    let mut tick = 1u64;
     loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let Some(session) = weak.upgrade() else {
             break;
         };
@@ -1763,7 +1843,7 @@ async fn monitor_tick(
             }
             // Check local stop/revoke/expiry about once a second. Revocation is
             // checked before pulling so no new data is collected after it.
-            if tick % 20 == 0 {
+            if tick % 40 == 0 {
                 match plugin_call(
                     &session.dedicated,
                     "capture_status",
@@ -1873,7 +1953,7 @@ async fn monitor_tick(
                 }
             }
             // Heartbeat every 2 seconds renews the target's 10-second lease.
-            if tick % 40 == 0 && inner.state == CaptureState::Recording {
+            if tick % 80 == 0 && inner.state == CaptureState::Recording {
                 match plugin_call(
                     &session.dedicated,
                     "capture_heartbeat",
@@ -1967,7 +2047,7 @@ async fn monitor_tick(
             false
         }
         CaptureState::Frozen => {
-            if tick % 20 == 0 {
+            if tick % 40 == 0 {
                 let _ = check_frozen_revocation(server, session, inner).await;
                 if inner.state == CaptureState::Closed {
                     return true;
@@ -2473,6 +2553,7 @@ async fn read_session(
         "available": { "from": available_from, "to": available_to },
         "retained_until": retained_until,
         "cleared": inner.cleared,
+        "sources": session.source_summary(),
     });
     let page_info = json!({
         "returned": page.records.len(),

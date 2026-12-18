@@ -529,6 +529,8 @@ fn plugin_response(value: Value) -> Result<Value, LiveDenied> {
             "not_reserved" => "not_reserved",
             "authorization_revoked" => "authorization_revoked",
             "invalid_params" => "invalid_params",
+            "hook_conflict" => "hook_conflict",
+            "unsupported_capability" => "unsupported_capability",
             _ => "plugin_call_failed",
         };
         return Err(LiveDenied::new(mapped, message.to_string()));

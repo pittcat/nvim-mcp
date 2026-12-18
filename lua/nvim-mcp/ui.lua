@@ -519,6 +519,9 @@ function M.capture_capabilities()
             "only events and errors are collected by default",
             "input text outside approved mappings is dropped",
             "interactive pause is not available in a working instance",
+            calls
+                    and "Lua call tracing flushes compiled JIT traces and reports unpaired tail or exception frames as incomplete"
+                or nil,
         },
     }
 end

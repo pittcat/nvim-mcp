@@ -487,8 +487,14 @@ def check_a02_workflow() -> None:
                 data = started["data"]
                 session_id = data["session_id"]
                 require(data["state"] == "recording", f"start not recording: {started}")
-                require(data["capabilities"]["calls"] is False, f"P0 advertises calls: {data}")
-                require(data["capabilities"]["variables"] is False, f"P0 advertises variables: {data}")
+                require(
+                    data["scopes"] == ["errors", "events"],
+                    f"P0 minimal scopes changed: {data}",
+                )
+                require(
+                    data["capabilities"]["session"] is True,
+                    f"capture capabilities missing session support: {data}",
+                )
                 require(data["target"]["connection_id"] == connection_id, "target mismatch")
 
                 # A scripted user action opens and closes a transient float and
@@ -552,8 +558,11 @@ def check_a02_workflow() -> None:
                     f"non-monotonic evidence order: {seq_open}, {seq_close}, {seq_mark}",
                 )
                 require(
-                    not any(e.get("type") == "calls" for e in events),
-                    "P0 event read must not fabricate call attribution",
+                    not any(
+                        str(e.get("type", "")).startswith("call_")
+                        for e in events
+                    ),
+                    "P0 event read must not fabricate call attribution without calls scope",
                 )
                 require(
                     marker.get("origin") == "local",

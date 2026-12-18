@@ -396,7 +396,53 @@ local function install_errors(session)
     )
 end
 
+local function get_runtime()
+    local ok, rt = pcall(require, "nvim-mcp.runtime")
+    if ok and type(rt) == "table" then
+        return rt
+    end
+    return nil
+end
+
+local function runtime_coverage(session)
+    if not session.runtime_mod then
+        return nil
+    end
+    if session.runtime_final then
+        return vim.deepcopy(session.runtime_final)
+    end
+    local rt = session.runtime_mod
+    if type(rt.describe) ~= "function" then
+        return nil
+    end
+    local ok, status = pcall(rt.describe, session.handle_id)
+    if not ok or type(status) ~= "table" then
+        return nil
+    end
+    local hook_state = status.hook_state
+    if (hook_state == "replaced" or hook_state == "removed") and not session.hook_invalidity_reported then
+        session.hook_invalidity_reported = true
+        record_gap(
+            session,
+            "calls",
+            hook_state == "replaced" and "hook_replaced" or "hook_removed",
+            "the Lua debug hook is no longer owned by this capture"
+        )
+    end
+    return status
+end
+
 local function detach_collectors(session)
+    if session.runtime_active then
+        local rt = session.runtime_mod or get_runtime()
+        if rt and type(rt.stop) == "function" then
+            local ok, result = pcall(rt.stop, session.handle_id)
+            if ok and type(result) == "table" then
+                session.runtime_final = result
+            end
+        end
+        session.runtime_active = false
+    end
     if session.group then
         pcall(vim.api.nvim_del_augroup_by_id, session.group)
         session.group = nil
@@ -415,12 +461,14 @@ local function detach_collectors(session)
 end
 
 function M.capabilities()
+    local rt = get_runtime()
+    local calls_available = rt ~= nil and type(rt.available) == "function" and rt.available() == true
     return {
         events = true,
         errors = true,
         ui = true,
         keys = type(vim.on_key) == "function",
-        calls = false,
+        calls = calls_available,
         variables = false,
     }
 end
@@ -456,6 +504,43 @@ function M.start(opts)
         expires_at_ms = opts.expires_at_ms,
     }
     sessions[handle_id] = session
+    local runtime_started = nil
+    if has_scope(session, "calls") then
+        local rt = get_runtime()
+        if not rt or type(rt.start) ~= "function" or not rt.available() then
+            detach_collectors(session)
+            sessions[handle_id] = nil
+            return {
+                error = {
+                    code = "unsupported_capability",
+                    message = "Lua call tracing runtime is unavailable in this target",
+                },
+            }
+        end
+        local result = rt.start(handle_id, {
+            filters = session.filters,
+            cwd = vim.fn.getcwd(),
+            emit = function(entry)
+                if sessions[handle_id] == session then
+                    push_entry(session, entry)
+                end
+            end,
+            gap = function(channel, reason, detail)
+                if sessions[handle_id] == session then
+                    record_gap(session, channel, reason, detail)
+                end
+            end,
+        })
+        if type(result) == "table" and result.error then
+            detach_collectors(session)
+            sessions[handle_id] = nil
+            return { error = result.error }
+        end
+        session.runtime_mod = rt
+        session.runtime_active = true
+        session.runtime_start = result
+        runtime_started = result
+    end
     if has_scope(session, "events") then
         install_events(session)
     end
@@ -466,18 +551,22 @@ function M.start(opts)
     if has_scope(session, "errors") then
         install_errors(session)
     end
+    local coverage = {
+        caught_exceptions = "caught Lua exceptions without a message are not observable in message history",
+        ui = "UI frames are retained by the MCP server frame history and are not queued as target events",
+        keys = "only allowlisted normal-mode shortcuts are recorded as action identifiers; source is always unknown",
+        input_text = "insert, command-line, terminal, prompt and pasted text is never stored",
+    }
+    if runtime_started and runtime_started.coverage then
+        coverage.calls = runtime_started.coverage
+    end
     return {
         started = true,
         handle_id = handle_id,
         scopes = session.scopes,
         keys = keys_available,
         queue = { max_entries = MAX_ENTRIES, max_bytes = MAX_BYTES },
-        coverage = {
-            caught_exceptions = "caught Lua exceptions without a message are not observable in message history",
-            ui = "UI frames are retained by the MCP server frame history and are not queued as target events",
-            keys = "only allowlisted normal-mode shortcuts are recorded as action identifiers; source is always unknown",
-            input_text = "insert, command-line, terminal, prompt and pasted text is never stored",
-        },
+        coverage = coverage,
     }
 end
 
@@ -549,6 +638,14 @@ function M.pull(handle_id, after_seq, limit, consume)
             },
         }
     end
+    local calls_coverage = runtime_coverage(session)
+    local suspended_runtime = nil
+    if session.runtime_mod and type(session.runtime_mod.suspend) == "function" then
+        local ok_suspend, suspended = pcall(session.runtime_mod.suspend, session.handle_id)
+        if ok_suspend and type(suspended) == "table" and suspended.suspended then
+            suspended_runtime = session.runtime_mod
+        end
+    end
     local max_entries = math.max(1, math.min(tonumber(limit) or 200, MAX_ENTRIES))
     local entries = {}
     local next_seq = after
@@ -556,7 +653,9 @@ function M.pull(handle_id, after_seq, limit, consume)
     for _, entry in ipairs(session.entries or {}) do
         local seq = tonumber(entry.source_seq) or 0
         if seq > after then
-            entries[#entries + 1] = vim.deepcopy(entry)
+            -- The RPC layer serializes returned tables; avoid deep-copying
+            -- every queued entry on the target's single Lua thread.
+            entries[#entries + 1] = entry
             next_seq = seq
             last_returned_seq = seq
             if #entries >= max_entries then
@@ -587,18 +686,25 @@ function M.pull(handle_id, after_seq, limit, consume)
         session.bytes = retained_bytes
         session.consumed_total = (session.consumed_total or 0) + consumed_now
     end
+    local coverage = {
+        caught_exceptions = "caught Lua exceptions without a message are not observable in message history",
+        ui = "UI frames are retained by the MCP server frame history and are not queued as target events",
+        keys = "only allowlisted normal-mode shortcuts are recorded as action identifiers; source is always unknown",
+        input_text = "insert, command-line, terminal, prompt and pasted text is never stored",
+    }
+    if suspended_runtime and type(suspended_runtime.resume) == "function" then
+        pcall(suspended_runtime.resume, session.handle_id)
+    end
+    if calls_coverage then
+        coverage.calls = calls_coverage
+    end
     return {
         entries = entries,
         next_seq = next_seq,
         state = session.state,
         dropped = snapshot_dropped(session),
         gaps = vim.deepcopy(session.gaps or {}),
-        coverage = {
-            caught_exceptions = "caught Lua exceptions without a message are not observable in message history",
-            ui = "UI frames are retained by the MCP server frame history and are not queued as target events",
-            keys = "only allowlisted normal-mode shortcuts are recorded as action identifiers; source is always unknown",
-            input_text = "insert, command-line, terminal, prompt and pasted text is never stored",
-        },
+        coverage = coverage,
         queue = {
             count = #(session.entries or {}),
             bytes = session.bytes or 0,

@@ -17,9 +17,10 @@ pub mod replay;
 pub mod sandbox;
 pub mod session;
 pub mod snapshot;
+pub mod source;
 pub mod terminal;
-pub mod timeline;
 pub mod tests;
+pub mod timeline;
 pub mod tools;
 
 #[cfg(all(test, unix))]

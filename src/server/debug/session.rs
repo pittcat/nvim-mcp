@@ -767,6 +767,14 @@ impl DebugSession {
             .map(|(_, recording)| recording)
     }
 
+    pub fn recordings_for_connection(&self, connection_id: &str) -> Vec<Arc<RecordingSession>> {
+        self.recordings
+            .iter()
+            .filter(|entry| entry.value().connection.connection_id == connection_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .collect()
+    }
+
     pub fn list_recordings(&self) -> Vec<serde_json::Value> {
         let mut list: Vec<serde_json::Value> = self
             .recordings

@@ -745,6 +745,7 @@ impl NeovimMcpServer {
             }
             None => client.execute_lua(&code).await?,
         };
+        crate::server::debug::recording::drain_for_exec_lua(self, &connection_id, &client).await;
         tracing::debug!(context_id = %context_id, "Lua executed successfully");
 
         let payload = if format == "json" {
