@@ -110,6 +110,28 @@ with the old digest. The digest proves the inputs match the plan; it does not
 prove the user read the plan and does not freeze file contents at a path.
 `data_dirs` are added to the runtimepath in place, not read-only.
 
+## Live capture consent
+
+Transient live capture through `debug_session` is opt-in on the working
+instance. Before calling its `start` action, identify the exact target and
+generation, choose only the scopes the question needs, and tell the user the
+scopes, capture duration and read-only window after a normal stop. The target
+must show the local `nvim-mcp.ui` consent prompt. Never inject or fake approval
+fields, never set the test automation decision variable in a user instance,
+and never use `exec_lua`, `nvim_input` or a UI grant to answer the prompt.
+A denial, timeout, missing or old plugin, ambiguous target, busy capture owner
+or unsupported scope leaves no half-created session; stop and report the
+distinct error. One capture owner exists per instance, and a `session_id` is
+private to the MCP session that created it. The user can inspect, stop or
+revoke capture locally with `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and
+`:NvimMcpDebugRevoke`; a local marker command inserts evidence with local
+origin. After a refusal, revocation, expiry, disconnect or target replacement,
+do not retry by bypassing the tool or reuse the old session; ask for fresh
+consent only if the user wants another capture. Stop and clear when finished,
+and treat `pending` or `failed` cleanup as an unproven cleanup warning rather
+than success. Capture authorization does not grant arbitrary execution or
+input, and a UI capture scope does not grant `debug_ui` input permission.
+
 ## Branch on server and host capabilities
 
 Check the actual tool schema and resource list before using a newer capability.
@@ -136,6 +158,12 @@ Never assume a binary or MCP host matches the skill version.
   subscriptions and the server lists the per-connection resources. Without
   subscription support, read resources or call tools on demand; never claim
   that a resident listener is active.
+- **Live capture:** use `debug_session` only when the tool schema advertises it
+  and the target reports a compatible capture capability. If either side is
+  older, say which capability is missing and use static probes or the older
+  bounded trace/snapshot workflow; never fabricate an event sequence or
+  simulate consent.
+
 - **External sync:** hooks and the `open` command are standalone CLI actions
   the user configures explicitly. Skill installation never edits client
   configuration, enables hooks, enables marks or starts subscriptions. If the

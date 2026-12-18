@@ -10,7 +10,9 @@ what could not be checked. It does not restart Neovim and does not change
 configuration.
 
 Read `references/connection-safety.md` first. Read
-`references/symptoms.md` for the symptom-to-probe table.
+`references/symptoms.md` for the symptom-to-probe table. For a transient fault
+that has already disappeared, read `references/live-debug.md` before
+requesting live capture.
 
 ## Workflow
 
@@ -51,6 +53,40 @@ Mapping probes take a `mode` and `lhs`; pass `buffer` and `window` when the
 answer may be local. Option probes refuse a window and buffer that do not
 belong together. Listing probes never switch windows, run callbacks, execute
 commands or load modules.
+
+## Transient faults and live capture
+
+When the user reports that something flashed past, the editor stayed usable
+and static probes now show only the aftermath, use `debug_session` instead of
+guessing from the current state or repeated polling. Read
+`references/live-debug.md` for the full consent, cursor, gap and cleanup
+contract.
+
+1. Identify and bind one target first. Ask the user when two instances share
+   the project or directory; never choose the first connection.
+2. Start with the smallest scopes (`capture: ["events", "errors"]`, optionally
+   `ui` or `keys`). Do not request `calls` or `variables` unless the published
+   server schema and target capabilities advertise them. Explain the target,
+   scopes, duration and read-only window before calling `action: "start"`.
+3. The target must show the local confirmation prompt through the
+   `nvim-mcp.ui` plugin. A denial, cancellation, timeout, missing/old plugin,
+   ambiguous target, busy owner or unsupported scope leaves no session. Stop
+   after any refusal and report the exact error; never bypass it with
+   `exec_lua`, `nvim_input` or a hidden auto-approval.
+4. Ask the user to reproduce the action and run the local marker command if
+   useful. Use `action: "wait"` from the returned cursor for a marker, error or
+   event; timeout returns the last cursor without stopping capture. Page with
+   `action: "read"` and `cursor`, and bound `limit`. Report source/receive
+   sequence, window/event/error evidence and any coverage gap. A P0 capture
+   cannot identify a callback that was not recorded: report the caller as
+   unknown rather than inferring it from nearby events.
+5. When done, call `action: "stop"` and report whether cleanup is `confirmed`,
+   `pending` or `failed`; read any frozen page within the read window, then
+   `action: "clear"` when the copy is no longer needed. Local commands
+   `:NvimMcpDebugStatus`, `:NvimMcpDebugStop`, `:NvimMcpDebugRevoke` and
+   `:NvimMcpDebugMark` belong to the user. Revocation, disconnect or expiry
+   makes reads and waits fail without returning cached evidence; never reuse
+   the session after reconnect.
 
 ## Temporary observation
 
@@ -142,7 +178,10 @@ modification marks while review marks stay until cleared by batch.
 
 ## Limits
 
-- A static probe cannot prove that a callback ran; use `debug_trace`.
+- A static probe cannot prove that a callback ran; use `debug_trace` for a
+  bounded event check or `debug_session` for a transient live capture. P0
+  capture records that an event/window/error appeared; it does not name the
+  callback that ran.
 - Plugin state comes from the loaded manager's own table; an unsupported
   manager yields directory evidence with an unknown load state.
 - Highlight and Tree-sitter answers only use parsers already attached to the

@@ -74,6 +74,17 @@ and produce no input; fixed-frame resources are not subscribable. Treat
 authorization failures as JSON-RPC errors with stable `error_type` data and
 never bypass them with `exec_lua`.
 
+## Live capture capability check
+
+Before routing a transient-fault request to `nvim-debug`, inspect the
+`debug_session` schema and the target capabilities. If the tool exists, the
+capture requires explicit user consent through the local `nvim-mcp.ui` prompt,
+one target generation, bounded scopes and cleanup; the skill document in
+`nvim-debug` holds the workflow. Never assume an older server has this tool:
+when it is missing, report that live capture is unavailable and fall back to
+the read-only probes or `debug_trace` the schema actually advertises. Do not
+bypass a refusal or use `exec_lua` to answer or fake consent.
+
 ## Resources and subscriptions
 
 For a bound connection, read `nvim-session://{connection_id}`,

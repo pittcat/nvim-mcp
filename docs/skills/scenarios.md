@@ -412,3 +412,25 @@ full evidence table and blocked items.
 | Regions, matching and evidence | `cargo test --test ui_regions --test ui_protocol --test terminal_pty` covers B1-B8 (including a cross-backend grapheme/ZWJ/Nerd-font column and cursor matrix), capability declarations and terminal steps; Kitty B4 matrix runs under Xvfb; `cargo test --test ui_contract` covers C1-C3 over stdio and HTTP | verified |
 | Resources and subscriptions | `cargo test --test resource_subscriptions` covers C4-C8 on stdio and HTTP, PTY resource reads, Kitty resource reads/subscriptions under Xvfb, eviction/pagination, TTL non-renewal, isolation and slow consumers; `cargo test --test ui_stress` covers 20 create/destroy rounds and A8 | verified |
 | Desktop and blind Agent gates | Real macOS/Wayland desktop runs and independent blind Agent D3-D7 tasks were not executed in this environment | BLOCKED / unverified |
+
+
+## Live debugging P0 installed workflows (2026-12-18)
+
+`skills/shared/live-debug.md` is installed as
+`nvim-debug/references/live-debug.md` and referenced from `nvim-debug`; the
+shared safety and UI references now include live-capture consent and
+observation-only UI scope rules. The deterministic installed-workflow check is
+`python3 tests/live_debug_eval.py` (5/5 checks passed in this environment).
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Artifacts and installed reference resolution | `python3 tests/live_debug_eval.py`; `cargo test --test skills_catalog --test skills_install` | verified: shared live-debug expands only into nvim-debug, references resolve outside the source tree, installed JSON examples match `tools/list` parameters/actions |
+| Clean install and old-version upgrade | `python3 tests/live_debug_eval.py` (A01); `cargo test --test skills_cli` | verified: clean directory with spaces/Chinese gets nine entries and no tenth shared skill; a simulated old `nvim-debug` conflicts without writes, `--force --dry-run` writes nothing, and `--force` restores current files while preserving user notes |
+| Installed P0 workflow | `python3 tests/live_debug_eval.py` (A02) | verified scripted workflow: real target + MCP session records WinNew/WinClosed window id 1001 at receive sequences 1/2, local marker at sequence 3, reports caller unknown because P0 calls/variables are false, and confirms cleanup |
+| Refusal branches | `python3 tests/live_debug_eval.py` (A03) | verified: deny -> `authorization_denied`, timeout -> `authorization_timeout`, missing plugin -> `plugin_missing`, forged approval still denied; every branch leaves `capture: none`, genuine retry succeeds and skill forbids `exec_lua` bypass |
+| Real PTY prompt and local revoke | `python3 tests/live_debug_eval.py` (A04) | verified: terminal Neovim displays target PID, `errors+events` capture scope, 30s/60s window and expiry; typing `y` grants capture; `:NvimMcpDebugStatus` shows active handle/scopes and `:NvimMcpDebugRevoke` clears it to `capture: none`; read after revoke returns `authorization_revoked` without evidence |
+| Independent Agent audit and blind scoring | separate history-free evaluation environment | **not run here**: A02/A03 independent Agent audit and U12 blind cases require an evaluator/Agent outside this session; scripted checks do not substitute |
+
+The PTY check emulates terminal replies to Neovim's startup capability/DSR
+queries and sends real `y`, `:NvimMcpDebugStatus` and `:NvimMcpDebugRevoke`
+input; it uses a disposable Neovim process and removes it after the run.

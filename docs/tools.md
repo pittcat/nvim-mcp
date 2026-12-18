@@ -701,7 +701,11 @@ markers. Truncated responses never claim to be complete.
     `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and `:NvimMcpDebugRevoke` show,
     stop or revoke the active capture on the target. The authorization is not
     a sandbox and does not change the target's Lua execution boundary; a
-    session handle is private to the MCP session that created it.
+    session handle is private to the MCP session that created it. In P0 this
+    tool records visible events, errors, approved shortcut actions, local and
+    Agent markers and opted-in UI frames; it does not identify or attribute a
+    Lua callback as the caller, and `calls`/`variables` capabilities are
+    published only when a later P1 target and schema support them.
 
 - **`debug_ui`**: Authorized observation, waiting, assertions and input on a
   working Neovim instance

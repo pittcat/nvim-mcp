@@ -16,6 +16,8 @@ const CONNECTION_SAFETY: &str = include_str!("../../skills/shared/connection-saf
 const CONNECTION_SAFETY_PATH: &str = "references/connection-safety.md";
 const UI_AUTOMATION: &str = include_str!("../../skills/shared/ui-automation.md");
 const UI_AUTOMATION_PATH: &str = "references/ui-automation.md";
+const LIVE_DEBUG: &str = include_str!("../../skills/shared/live-debug.md");
+const LIVE_DEBUG_PATH: &str = "references/live-debug.md";
 
 pub const SKILLS: &[Skill] = &[
     Skill {
@@ -61,6 +63,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: "references/symptoms.md",
                 contents: include_str!("../../skills/nvim-debug/references/symptoms.md"),
+            },
+            SkillFile {
+                relative_path: LIVE_DEBUG_PATH,
+                contents: LIVE_DEBUG,
             },
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,

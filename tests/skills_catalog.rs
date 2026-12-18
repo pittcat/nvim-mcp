@@ -129,6 +129,8 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                             .join("shared")
                             .join("ui-automation.md")
                             .is_file()
+                    } else if relative == "references/live-debug.md" {
+                        source_root().join("shared").join("live-debug.md").is_file()
                     } else {
                         skill_dir.join(relative).is_file()
                     };
@@ -207,6 +209,35 @@ fn ui_automation_reference_is_distributed_to_the_four_role_skills() {
 }
 
 #[test]
+fn live_debug_reference_is_distributed_to_nvim_debug_only_in_p0() {
+    let shared = fs::read_to_string(source_root().join("shared").join("live-debug.md")).unwrap();
+    for needle in [
+        "debug_session",
+        "read_grace_ms",
+        "capture_busy",
+        "collector_install_failed",
+        "unknown",
+        "NvimMcpDebugRevoke",
+        "pending",
+        "confirmed",
+    ] {
+        assert!(shared.contains(needle), "live-debug lacks {needle}");
+    }
+    let nvim_debug = fs::read_to_string(source_root().join("nvim-debug").join("SKILL.md")).unwrap();
+    assert!(nvim_debug.contains("references/live-debug.md"));
+    for name in source_skill_names() {
+        if name == "nvim-debug" {
+            continue;
+        }
+        let contents = fs::read_to_string(source_root().join(&name).join("SKILL.md")).unwrap();
+        assert!(
+            !contents.contains("references/live-debug.md"),
+            "{name} should not carry live-debug before plugin-dev regression wiring"
+        );
+    }
+}
+
+#[test]
 fn shared_safety_defines_old_server_fallbacks() {
     let contents =
         fs::read_to_string(source_root().join("shared").join("connection-safety.md")).unwrap();
@@ -218,6 +249,9 @@ fn shared_safety_defines_old_server_fallbacks() {
         "do not write Lua",
         "resident listener",
         "never edits client\n  configuration",
+        "Live capture consent",
+        "debug_session",
+        "fabricate an event sequence",
     ] {
         assert!(contents.contains(needle), "shared safety lacks: {needle}");
     }

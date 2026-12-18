@@ -79,20 +79,20 @@ remain green.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| L01 | NOT RUN | — | — |
-| L02 | NOT RUN | — | — |
-| L03 | NOT RUN | — | — |
-| L04 | NOT RUN | — | — |
-| L05 | NOT RUN | — | — |
+| L01 | PASS | `cargo test --test debug_lifecycle -- --test-threads=1 l01` (`tests/debug_lifecycle.rs`) | Revocation during pending wait, frozen page read and pending read returns `authorization_revoked`/`authorization_invalidated` within 1 second with no cached marker in the response |
+| L02 | PASS | `cargo test --test debug_lifecycle -- --test-threads=1 l02` | Independent observer sees target resources released after graceful MCP exit, connection replacement, disconnect and forced MCP kill (forced kill lease cleanup within 12 s); working target process remains alive |
+| L03 | PASS | `cargo test --test debug_lifecycle -- --test-threads=1 l03`; raw output `U5_L03` | 100 start/stop cycles left user autocmd, hook, UI size, buffer, modified flag and resource counts identical to baseline; MCP RSS median 26672→29232 KiB (+2.5 MiB) and Neovim 13120→14192 KiB (+1.0 MiB), below 10 MiB each |
+| L04 | PASS | `cargo test --test debug_lifecycle -- --test-threads=1 l04` | Forced 1300 ms target release delay made stop wait ~1 s and return `cleanup.status=pending` with a not-confirmed warning; new session activated cleanly after fault clear and old session stayed pending (late receipt never changed it) |
+| L05 | PASS | `cargo test --test debug_overhead l05_performance` (debug pass); raw `U5_L05_LATENCY`; `cargo test --test debug_overhead l05_overflow` (60.7 s, raw `U5_L05_OVERFLOW`) | Event capture median p95 delta 0.025 ms and allowlisted shortcut delta 0.130 ms (both ≤5 ms); idle groups captured 0 events and 0 drops with 0–96 KiB RSS deltas. 60 s overload: target source/retained/consumed/dropped equation and Rust receive/retained/evicted equation held, queue ≤512 entries/512 KiB, timeline retained 2000 entries with 303152 evicted, MCP/Neovim RSS growth below budget |
 
 ### U6 P0 installed workflows
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| A01 | NOT RUN | — | — |
-| A02 | NOT RUN | — | — |
-| A03 | NOT RUN | — | — |
-| A04 | NOT RUN | — | — |
+| A01 | PASS | `python3 tests/live_debug_eval.py` (A01); `cargo test --test skills_catalog --test skills_install --test skills_cli` | Clean install into path with spaces/Chinese creates nine entries and no shared skill; old `nvim-debug` conflict blocked writes, `--force --dry-run` wrote nothing, `--force` upgraded and preserved user notes; installed `references/live-debug.md` resolves, JSON examples validate against real `tools/list` schema |
+| A02 | BLOCKED | `python3 tests/live_debug_eval.py` (A02) — scripted installed workflow passed; `A02_RESULT` | Real disposable target + MCP session recorded WinNew/WinClosed for winid 1001 at receive seq 1/2 and local marker at seq 3, reported caller unknown because P0 calls/variables false, cleanup confirmed. Independent new-Agent audit required by plan is not available in this session; scripted run does not substitute |
+| A03 | BLOCKED | `python3 tests/live_debug_eval.py` (A03) — scripted refusal branches passed; `A03_RESULT` | Real tool calls distinguish `authorization_denied`, `authorization_timeout`, `plugin_missing` and forged approval remains denied; every refusal leaves `capture: none`, genuine retry works, skill forbids `exec_lua` bypass. Independent evaluator audit unavailable; scripted run does not substitute |
+| A04 | PASS | `python3 tests/live_debug_eval.py` (A04) — real PTY terminal prompt/revoke; `A04_RESULT` | PTY-hosted Neovim displayed target PID, `errors+events` capture scope, 30 s capture and 60 s read-only window; real `y` granted; `:NvimMcpDebugStatus` showed active handle/scopes, `:NvimMcpDebugRevoke` cleared to `capture: none`; MCP read after revoke returned `authorization_revoked` without evidence; target stayed responsive |
 
 ### U7 Lua call tracing and source identity
 
@@ -159,13 +159,13 @@ remain green.
 
 | Requirement | Units | Status | Evidence / gap |
 | --- | --- | --- | --- |
-| R1 | U1 | IN PROGRESS | S01–S05 evidence exists; full scope authorization continues in U3/U8 |
+| R1 | U1, U5, U6 | IN PROGRESS | S01–S05, L01–L05 and scripted A02/A03 evidence; A02/A03 independent Agent audit blocked, full P1 snapshot scope pending U8 |
 | R2 | U3 | PASS | Event/key capture in `recorder.lua`: Win/mode events, approved normal-mode mappings resolved from pre-mapping typed stream, source unknown, unresolved/recursive marked; C01–C02 evidence |
 | R3 | U3, U4 | PASS | C01/C04/C05 event/error evidence with gaps/limits; T01–T06 merged timeline with source/receive sequence, ordering, paging, truncation and coverage limits |
 | R4 | U4 | PASS | T01–T02 marker/wait/cursor lifecycle plus local `:NvimMcpDebugMark`/Stop commands; waits return last cursor on timeout without stopping capture |
-| R5 | U4, U5 | IN PROGRESS | Summary→page read, official shape, eviction/stale cursor and gap distinctions in T03–T06; lifecycle/performance evidence lands in U5 |
+| R5 | U4, U5 | PASS | Summary→page read, eviction/stale cursor, gaps in T03–T06; L01–L05 lifecycle/performance evidence, including 60 s overflow accounting and 100-cycle RSS bounds |
 | R6 | U1, U3, U8 | IN PROGRESS | U3 C03 secret scan across queue/responses/log clean; variable white-list/redaction pending U8 |
-| R7 | U1, U5, U10 | NOT RUN | U1 local revoke/disconnect paths partly covered; lifecycle/SSH pending |
+| R7 | U1, U5, U10 | IN PROGRESS | U1 local revoke/deny and U5 L01–L04 cleanup/revocation evidence; U10 SSH remote host verification pending |
 | R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
 | R9 | U7 | NOT RUN | — |
 | R10 | U8 | NOT RUN | — |
@@ -173,14 +173,14 @@ remain green.
 | R12 | U9 | NOT RUN | — |
 | R13 | U9 | NOT RUN | — |
 | R14 | U10 | NOT RUN | — |
-| R15 | U6, U11 | NOT RUN | — |
-| R16 | U6, U12 | NOT RUN | — |
-| AE1 | U3, U4, U6 | IN PROGRESS | C01 transient float events and T01/T02/T05 marker/wait evidence; installed workflow + blind evaluation lands in U6 |
-| AE2 | U1, U5 | NOT RUN | U1 revoke/deny basics present; full cached-frame and reconnect checks pending U5 |
+| R15 | U6, U11 | IN PROGRESS | U6 installed shared live-debug reference, A01 upgrade and real PTY prompt evidence; full nine-skill matrix and package gates pending U11 |
+| R16 | U6, U12 | BLOCKED | U6 scripted installed workflow and real PTY consent evidence; independent Agent/evaluator audit and U12 blind scoring require an isolated evaluation environment |
+| AE1 | U3, U4, U6 | IN PROGRESS | C01 transient float events, T01/T02/T05 markers and A02 scripted installed workflow with winid/sequence/unknown-caller evidence; independent Agent audit blocked |
+| AE2 | U1, U5, U6 | PASS | L01 revoke during wait/frozen reads returns no cached evidence within 1 s; L02–L04 cleanup/revocation; A04 real PTY local revoke returns `capture: none` and MCP read refused |
 | AE3 | U7, U8 | NOT RUN | — |
 | AE4 | U9 | NOT RUN | — |
 | AE5 | U10 | NOT RUN | — |
-| AE6 | U6, U11 | NOT RUN | — |
+| AE6 | U6, U11 | IN PROGRESS | A03 scripted refusal branches distinct and cleanup clean, A04 real prompt/revoke; independent evaluator and full U11 matrix pending |
 
 ## Unit status
 
@@ -190,8 +190,8 @@ remain green.
 | U2 | PASS | Implemented `tests/debug_probe.rs`, `src/testdata/debug/runtime/probe.lua`, vendored fixed OSV fixture and `docs/reports/lua-debug-probe.md`; all P01–P06 executed on disposable processes. |
 | U3 | PASS | Implemented target recorder (`recorder.lua`), transient fixture, filtered keys/events/errors/UI attach, incremental Rust pull and background ownership monitor; C01–C05 tests pass and U1 regression passes. |
 | U4 | PASS | Added `timeline.rs`, wait/mark/read actions, local `:NvimMcpDebugMark`, bounded cursors/filters, eviction/around-event handling, unit tests and T01–T06 integration tests; U1/U3 regressions pass. |
-| U5 | NOT RUN | — |
-| U6 | NOT RUN | — |
+| U5 | PASS | L01–L05 lifecycle, forced cleanup, delayed RPC, 100-cycle RSS and 60 s overflow suites pass; dedicated nvim client task leak fixed; monitor pull cadence tightened for zero normal-load drops. |
+| U6 | BLOCKED | A01 clean install/upgrade/schema and A04 real PTY prompt/revoke pass; shared live-debug and safety/UI guidance installed. A02/A03 scripted real-tool workflows pass but independent new-Agent audit is unavailable; scripted checks do not substitute. |
 | U7 | NOT RUN | — |
 | U8 | NOT RUN | — |
 | U9 | NOT RUN | — |
@@ -203,8 +203,8 @@ remain green.
 
 | Skill | P0/P1 status | Evidence |
 | --- | --- | --- |
-| nvim-mcp | NOT RUN | — |
-| nvim-debug | NOT RUN | — |
+| nvim-mcp | IN PROGRESS | Live capture capability-check guidance added; independent Agent route audit pending |
+| nvim-debug | BLOCKED | `references/live-debug.md` shipped and installed; A02/A03 scripted workflow evidence passes but independent evaluator audit missing; A04 real PTY prompt/revoke passes |
 | nvim-plugin-dev | NOT RUN | — |
 | nvim-config-fix | NOT RUN | — |
 | nvim-performance | NOT RUN | — |
@@ -219,12 +219,12 @@ remain green.
 | --- | --- | --- |
 | Fast feedback (`./scripts/run-test.sh -- --skip=integration_tests`) | NOT RUN | — |
 | Prototype (`cargo test --test debug_probe`) | NOT RUN | — |
-| P0 protocol suites | NOT RUN | U1 `debug_session` suite added; U3–U5 pending |
+| P0 protocol suites | PASS | `cargo test --test debug_session --test debug_capture --test debug_timeline --test debug_lifecycle` passed (6+5+6+4 tests) in current workspace; U5 L01–L05 evidence recorded |
 | P1 runtime suites | NOT RUN | — |
 | Remote (`scripts/check-ssh-debug.sh`) | NOT RUN | — |
 | Load (`cargo test --release --test debug_overhead -- --test-threads=1`) | NOT RUN | — |
 | Distribution (`skills_catalog`, `skills_cli`, `skills_install`, package script) | NOT RUN | — |
-| Behavior (`live_debug_eval.py`, `live_debug_oracle.py`) | NOT RUN | — |
+| Behavior (`live_debug_eval.py`, `live_debug_oracle.py`) | PARTIAL | `python3 tests/live_debug_eval.py` 5/5 passed (A01, A02 scripted, A03 scripted, A04 real PTY); `live_debug_oracle.py` belongs to U12 and is NOT RUN |
 | Full suite (`./scripts/run-test.sh --no-fail-fast -- --show-output`) | NOT RUN | — |
 | Quality (`cargo fmt --check`, clippy `-D warnings`, pre-commit) | NOT RUN | — |
 
@@ -236,6 +236,8 @@ remain green.
 | D-002 | Medium | U3/C04, C05 | Empty message history split into one empty line causing a false reset baseline, and scheduled callback errors were not recognized. | Use `trimempty=true`, include `vim.<name> callback:` error pattern; tested repeat/async/clear cases. | C04, C05. | CLOSED |
 | D-003 | High | U2/P06, U7/U8 | LuaJIT compiled traces skip line-hook events (9 vs 40009 events), which would silently miss hot-loop breakpoints/traces. | Recorded in U2 report; production hook must flush JIT when installing (U7/U8). | U2 P06 raw samples. | OPEN (tracked for U7) |
 | D-004 | Medium | U3/C02 | `vim.on_key` delivers post-mapping key, and programmatic input has an empty pre-mapping stream; matching raw key would misattribute synthetic input. | Match pre-mapping `typed` only; drop synthetic input; mark recursive mappings unresolved. | C02 PTY + injection test. | CLOSED |
+| D-005 | High | U5/L03 | Dedicated `NeovimClient` wrapped nvim-rs `io_handler` in a spawned task; aborting the outer task detached the inner RPC task and retained redraw buffers (~33 MiB after 100 cycles), and disconnect did not clear redraw buffers. | Store the raw `io_handler` `JoinHandle` in `NeovimConnection`, clear tracked buffers in disconnect, and release UI frame runtime on cleanup. | `tests/debug_lifecycle.rs::l03` (MCP RSS growth +2.5 MiB, Neovim +1.0 MiB, resources clean). | CLOSED |
+| D-006 | Medium | U5/L05 | 100 ms target pull cadence could drop events in a normal 1000-action capture round (34 target drops observed) although the 512-entry queue limit is fixed. | Monitor pulls every 50 ms with status/heartbeat tick counts adjusted to keep 1 s/2 s semantics. | `tests/debug_overhead.rs::l05_performance` (0 drops, event p95 delta 0.025 ms, shortcut 0.130 ms). | CLOSED |
 
 ## P2 boundary
 

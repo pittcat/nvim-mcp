@@ -11,6 +11,7 @@ say() { printf '%s\n' "$*"; }
 
 expected=(
   "skills/shared/connection-safety.md"
+  "skills/shared/live-debug.md"
   "skills/nvim-mcp/SKILL.md"
   "skills/nvim-context/SKILL.md"
   "skills/nvim-debug/SKILL.md"
@@ -96,6 +97,7 @@ check_binary() {
       test -s "$run_dir/skills/$name/SKILL.md"
     done
     test -s "$run_dir/skills/nvim-debug/references/symptoms.md"
+    test -s "$run_dir/skills/nvim-debug/references/live-debug.md"
     test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
     for rel in \
       nvim-plugin-dev/references/exploration.md \

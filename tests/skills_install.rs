@@ -97,6 +97,12 @@ fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
             source_root().join("shared").join("connection-safety.md"),
         ));
     }
+    if skill == "nvim-debug" {
+        files.push((
+            PathBuf::from("references/live-debug.md"),
+            source_root().join("shared").join("live-debug.md"),
+        ));
+    }
     if [
         "nvim-mcp",
         "nvim-debug",
@@ -150,6 +156,13 @@ fn full_install_is_byte_identical_in_a_directory_with_spaces_and_chinese() {
             .join("nvim-debug")
             .join("references")
             .join("symptoms.md")
+            .is_file()
+    );
+    assert!(
+        target
+            .join("nvim-debug")
+            .join("references")
+            .join("live-debug.md")
             .is_file()
     );
     for relative in [
@@ -590,6 +603,13 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
         );
         if skill == "nvim-debug" {
             assert!(skill_dir.join("references").join("symptoms.md").is_file());
+            assert!(skill_dir.join("references").join("live-debug.md").is_file());
+            assert!(skill_md.contains("references/live-debug.md"));
+        } else {
+            assert!(
+                !skill_dir.join("references").join("live-debug.md").exists(),
+                "{skill} should not install live-debug before U11"
+            );
         }
         let ui_automation = skill_dir.join("references").join("ui-automation.md");
         if [

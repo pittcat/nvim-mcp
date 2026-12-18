@@ -1300,6 +1300,7 @@ mod tests {
             "references/regression.md",
             "templates/",
             "references/ui-automation.md",
+            "references/live-debug.md",
             "refresh_basis",
             "capabilities.supports",
             "region_boundary",

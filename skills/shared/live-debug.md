@@ -1,0 +1,158 @@
+# Live transient-fault capture (P0)
+
+Use `debug_session` for a fault that already happened or flashes past before
+static probes, `debug_trace` or `debug_snapshot` can answer. It records a
+bounded copy of filtered events, error messages, approved normal-mode shortcut
+actions and, when explicitly granted, UI frames from one working Neovim
+instance. It does not pause the editor, replace a sandbox, execute arbitrary
+code or add a callback attribution mechanism.
+
+## Before starting
+
+1. Identify and bind one instance through `nvim-mcp` evidence: verified pid,
+   working directory, buffer and connection generation. A socket path alone is
+   not proof. If two instances share the directory or project, stop and ask
+   the user to choose an explicit connection; every candidate must report no
+   collector until then.
+2. Check the advertised `debug_session` schema and target `capabilities`. A
+   scope listed as unsupported (`calls`, `variables`, or a missing P1
+   capability) must not be requested or promised as an available workflow.
+3. Choose the smallest scopes that answer the question:
+   - `events` and `errors` are the default for "it flashed and disappeared";
+   - `keys` records only allowlisted normal-mode shortcut action identifiers,
+     never raw typed text, insert-mode keys or the caller;
+   - `ui` attaches the server's own temporary UI frame observer; it is separate
+     from `debug_ui` input/observe grants and never grants input;
+   - `variables` is not a P0 capability;
+   - `calls` requires the P1 call-tracing capability when the server and target
+     plugin both publish it. In P0, report a callback's identity as unknown.
+4. Explain the requested target, scopes, duration and the read-only window
+   before starting. The target must show the local `nvim-mcp.ui` confirmation
+   prompt. Never set or simulate `nvim_mcp_ui_auto_decision`, inject approval
+   fields, use `exec_lua` to answer the prompt or work around a denial.
+5. There is one capture owner per instance. A second client receives
+   `capture_busy`; it must not stop, read or clear the first owner's session.
+
+## Start, wait and read
+
+A start request names the target `connection_id` (or explicit `target`), the
+`capture` scopes, `duration_ms` and optional `filters`. Use the schema's exact
+parameter names. The response contains `session_id`, `handle_id`, the bound
+target/connection/generation, granted scopes, deadlines, capabilities, the
+`read_grace_ms` read-only window after a normal stop and cleanup state. Keep
+the session bound to the MCP session and target generation that created it.
+
+```json
+{
+  "action": "start",
+  "connection_id": "<connection_id>",
+  "capture": ["events", "errors"],
+  "duration_ms": 120000
+}
+```
+
+Refusals are distinct and leave no half-created owner: denial/cancel reports
+`permission_denied` or `capture_denied`; an unanswered prompt is an approval
+timeout; missing/old plugin reports `plugin_missing` or
+`plugin_incompatible`; ambiguous targets fail before reservation; unsupported
+scope reports `unsupported_capability`; a failed collector reports
+`collector_install_failed` and rolls back. Stop after a refusal. Ask for an
+explicit new authorization only when the user requests a retry; never switch
+to `exec_lua`, `debug_ui` input or another tool as a silent substitute.
+
+Ask the user to reproduce the fault and, when useful, run a local mark on the
+target: `:NvimMcpDebugMark <label>`. A mark typed by the Agent is recorded with
+origin `agent`; the target-side mark has origin `local`. Neither proves what
+the user intended by itself. Wait from the last cursor for a marker, error or
+event with `wait`; a timeout returns `timed_out: true` and the last cursor
+without stopping capture, so narrow the question or report the gap instead of
+inventing an event.
+
+```json
+{
+  "action": "wait",
+  "session_id": "<session_id>",
+  "after": 0,
+  "until": ["marker", "error"],
+  "timeout_ms": 30000
+}
+```
+
+Read the summary first, then page with `cursor` and `limit` (at most 100
+records and 64 KiB per page). Each event carries its type, source sequence,
+source clock, receive sequence and the fields relevant to that channel; a
+cross-channel ordering is by receive sequence, not proof of causation. Use
+`around_event` to inspect bounded context. A cursor is bound to the session,
+filter and query upper bound; appending events does not move an earlier page.
+If a cursor would skip evicted data, the response is `evicted` with the
+available range, so restart from that range and report the loss. A gap entry
+(`coverage_gap`, collector error, message reset or truncation) is evidence of
+missing coverage, not silence. Never present a truncated summary as complete.
+
+```json
+{
+  "action": "read",
+  "session_id": "<session_id>",
+  "limit": 50
+}
+```
+
+UI scope publishes the latest complete frame through `status` while the
+session is active; capture the frame identity, dimensions, mode, cursor and
+lines before stopping if screen evidence matters. For repeated UI assertions
+or any input, use an isolated `debug_sandbox` experiment or an explicitly
+approved `debug_ui` grant instead. A transient window's WinNew/WinClosed
+events carry its window id; the absence of a callback in those records means
+the caller is unknown, not that one of the surrounding callbacks caused it.
+
+## Stop, cleanup and revocation
+
+A normal `stop` releases target listeners, the dedicated UI and channel, and
+freezes the already collected copy for at most 60 seconds or the remaining
+authorization lifetime, whichever is smaller. Read the frozen copy within
+that window if needed. `clear` is irreversible and discards the copy. Report
+the cleanup state exactly:
+
+- `confirmed` means the target receipt or an independent absence check
+  proved the owned listeners, UI and dedicated channel are gone;
+- `pending` means cleanup could not be confirmed in time; say the target is
+  not proven clean, do not report success, and tell the user which local
+  command or reconnect check will resolve it;
+- `failed` names the failed step and leaves the warning visible.
+
+Local target commands are under the user's control: `:NvimMcpDebugStatus`
+shows the active authorization, `:NvimMcpDebugStop` stops capture locally and
+`:NvimMcpDebugRevoke` revokes local consent. Revocation, authorization expiry,
+disconnect, MCP session destruction or a replaced connection generation makes
+later waits and reads fail with `authorization_revoked` or
+`authorization_invalidated`; return no cached evidence after such a response.
+After reconnect, select and bind the target again and ask for fresh consent.
+Never reuse an old `session_id` or `handle_id` across a reconnect.
+
+```json
+{
+  "action": "stop",
+  "session_id": "<session_id>"
+}
+```
+
+```json
+{
+  "action": "clear",
+  "session_id": "<session_id>"
+}
+```
+
+## Explaining the result
+
+Separate observed facts from inference. For example, observed evidence may be:
+"WinNew and WinClosed carried window id 1001 at receive sequences 12 and 18;
+the local user mark at sequence 20 was followed by error text E5108 at
+sequence 21; the UI scope recorded the final frame." An inference may be: "the
+transient float likely came from a timer callback", clearly labelled
+`inferred`, with the missing callback identity named as `unknown`. P0 event
+capture proves that an event or error was visible; it does not prove which Lua
+callback ran. Ask for a narrower reproduction or use P1 call/breakpoint tools
+only when the published schema and installed skill advertise them. Finish with
+the selected target, scopes, deadlines, sequences cited, gaps/eviction,
+cleanup status and the exact next check.

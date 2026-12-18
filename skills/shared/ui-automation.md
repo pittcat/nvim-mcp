@@ -140,6 +140,23 @@ later re-read:
   subscribe or cancel your sandbox resources, and errors do not reveal the
   other session's screen or existence.
 
+## Live capture UI scope
+
+`debug_session` with the `ui` capture scope attaches the server's own
+temporary frame observer after the target's local capture confirmation. It is
+observation-only: it never grants `debug_ui` input permission and never
+attaches when the user denies or when the schema lacks the scope. While the
+session is active, `status` publishes the latest complete frame's id,
+dimensions, mode, cursor and lines; read that evidence before stopping when a
+transient visual change matters. Stopping releases the observer and freezes
+only the event timeline and any already captured copy; it does not keep the
+working instance attached. Revocation, expiry, disconnect or target
+replacement invalidates reads and waits immediately with no cached screen
+content returned. Use `debug_sandbox` for repeatable visual scenarios with
+waits, assertions and diffs, and use `debug_ui` only with its separate
+explicit target/permission consent. Never use capture or a captured frame to
+bypass a `debug_ui` refusal.
+
 ## Compatibility examples
 
 - Legacy temporary screen steps keep working with no new required fields:
