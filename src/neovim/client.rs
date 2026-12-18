@@ -289,6 +289,13 @@ impl NotificationTracker {
         }
     }
 
+    /// Drop buffered generic and redraw notifications and waiting wakers.
+    pub async fn clear_buffers(&self) {
+        self.notifications.lock().await.clear();
+        self.redraw.buffer.lock().await.clear();
+        self.notify_wakers.lock().await.clear();
+    }
+
     /// Subscribe to future `redraw` notifications in arrival order.
     pub fn subscribe_redraw(&self) -> broadcast::Receiver<Notification> {
         self.redraw.sender.subscribe()
@@ -369,11 +376,6 @@ impl NotificationTracker {
     }
 
     /// Clear all recorded notifications
-    pub async fn clear_notifications(&self) {
-        let mut notifications = self.notifications.lock().await;
-        notifications.clear();
-    }
-
     /// Remove and return recorded notifications with this name.
     #[allow(dead_code)]
     pub async fn take_notifications_named(&self, name: &str) -> Vec<Notification> {
@@ -894,15 +896,8 @@ impl NeovimClient<Connection> {
                     }),
                     Err(_) => None,
                 };
-                let connection = NeovimConnection::new(
-                    nvim,
-                    Arc::new(tokio::spawn(async move {
-                        let rv = io_handler.await;
-                        debug!("io_handler completed with result: {:?}", rv);
-                        rv
-                    })),
-                    path.to_string(),
-                );
+                let connection =
+                    NeovimConnection::new(nvim, Arc::new(io_handler), path.to_string());
                 self.inner
                     .install(connection, notification_tracker, event_tracker, channel_id);
                 debug!("Successfully connected to Neovim at {}", path);
@@ -950,15 +945,8 @@ impl NeovimClient<TcpStream> {
                     }),
                     Err(_) => None,
                 };
-                let connection = NeovimConnection::new(
-                    nvim,
-                    Arc::new(tokio::spawn(async move {
-                        let rv = io_handler.await;
-                        debug!("io_handler completed with result: {:?}", rv);
-                        rv
-                    })),
-                    address.to_string(),
-                );
+                let connection =
+                    NeovimConnection::new(nvim, Arc::new(io_handler), address.to_string());
                 self.inner
                     .install(connection, notification_tracker, event_tracker, channel_id);
                 debug!("Successfully connected to Neovim at {}", address);
@@ -1141,6 +1129,25 @@ where
             }
         }
     }
+
+    #[instrument(skip_all)]
+    pub(crate) async fn clear_caches(&self) {
+        let tracker = self
+            .inner
+            .notification_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(tracker) = tracker {
+            tracker.clear_buffers().await;
+        }
+        let _ = self
+            .inner
+            .event_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
 }
 
 #[async_trait]
@@ -1187,7 +1194,6 @@ where
                 .is_some_and(|conn| !conn.io_handler.is_finished())
     }
 
-    #[instrument(skip_all)]
     async fn disconnect(&self) -> Result<String, NeovimError> {
         debug!("Attempting to disconnect from Neovim");
         let context_id = self
@@ -1205,6 +1211,7 @@ where
 
         if let Some(connection) = connection {
             let target = connection.target().to_string();
+            let io_handler = Arc::clone(&connection.io_handler);
             connection.io_handler.abort();
 
             // Clear notification tracker to free memory
@@ -1227,7 +1234,14 @@ where
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(tracker) = tracker {
-                tracker.clear_notifications().await;
+                tracker.clear_buffers().await;
+            }
+            drop(connection);
+            for _ in 0..64 {
+                if io_handler.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
 
             debug!("Successfully disconnected from Neovim at {}", target);

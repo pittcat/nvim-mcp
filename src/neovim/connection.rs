@@ -5,7 +5,7 @@ use tokio::io::{AsyncWrite, WriteHalf};
 use tokio::task::JoinHandle;
 
 /// Result of the task that drives the msgpack-rpc loop of one connection.
-pub type IoHandler = Arc<JoinHandle<Result<Result<(), Box<LoopError>>, tokio::task::JoinError>>>;
+pub type IoHandler = Arc<JoinHandle<Result<(), Box<LoopError>>>>;
 
 pub struct NeovimConnection<T>
 where

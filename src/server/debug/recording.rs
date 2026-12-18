@@ -27,7 +27,7 @@ use crate::server::core::{NeovimMcpServer, identity_scope_for};
 
 use super::live::{
     DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
-    probe_identity_dedicated, resolve_target,
+    plugin_call_shared, probe_identity_dedicated, resolve_target,
 };
 use super::session::ConnectionRef;
 use super::timeline::{
@@ -244,7 +244,7 @@ pub struct RecordingSession {
     capture_deadline: Instant,
     authorization_deadline: Instant,
     pub dedicated: Arc<DedicatedClient>,
-    pub ui: Option<Arc<UiRuntime>>,
+    pub ui: StdMutex<Option<Arc<UiRuntime>>>,
     pub ui_attached: AtomicBool,
     changes: tokio::sync::watch::Sender<u64>,
     inner: AsyncMutex<RecordingInner>,
@@ -352,7 +352,12 @@ impl RecordingSession {
         {
             return Value::Null;
         }
-        let Some(runtime) = &self.ui else {
+        let runtime = self
+            .ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(runtime) = runtime else {
             return Value::Null;
         };
         match runtime.latest() {
@@ -395,7 +400,12 @@ async fn release_target(session: &RecordingSession, reason: &str) -> CaptureClea
             }
         }
     }
-    if let Some(runtime) = &session.ui {
+    let runtime = session
+        .ui
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(runtime) = runtime {
         runtime.cancel_waits();
         runtime.close();
     }
@@ -479,6 +489,7 @@ async fn release_target(session: &RecordingSession, reason: &str) -> CaptureClea
             }
         }
     }
+    session.dedicated.clear_caches().await;
     cleanup.confirmed_at = now_rfc3339();
     cleanup
 }
@@ -1193,7 +1204,7 @@ async fn start_session(
         capabilities: capabilities.clone(),
         scopes,
         dedicated,
-        ui: ui_runtime,
+        ui: StdMutex::new(ui_runtime),
         ui_attached: AtomicBool::new(ui_attached),
         changes: tokio::sync::watch::channel(0).0,
         inner: AsyncMutex::new(RecordingInner {
@@ -1299,7 +1310,7 @@ async fn pull_target(
         vec![
             json!(session.handle_id),
             json!(inner.next_source_seq),
-            json!(200),
+            json!(512),
         ],
         Duration::from_millis(800),
     )
@@ -1349,6 +1360,105 @@ async fn pull_target(
         session.notify();
     }
     Ok(())
+}
+
+/// Frozen copies keep a local revocation entry on the target. After the
+/// collector channel is closed, check that lightweight tombstone over the
+/// normal pinned connection before serving any read.
+async fn check_frozen_revocation(
+    server: &NeovimMcpServer,
+    session: &Arc<RecordingSession>,
+    inner: &mut RecordingInner,
+) -> Result<(), McpError> {
+    if session.is_invalidated() {
+        return Err(denied(
+            "authorization_invalidated",
+            "capture authorization is no longer valid",
+            json!({ "session_id": session.id, "handle_id": session.handle_id }),
+        ));
+    }
+    let pinned = match server.get_connection_pinned(&session.connection.connection_id) {
+        Ok(pinned) if pinned.generation == session.connection.generation => pinned,
+        _ => {
+            session.mark_invalidated(
+                "target connection unavailable for frozen read",
+                "authorization_invalidated",
+            );
+            close_monitor_session(
+                inner,
+                "target connection unavailable for frozen read".into(),
+            );
+            return Err(denied(
+                "authorization_invalidated",
+                "the authorized target connection is no longer available",
+                json!({ "session_id": session.id, "handle_id": session.handle_id }),
+            ));
+        }
+    };
+    match plugin_call_shared(
+        &pinned.client,
+        "capture_status",
+        vec![json!(session.handle_id)],
+        Duration::from_millis(800),
+    )
+    .await
+    {
+        Ok(status) => {
+            let revoked = status
+                .get("revoked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || status.get("state").and_then(Value::as_str) == Some("revoked");
+            if revoked {
+                let reason = status
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("revoked locally")
+                    .to_string();
+                session.mark_invalidated(
+                    format!("local user revoked: {reason}"),
+                    "authorization_revoked",
+                );
+                close_monitor_session(inner, reason.clone());
+                return Err(denied(
+                    "authorization_revoked",
+                    "capture authorization was revoked by the local user",
+                    json!({ "session_id": session.id, "handle_id": session.handle_id }),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if matches!(error.code, "plugin_missing" | "plugin_incompatible") => {
+            session.mark_invalidated(
+                "plugin missing during frozen read",
+                "authorization_invalidated",
+            );
+            close_monitor_session(inner, "plugin missing during frozen read".into());
+            Err(denied(
+                "plugin_incompatible",
+                "the nvim-mcp capture plugin is no longer available on the target",
+                json!({ "session_id": session.id }),
+            ))
+        }
+        Err(error) if error.code == "target_rpc_failed" => {
+            // A busy but alive target can miss one lightweight poll; a lost
+            // connection is already rejected by get_connection_pinned above.
+            if !pinned.client.is_alive() {
+                session.mark_invalidated(
+                    "target disconnected during frozen read",
+                    "authorization_invalidated",
+                );
+                close_monitor_session(inner, "target disconnected during frozen read".into());
+                return Err(denied(
+                    "authorization_invalidated",
+                    "the authorized target disconnected",
+                    json!({ "session_id": session.id }),
+                ));
+            }
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 /// Refresh a session against local revocations, connection replacement,
@@ -1565,6 +1675,7 @@ async fn refresh_session(
             }
         }
         CaptureState::Frozen => {
+            check_frozen_revocation(server, session, inner).await?;
             if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
                 inner.state = CaptureState::Closed;
                 inner.reason = Some("read deadline reached".to_string());
@@ -1581,7 +1692,7 @@ async fn refresh_session(
 async fn monitor_loop(server: NeovimMcpServer, weak: Weak<RecordingSession>) {
     let mut tick = 0u64;
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let Some(session) = weak.upgrade() else {
             break;
         };
@@ -1652,7 +1763,7 @@ async fn monitor_tick(
             }
             // Check local stop/revoke/expiry about once a second. Revocation is
             // checked before pulling so no new data is collected after it.
-            if tick % 4 == 0 {
+            if tick % 20 == 0 {
                 match plugin_call(
                     &session.dedicated,
                     "capture_status",
@@ -1761,6 +1872,83 @@ async fn monitor_tick(
                     Err(_) => {}
                 }
             }
+            // Heartbeat every 2 seconds renews the target's 10-second lease.
+            if tick % 40 == 0 && inner.state == CaptureState::Recording {
+                match plugin_call(
+                    &session.dedicated,
+                    "capture_heartbeat",
+                    vec![json!(session.handle_id)],
+                    Duration::from_millis(800),
+                )
+                .await
+                {
+                    Ok(value) => {
+                        if value.get("alive").and_then(Value::as_bool) == Some(false) {
+                            let state = value
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or("absent");
+                            if state == "stopped" || state == "expired" {
+                                let _ = pull_target(session, inner).await;
+                                inner.state = CaptureState::Frozen;
+                                let remaining = session
+                                    .authorization_deadline()
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(READ_GRACE_MS));
+                                inner.read_deadline = Some(now + remaining);
+                                inner.reason = Some(if state == "stopped" {
+                                    "stopped by local user".to_string()
+                                } else {
+                                    "capture deadline reached".to_string()
+                                });
+                                if !inner.release_attempted {
+                                    inner.release_attempted = true;
+                                    inner.cleanup = Some(
+                                        release_target(session, "capture heartbeat ended").await,
+                                    );
+                                }
+                                return true;
+                            }
+                            session.mark_invalidated(
+                                format!("capture heartbeat lost ownership: {state}"),
+                                "authorization_invalidated",
+                            );
+                            close_monitor_session(
+                                inner,
+                                format!("capture heartbeat lost ownership: {state}"),
+                            );
+                            if !inner.release_attempted {
+                                inner.release_attempted = true;
+                                inner.cleanup = Some(
+                                    release_target(session, "capture heartbeat lost ownership")
+                                        .await,
+                                );
+                            }
+                            return true;
+                        }
+                    }
+                    Err(error) if error.code == "target_rpc_failed" => {
+                        if !session.dedicated.is_alive() {
+                            session.mark_invalidated(
+                                "target disconnected during heartbeat",
+                                "authorization_invalidated",
+                            );
+                            close_monitor_session(
+                                inner,
+                                "target disconnected during heartbeat".to_string(),
+                            );
+                            inner.release_attempted = true;
+                            let mut cleanup = CaptureCleanup::pending(
+                                "target disconnected before cleanup receipt",
+                            );
+                            cleanup.dedicated_closed = true;
+                            inner.cleanup = Some(cleanup);
+                            return true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
             let _ = pull_target(session, inner).await;
             if now >= session.capture_deadline {
                 inner.state = CaptureState::Frozen;
@@ -1779,6 +1967,12 @@ async fn monitor_tick(
             false
         }
         CaptureState::Frozen => {
+            if tick % 20 == 0 {
+                let _ = check_frozen_revocation(server, session, inner).await;
+                if inner.state == CaptureState::Closed {
+                    return true;
+                }
+            }
             if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
                 inner.state = CaptureState::Closed;
                 inner.reason = Some("read deadline reached".to_string());

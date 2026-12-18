@@ -264,8 +264,20 @@ async fn wait_true(
     }
 }
 
-fn entries<'a>(snapshot: &'a Value, kind: &str) -> Vec<&'a Value> {
-    snapshot["entries"]
+async fn read_all(
+    session: &mut McpSession,
+    session_id: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(session
+        .call(
+            "debug_session",
+            json!({"action": "read", "session_id": session_id, "limit": 100}),
+        )
+        .await?)
+}
+
+fn read_entries<'a>(read: &'a Value, kind: &str) -> Vec<&'a Value> {
+    read["data"]["events"]
         .as_array()
         .map(|items| {
             items
@@ -346,7 +358,20 @@ async fn c01_transient_float_open_and_close_events_keep_same_winid()
     assert!(!ui_lines.contains("zzz-float-marker"), "{ui_lines}");
 
     let target_snapshot = snapshot(&mut session, &conn, &handle_id).await?;
-    let events = entries(&target_snapshot, "event");
+    assert_eq!(target_snapshot["queue"]["max_entries"], json!(512));
+    assert_eq!(target_snapshot["queue"]["max_bytes"], json!(512 * 1024));
+    assert_eq!(
+        target_snapshot["queue"]["source_total"],
+        json!(
+            target_snapshot["queue"]["consumed_total"]
+                .as_u64()
+                .unwrap_or(0)
+                + target_snapshot["dropped"]["total"].as_u64().unwrap_or(0)
+        ),
+        "target queue accounting must add up: {target_snapshot}"
+    );
+    let read = read_all(&mut session, &session_id).await?;
+    let events = read_entries(&read, "event");
     let mut opened = Vec::new();
     let mut closed = Vec::new();
     for event in &events {
@@ -366,8 +391,6 @@ async fn c01_transient_float_open_and_close_events_keep_same_winid()
             "WinClosed missing winid {winid}: {events:?}"
         );
     }
-    assert_eq!(target_snapshot["queue"]["max_entries"], json!(512));
-    assert_eq!(target_snapshot["queue"]["max_bytes"], json!(512 * 1024));
     session.close().await;
     Ok(())
 }
@@ -386,7 +409,7 @@ async fn c02_selected_and_recursive_mappings_stay_filtered_and_unknown_source()
         "vim.g.selected_hits = 0; vim.keymap.set('n', '<C-x>', function() vim.g.selected_hits = vim.g.selected_hits + 1 end, { noremap = true }); vim.keymap.set('n', '<C-y>', '<C-x>', { remap = true }); return true",
     )
     .await?;
-    let (_session_id, handle_id) = start_capture(
+    let (_session_id, _handle_id) = start_capture(
         &mut session,
         &conn,
         &["events", "errors", "keys"],
@@ -419,8 +442,8 @@ async fn c02_selected_and_recursive_mappings_stay_filtered_and_unknown_source()
     .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let snapshot = snapshot(&mut session, &conn, &handle_id).await?;
-    let keys = entries(&snapshot, "key");
+    let snapshot = read_all(&mut session, &_session_id).await?;
+    let keys = read_entries(&snapshot, "key");
     assert!(!keys.is_empty(), "no key events: {snapshot}");
     let actions: Vec<String> = keys
         .iter()
@@ -462,7 +485,7 @@ async fn c02_selected_and_recursive_mappings_stay_filtered_and_unknown_source()
         "synthetic input must not add a second selected event: {keys:?}"
     );
     assert_eq!(
-        snapshot["coverage"]["keys"]
+        snapshot["data"]["summary"]["coverage"]["keys"]
             .as_str()
             .unwrap()
             .contains("unknown"),
@@ -615,14 +638,20 @@ async fn c03_raw_typed_text_is_never_collected_or_returned()
         !contains_secret(&snapshot_text, secret),
         "target queue leaked secret: {snapshot_text}"
     );
+    let read = read_all(&mut session, &session_id).await?;
+    let read_text = serde_json::to_string(&read)?;
     assert!(
-        !target_snapshot["entries"]
+        !contains_secret(&read_text, secret),
+        "read response leaked secret: {read_text}"
+    );
+    assert!(
+        !read["data"]["events"]
             .as_array()
             .map(Vec::is_empty)
             .unwrap_or(true),
-        "target queue should contain the new-window event: {target_snapshot}"
+        "capture should have consumed events: {read}"
     );
-    let keys = entries(&target_snapshot, "key");
+    let keys = read_entries(&read, "key");
     for entry in &keys {
         assert_eq!(entry["source"], json!("unknown"));
         assert!(entry.get("text").is_none() && entry.get("typed").is_none());
@@ -709,7 +738,7 @@ async fn c04_error_evidence_is_incremental_and_marks_coverage_limits()
     )
     .await?;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let (_session_id, handle_id) =
+    let (session_id, _handle_id) =
         start_capture(&mut session, &conn, &["events", "errors"], None).await?;
 
     // Repeated visible error after start.
@@ -723,7 +752,7 @@ async fn c04_error_evidence_is_incremental_and_marks_coverage_limits()
     exec_lua(
         &mut session,
         &conn,
-        "vim.schedule(function() error('async-boom-marker') end); return true",
+        "vim.schedule(function() error('async-boom-marker') end); vim.wait(120, function() return false end, 10); return true",
     )
     .await?;
     // Caught exception with no message: no new visible signal.
@@ -735,8 +764,9 @@ async fn c04_error_evidence_is_incremental_and_marks_coverage_limits()
     .await?;
     tokio::time::sleep(Duration::from_millis(350)).await;
 
-    let snapshot = snapshot(&mut session, &conn, &handle_id).await?;
-    let errors = entries(&snapshot, "error");
+    let read = read_all(&mut session, &session_id).await?;
+    let snapshot = read["data"].clone();
+    let errors = read_entries(&read, "error");
     let messages: Vec<String> = errors
         .iter()
         .filter_map(|entry| entry["message"].as_str().map(str::to_string))
@@ -767,7 +797,7 @@ async fn c04_error_evidence_is_incremental_and_marks_coverage_limits()
         "caught silent exception must not appear as visible error: {messages:?}"
     );
     assert!(
-        snapshot["coverage"]["caught_exceptions"]
+        snapshot["summary"]["coverage"]["caught_exceptions"]
             .as_str()
             .unwrap_or_default()
             .contains("caught Lua exceptions"),
@@ -791,7 +821,7 @@ async fn c05_collector_faults_and_message_clear_report_gaps_without_breaking_use
         "vim.g.user_mapping_hits = 0; vim.g.user_winnew_hits = 0; vim.keymap.set('n', '<C-x>', function() vim.g.user_mapping_hits = vim.g.user_mapping_hits + 1 end, { noremap = true }); vim.api.nvim_create_autocmd('WinNew', { callback = function() vim.g.user_winnew_hits = vim.g.user_winnew_hits + 1 end }); return true",
     )
     .await?;
-    let (_session_id, handle_id) = start_capture(
+    let (session_id, _handle_id) = start_capture(
         &mut session,
         &conn,
         &["events", "errors", "keys"],
@@ -856,8 +886,12 @@ async fn c05_collector_faults_and_message_clear_report_gaps_without_breaking_use
     .await?;
     tokio::time::sleep(Duration::from_millis(180)).await;
 
-    let snapshot = snapshot(&mut session, &conn, &handle_id).await?;
-    let gaps = snapshot["gaps"].as_array().cloned().unwrap_or_default();
+    let read = read_all(&mut session, &session_id).await?;
+    let snapshot = read["data"].clone();
+    let gaps = snapshot["summary"]["gaps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(
         gaps.iter()
             .any(|gap| gap["channel"] == json!("events_callback")
@@ -875,7 +909,7 @@ async fn c05_collector_faults_and_message_clear_report_gaps_without_breaking_use
             && gap["reason"] == json!("message_history_reset")),
         "message history reset gap missing: {gaps:?}"
     );
-    let errors = entries(&snapshot, "error");
+    let errors = read_entries(&read, "error");
     assert!(
         errors.iter().any(|entry| entry["message"]
             .as_str()

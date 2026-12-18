@@ -12,6 +12,8 @@ M._requests = {}
 M._revoked = {}
 M._capture_owner = nil
 M._capture_history = {}
+M._last_capture_handle = nil
+local CAPTURE_LEASE_MS = 10000
 
 local function now_ms()
     if vim.uv and vim.uv.gettimeofday then
@@ -54,6 +56,8 @@ local function capture_summary(owner)
     }
 end
 
+local cancel_capture_timer
+
 local function expire_capture_owner(owner, reason)
     if not owner then
         return
@@ -74,11 +78,37 @@ local function expire_capture_owner(owner, reason)
     end, 5000)
 end
 
-local function cancel_capture_timer(owner)
-    if owner and owner.timer then
+cancel_capture_timer = function(owner)
+    if not owner then
+        return
+    end
+    if owner.timer then
         pcall(vim.fn.timer_stop, owner.timer)
         owner.timer = nil
     end
+    if owner.lease_timer then
+        pcall(function()
+            owner.lease_timer:stop()
+            owner.lease_timer:close()
+        end)
+        owner.lease_timer = nil
+    end
+end
+
+local function lease_expire_capture_owner(owner, reason)
+    if not owner then
+        return
+    end
+    cancel_capture_timer(owner)
+    local summary = capture_summary(owner)
+    summary.state = "expired"
+    summary.reason = reason
+    summary.expired_at_ms = now_ms()
+    M._capture_history[owner.handle_id] = summary
+    if M._capture_owner == owner then
+        M._capture_owner = nil
+    end
+    call_recorder("release", owner.handle_id, reason)
 end
 
 local function release_capture_owner(owner, state, reason)
@@ -548,6 +578,7 @@ function M.capture_reserve(opts)
         reason = nil,
     }
     M._capture_owner = owner
+    M._last_capture_handle = opts.handle_id
     local delay = math.max(1, math.floor(expires_at_ms - now))
     owner.timer = vim.fn.timer_start(delay, function()
         vim.schedule(function()
@@ -596,6 +627,26 @@ function M.capture_activate(handle_id)
         return installed
     end
     owner.state = "active"
+    owner.lease_until_ms = now_ms() + CAPTURE_LEASE_MS
+    if owner.lease_timer then
+        pcall(function()
+            owner.lease_timer:stop()
+            owner.lease_timer:close()
+        end)
+    end
+    owner.lease_timer = vim.uv.new_timer()
+    owner.lease_timer:start(
+        500,
+        500,
+        vim.schedule_wrap(function()
+            if M._capture_owner ~= owner then
+                return
+            end
+            if owner.state == "active" and now_ms() > tonumber(owner.lease_until_ms or 0) then
+                lease_expire_capture_owner(owner, "heartbeat lease expired")
+            end
+        end)
+    )
     return { active = true, owner = capture_summary(owner), collector = installed }
 end
 
@@ -603,14 +654,31 @@ function M.capture_status(handle_id)
     local owner = M._capture_owner
     if owner and owner.handle_id == handle_id then
         local now = now_ms()
-        if now >= tonumber(owner.expires_at_ms) and owner.state == "active" then
-            release_capture_owner(owner, "expired", "capture deadline reached")
-            local history = M._capture_history[handle_id]
+        if
+            owner.state == "active"
+            and (now >= tonumber(owner.expires_at_ms) or now > tonumber(owner.lease_until_ms or 0))
+        then
+            local reason = now >= tonumber(owner.expires_at_ms) and "capture deadline reached"
+                or "heartbeat lease expired"
+            if reason == "heartbeat lease expired" then
+                lease_expire_capture_owner(owner, reason)
+                return {
+                    found = true,
+                    owner = M._capture_history[handle_id],
+                    state = "expired",
+                    revoked = false,
+                    reason = reason,
+                    pid = vim.fn.getpid(),
+                    servername = vim.v.servername,
+                }
+            end
+            expire_capture_owner(owner, reason)
             return {
                 found = true,
-                owner = history,
+                owner = M._capture_history[handle_id],
                 state = "expired",
                 revoked = false,
+                reason = reason,
                 pid = vim.fn.getpid(),
                 servername = vim.v.servername,
             }
@@ -664,24 +732,56 @@ function M.capture_local_stop(handle_id)
     return { stopped = true, already_stopped = false, owner = capture_summary(owner) }
 end
 
+function M.capture_heartbeat(handle_id)
+    local owner = M._capture_owner
+    if not owner or (handle_id and owner.handle_id ~= handle_id) then
+        return { alive = false, state = "absent", reason = "no active capture owner" }
+    end
+    if owner.state ~= "active" then
+        return { alive = false, state = owner.state or "pending", reason = "capture is not active" }
+    end
+    local now = now_ms()
+    if now >= tonumber(owner.expires_at_ms) then
+        expire_capture_owner(owner, "capture deadline reached")
+        return { alive = false, state = "expired", reason = "capture deadline reached" }
+    end
+    if now > tonumber(owner.lease_until_ms or 0) then
+        lease_expire_capture_owner(owner, "heartbeat lease expired")
+        return { alive = false, state = "expired", reason = "heartbeat lease expired" }
+    end
+    owner.lease_until_ms = now + CAPTURE_LEASE_MS
+    owner.last_heartbeat_ms = now
+    return { alive = true, lease_until_ms = owner.lease_until_ms, expires_at_ms = owner.expires_at_ms }
+end
+
 function M.capture_release(handle_id, reason)
     local owner = M._capture_owner
+    local result
     if owner and owner.handle_id == handle_id then
         release_capture_owner(owner, "released", reason or "released")
-        return { released = true, handle_id = handle_id }
+        result = { released = true, handle_id = handle_id }
+    else
+        local released = call_recorder("release", handle_id, reason or "released")
+        local history = M._capture_history[handle_id]
+        if history then
+            history.state = "released"
+            history.reason = reason or "released"
+            result = { released = true, handle_id = handle_id, already_released = true }
+        else
+            result = { released = released ~= nil, handle_id = handle_id }
+        end
     end
-    local released = call_recorder("release", handle_id, reason or "released")
-    local history = M._capture_history[handle_id]
-    if history then
-        history.state = "released"
-        history.reason = reason or "released"
-        return { released = true, handle_id = handle_id, already_released = true }
+    -- Controlled fault injection: delay only the RPC response after the
+    -- release has already been applied on the target.
+    local delay = tonumber(vim.g.nvim_mcp_capture_delay_release_ms) or 0
+    if delay > 0 then
+        vim.wait(delay)
     end
-    return { released = released ~= nil, handle_id = handle_id }
+    return result
 end
 
 function M.capture_pull(handle_id, after_seq, limit)
-    local result = call_recorder("pull", handle_id, after_seq, limit)
+    local result = call_recorder("pull", handle_id, after_seq, limit, true)
     if type(result) == "table" then
         return result
     end
@@ -754,10 +854,11 @@ local function register_commands()
     end, { desc = "Stop the active nvim-mcp capture locally" })
     pcall(vim.api.nvim_create_user_command, "NvimMcpDebugRevoke", function()
         local owner = M._capture_owner
+        local handle = owner and owner.handle_id or M._last_capture_handle
         local text
-        if owner then
-            M.revoke(owner.handle_id, "revoked by local user command")
-            text = "nvim-mcp capture revoked (" .. owner.handle_id .. ")"
+        if handle then
+            M.revoke(handle, "revoked by local user command")
+            text = "nvim-mcp capture revoked (" .. handle .. ")"
         else
             M.revoke_all("revoked by local user command")
             text = "nvim-mcp authorizations revoked"
@@ -783,6 +884,7 @@ function M.reset_for_tests()
     M._requests = {}
     M._revoked = {}
     M._capture_history = {}
+    M._last_capture_handle = nil
 end
 
 register_commands()

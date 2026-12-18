@@ -449,6 +449,7 @@ function M.start(opts)
         seq = 0,
         dropped_total = 0,
         dropped_by_type = {},
+        consumed_total = 0,
         gaps = {},
         state = "active",
         started_at_ms = now_ms(),
@@ -528,7 +529,7 @@ function M.release(handle_id, reason)
     return { released = true, handle_id = handle_id, reason = reason }
 end
 
-function M.pull(handle_id, after_seq, limit)
+function M.pull(handle_id, after_seq, limit, consume)
     local session = sessions[handle_id]
     local after = tonumber(after_seq) or 0
     if not session then
@@ -538,20 +539,53 @@ function M.pull(handle_id, after_seq, limit)
             dropped = { total = 0, by_type = {} },
             gaps = {},
             state = "absent",
+            queue = {
+                count = 0,
+                bytes = 0,
+                source_total = 0,
+                consumed_total = 0,
+                max_entries = MAX_ENTRIES,
+                max_bytes = MAX_BYTES,
+            },
         }
     end
     local max_entries = math.max(1, math.min(tonumber(limit) or 200, MAX_ENTRIES))
     local entries = {}
     local next_seq = after
+    local last_returned_seq = after
     for _, entry in ipairs(session.entries or {}) do
         local seq = tonumber(entry.source_seq) or 0
         if seq > after then
             entries[#entries + 1] = vim.deepcopy(entry)
             next_seq = seq
+            last_returned_seq = seq
             if #entries >= max_entries then
                 break
             end
         end
+    end
+    if consume == true then
+        -- Consumed entries are released from the short target queue. Events
+        -- at or below the acknowledgement cursor were already delivered.
+        local retained = {}
+        local retained_sizes = {}
+        local retained_bytes = 0
+        local consumed_now = 0
+        for index, entry in ipairs(session.entries or {}) do
+            local seq = tonumber(entry.source_seq) or 0
+            if seq <= last_returned_seq then
+                consumed_now = consumed_now + 1
+            else
+                retained[#retained + 1] = entry
+                local size = session.entry_sizes and session.entry_sizes[index] or encode_len(entry)
+                retained_sizes[#retained_sizes + 1] = size
+                retained_bytes = retained_bytes + size
+            end
+        end
+        session.entries = retained
+        session.entry_sizes = retained_sizes
+        session.bytes = retained_bytes
+        session.consumed_total = (session.consumed_total or 0) + consumed_now
     end
     return {
         entries = entries,
@@ -568,6 +602,8 @@ function M.pull(handle_id, after_seq, limit)
         queue = {
             count = #(session.entries or {}),
             bytes = session.bytes or 0,
+            source_total = session.seq or 0,
+            consumed_total = session.consumed_total or 0,
             max_entries = MAX_ENTRIES,
             max_bytes = MAX_BYTES,
         },

@@ -295,6 +295,14 @@ impl DedicatedClient {
         }
     }
 
+    pub async fn clear_caches(&self) {
+        match self {
+            DedicatedClient::Path(client) => client.clear_caches().await,
+            #[cfg(not(target_arch = "wasm32"))]
+            DedicatedClient::Tcp(client) => client.clear_caches().await,
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         self.client_trait().is_alive()
     }
@@ -500,21 +508,7 @@ pub fn live_capabilities(permissions: &[LivePermission], attached: bool) -> Valu
     })
 }
 
-pub(crate) async fn plugin_call(
-    client: &DedicatedClient,
-    method: &str,
-    args: Vec<Value>,
-    limit: Duration,
-) -> Result<Value, LiveDenied> {
-    let payload = json!({ "method": method, "args": args });
-    let encoded = serde_json::to_string(&payload)
-        .map_err(|error| LiveDenied::new("invalid_params", error.to_string()))?;
-    let raw = client
-        .execute_lua_bounded(PLUGIN_CALL_LUA, vec![rmpv::Value::from(encoded)], limit)
-        .await
-        .map_err(|error| LiveDenied::new("target_rpc_failed", error))?;
-    let value = convert_nvim_value_to_json(raw)
-        .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
+fn plugin_response(value: Value) -> Result<Value, LiveDenied> {
     let error = value
         .get("error")
         .or_else(|| value.get("data").and_then(|data| data.get("error")));
@@ -540,6 +534,44 @@ pub(crate) async fn plugin_call(
         return Err(LiveDenied::new(mapped, message.to_string()));
     }
     Ok(value.get("data").cloned().unwrap_or(Value::Null))
+}
+
+pub(crate) async fn plugin_call(
+    client: &DedicatedClient,
+    method: &str,
+    args: Vec<Value>,
+    limit: Duration,
+) -> Result<Value, LiveDenied> {
+    let payload = json!({ "method": method, "args": args });
+    let encoded = serde_json::to_string(&payload)
+        .map_err(|error| LiveDenied::new("invalid_params", error.to_string()))?;
+    let raw = client
+        .execute_lua_bounded(PLUGIN_CALL_LUA, vec![rmpv::Value::from(encoded)], limit)
+        .await
+        .map_err(|error| LiveDenied::new("target_rpc_failed", error))?;
+    let value = convert_nvim_value_to_json(raw)
+        .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
+    plugin_response(value)
+}
+
+/// Call a plugin method over the normal shared connection (not the dedicated
+/// channel), used only for lightweight frozen-copy revocation checks.
+pub(crate) async fn plugin_call_shared(
+    client: &SharedNeovimClient,
+    method: &str,
+    args: Vec<Value>,
+    limit: Duration,
+) -> Result<Value, LiveDenied> {
+    let payload = json!({ "method": method, "args": args });
+    let encoded = serde_json::to_string(&payload)
+        .map_err(|error| LiveDenied::new("invalid_params", error.to_string()))?;
+    let raw = client
+        .execute_lua_bounded(PLUGIN_CALL_LUA, vec![rmpv::Value::from(encoded)], limit)
+        .await
+        .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
+    let value = convert_nvim_value_to_json(raw)
+        .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
+    plugin_response(value)
 }
 
 pub(crate) async fn probe_identity_dedicated(client: &DedicatedClient) -> Result<Value, String> {
