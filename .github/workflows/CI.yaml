@@ -58,6 +58,11 @@ jobs:
           nix develop . --command bash -c 'PATH="$PATH:/usr/bin" python3 tests/plugin_dev_eval.py'
           nix develop . --command bash -c 'PATH="$PATH:/usr/bin" NVIM_MCP_BIN="$PWD/target/coverage/debug/nvim-mcp" python3 tests/plugin_dev_oracle.py'
 
+      - name: Run live debugging deterministic acceptance and oracle self-test
+        run: |
+          nix develop . --command bash -c 'PATH="$PATH:/usr/bin" NVIM_MCP_BIN="$PWD/target/coverage/debug/nvim-mcp" python3 tests/live_debug_eval.py'
+          nix develop . --command bash -c 'PATH="$PATH:/usr/bin" python3 tests/live_debug_oracle.py'
+
   terminal-macos:
     needs:
       - lint
