@@ -47,12 +47,12 @@ remain green.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| P01 | NOT RUN | — | — |
-| P02 | NOT RUN | — | — |
-| P03 | NOT RUN | — | — |
-| P04 | NOT RUN | — | — |
-| P05 | NOT RUN | — | — |
-| P06 | NOT RUN | — | — |
+| P01 | PASS | `cargo test --test debug_probe -- --test-threads=1`; `docs/reports/lua-debug-probe.md`; `tests/debug_probe.rs` | Sync/delayed/scheduled/coroutine/tail expected counts, lines, frames and locals recorded; sync line 31, delayed loop line 4, scheduled line 39, coroutine explicit + inherited 1 hit, tail local depth=1/frame caller missing | Disposable processes exited; no shared target |
+| P02 | PASS | same | External hook function/mask l/count 2 preserved, callback fired, collector hits 0; own remove restored nil/0 hits; replacement reported hook_replaced and preserved new hook/mask/count/callback | Disposable process exited |
+| P03 | PASS | same | OSV vendored commit `1af6ffb9`: attach/initialize, breakpoint line 72, stack source fixture, Locals width=3, next 73, stepIn 67, stepOut 74, continue done:6, disconnect success and hook none | OSV stop + disposable target killed |
+| P04 | PASS | same | While paused: DAP threads 397µs, normal RPC 410µs, independent edit 758µs; three independent channels | Paused target released by disconnect and processes exited |
+| P05 | PASS | same | Abrupt client drop 755µs, graceful disconnect 952µs, watchdog drop 915µs; target PID alive and editable within 5 s; pending trigger completed done:6 | OSV stopped and targets killed; strong kill only cleanup |
+| P06 | PASS | same | 5 raw samples per group with 2 warmup: off median 0.1404/0.141 ms, on_hot 0.0310/0.031 ms with 9 events, on_flush 1.9958/1.996 ms with 40009 events; jit.flush supported | Disposable process exited |
 
 ### U3 Filtered capture and error evidence
 
@@ -166,7 +166,7 @@ remain green.
 | R5 | U4, U5 | NOT RUN | — |
 | R6 | U1, U3, U8 | NOT RUN | U1 privacy/scope basics partly exercised; secret scan and value redaction pending U3/U8 |
 | R7 | U1, U5, U10 | NOT RUN | U1 local revoke/disconnect paths partly covered; lifecycle/SSH pending |
-| R8 | U2 | NOT RUN | — |
+| R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
 | R9 | U7 | NOT RUN | — |
 | R10 | U8 | NOT RUN | — |
 | R11 | U7, U8, U9 | NOT RUN | — |
@@ -187,7 +187,7 @@ remain green.
 | Unit | Status | Notes |
 | --- | --- | --- |
 | U1 | PASS | Implemented `recording.rs` session lifecycle/consent, target-side reservation/commands (`ui.lua`, `init.lua`), `debug_session` start/status/stop/clear tool schema/docs, routing and tests. |
-| U2 | NOT RUN | — |
+| U2 | PASS | Implemented `tests/debug_probe.rs`, `src/testdata/debug/runtime/probe.lua`, vendored fixed OSV fixture and `docs/reports/lua-debug-probe.md`; all P01–P06 executed on disposable processes. |
 | U3 | NOT RUN | — |
 | U4 | NOT RUN | — |
 | U5 | NOT RUN | — |
