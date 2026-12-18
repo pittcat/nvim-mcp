@@ -344,8 +344,7 @@ impl RecordingSession {
     }
 
     fn notify(&self) {
-        let _ = self
-            .changes
+        self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
@@ -958,11 +957,7 @@ async fn start_session(
         Ok(value) => value,
         Err(error) => {
             let _ = dedicated.disconnect().await;
-            let code = match error.code {
-                "plugin_missing" => "plugin_missing",
-                "plugin_incompatible" => "plugin_incompatible",
-                other => other,
-            };
+            let code = error.code;
             let message = match code {
                 "plugin_incompatible" => {
                     "the target nvim-mcp plugin does not support debug sessions; update lua/nvim-mcp on the target".to_string()
@@ -1352,11 +1347,7 @@ async fn start_session(
             )
             .await;
             cleanup_reservation(format!("collector activation failed: {}", error.message)).await;
-            let code = match error.code {
-                "collector_install_failed" => "collector_install_failed",
-                "authorization_revoked" => "authorization_revoked",
-                other => other,
-            };
+            let code = error.code;
             return Err(denied(
                 code,
                 format!(
@@ -2086,7 +2077,7 @@ async fn monitor_tick(
             }
             // Check local stop/revoke/expiry about once a second. Revocation is
             // checked before pulling so no new data is collected after it.
-            if tick % 40 == 0 {
+            if tick.is_multiple_of(40) {
                 match plugin_call(
                     &session.dedicated,
                     "capture_status",
@@ -2196,7 +2187,7 @@ async fn monitor_tick(
                 }
             }
             // Heartbeat every 2 seconds renews the target's 10-second lease.
-            if tick % 80 == 0 && inner.state == CaptureState::Recording {
+            if tick.is_multiple_of(80) && inner.state == CaptureState::Recording {
                 match plugin_call(
                     &session.dedicated,
                     "capture_heartbeat",
@@ -2290,7 +2281,7 @@ async fn monitor_tick(
             false
         }
         CaptureState::Frozen => {
-            if tick % 40 == 0 {
+            if tick.is_multiple_of(40) {
                 let _ = check_frozen_revocation(server, session, inner).await;
                 if inner.state == CaptureState::Closed {
                     return true;
@@ -2339,7 +2330,7 @@ async fn status_session(
             }
         }
     };
-    Ok(tool_result(envelope(
+    tool_result(envelope(
         json!({
             "session_id": session.id,
             "mcp_session_id": session.mcp_session_id,
@@ -2349,7 +2340,7 @@ async fn status_session(
         data,
         warnings,
         None,
-    ))?)
+    ))
 }
 
 async fn stop_session(
@@ -2430,7 +2421,7 @@ async fn stop_session(
             cleanup.status
         ));
     }
-    Ok(tool_result(envelope(
+    tool_result(envelope(
         json!({
             "session_id": session.id,
             "mcp_session_id": session.mcp_session_id,
@@ -2449,7 +2440,7 @@ async fn stop_session(
         }),
         warnings,
         None,
-    ))?)
+    ))
 }
 
 async fn clear_session(
@@ -2500,7 +2491,7 @@ async fn clear_session(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
-    Ok(tool_result(envelope(
+    tool_result(envelope(
         json!({
             "session_id": session.id,
             "mcp_session_id": session.mcp_session_id,
@@ -2517,7 +2508,7 @@ async fn clear_session(
         }),
         warnings,
         None,
-    ))?)
+    ))
 }
 
 fn session_target(session: &RecordingSession) -> Value {
@@ -2792,8 +2783,7 @@ async fn draft_session(
         session.filters.as_ref(),
         &events,
         (!ui.is_null()).then_some(&ui),
-        from_seq,
-        req.to_seq,
+        (from_seq, req.to_seq),
         extra_gaps,
     );
     let stored = built.stored.clone();

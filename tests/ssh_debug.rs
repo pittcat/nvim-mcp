@@ -548,10 +548,10 @@ async fn ssh_disconnect_reaps_remote_stdio_server() -> Result<(), Box<dyn std::e
     assert_eq!(frame["id"], 1, "unexpected frame: {first}");
     let pid_text = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    return Ok::<u32, std::io::Error>(pid);
-                }
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return Ok::<u32, std::io::Error>(pid);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

@@ -443,7 +443,7 @@ impl Timeline {
         }
         let limit = limit
             .unwrap_or(DEFAULT_PAGE_SIZE)
-            .clamp(1, MAX_READ_LIMIT.max(1).min(MAX_PAGE_SIZE));
+            .clamp(1, MAX_READ_LIMIT.clamp(1, MAX_PAGE_SIZE));
         let filter_hash = filter.signature_hash();
         if let Some(around) = around_event {
             let index = self
@@ -615,7 +615,7 @@ pub fn read_allowed(now_ms: u64, read_deadline_ms: u64) -> bool {
 pub fn normalize_wait_until(until: Option<&[String]>) -> Result<Vec<String>, TimelineError> {
     let rules = match until {
         None => vec!["marker".to_string(), "error".to_string()],
-        Some(items) if items.is_empty() => {
+        Some([]) => {
             return Err(TimelineError::InvalidParams(
                 "until must name at least one of marker, error, hit or any".to_string(),
             ));

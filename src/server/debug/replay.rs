@@ -4940,10 +4940,10 @@ pub fn build_replay_draft(
     filters: Option<&Value>,
     events: &[Value],
     ui: Option<&Value>,
-    from_seq: u64,
-    to_seq: Option<u64>,
+    range: (u64, Option<u64>),
     extra_gaps: Vec<Value>,
 ) -> BuiltDraft {
+    let (from_seq, to_seq) = range;
     let mut steps: Vec<Value> = Vec::new();
     let mut step_events: Vec<Value> = Vec::new();
     let mut gaps: Vec<Value> = extra_gaps;

@@ -132,7 +132,10 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                     } else if relative == "references/live-debug.md" {
                         source_root().join("shared").join("live-debug.md").is_file()
                     } else if relative == "references/lua-runtime-debug.md" {
-                        source_root().join("shared").join("lua-runtime-debug.md").is_file()
+                        source_root()
+                            .join("shared")
+                            .join("lua-runtime-debug.md")
+                            .is_file()
                     } else {
                         skill_dir.join(relative).is_file()
                     };

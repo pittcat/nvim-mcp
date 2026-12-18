@@ -128,12 +128,12 @@ async fn status(
     session: &mut McpSession,
     session_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session
+    session
         .call(
             "debug_session",
             json!({"action": "status", "session_id": session_id}),
         )
-        .await?)
+        .await
 }
 
 async fn read_all(

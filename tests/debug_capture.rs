@@ -268,12 +268,12 @@ async fn read_all(
     session: &mut McpSession,
     session_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session
+    session
         .call(
             "debug_session",
             json!({"action": "read", "session_id": session_id, "limit": 100}),
         )
-        .await?)
+        .await
 }
 
 fn read_entries<'a>(read: &'a Value, kind: &str) -> Vec<&'a Value> {
@@ -484,12 +484,11 @@ async fn c02_selected_and_recursive_mappings_stay_filtered_and_unknown_source()
         1,
         "synthetic input must not add a second selected event: {keys:?}"
     );
-    assert_eq!(
+    assert!(
         snapshot["data"]["summary"]["coverage"]["keys"]
             .as_str()
             .unwrap()
-            .contains("unknown"),
-        true
+            .contains("unknown")
     );
     session.close().await;
     Ok(())
@@ -698,25 +697,25 @@ async fn c03_raw_typed_text_is_never_collected_or_returned()
     );
 
     tokio::time::sleep(Duration::from_millis(100)).await;
-    if let Ok(log) = std::fs::read_to_string(&log_file) {
-        if contains_secret(&log, secret) {
-            let mut redacted = log.replace(secret, "<REDACTED>");
-            for start in 0..=secret.len().saturating_sub(8) {
-                if let Some(fragment) = secret.get(start..start + 8) {
-                    redacted = redacted.replace(fragment, "<FRAGMENT>");
-                }
+    if let Ok(log) = std::fs::read_to_string(&log_file)
+        && contains_secret(&log, secret)
+    {
+        let mut redacted = log.replace(secret, "<REDACTED>");
+        for start in 0..=secret.len().saturating_sub(8) {
+            if let Some(fragment) = secret.get(start..start + 8) {
+                redacted = redacted.replace(fragment, "<FRAGMENT>");
             }
-            let lines: Vec<&str> = redacted
-                .lines()
-                .filter(|line| line.contains("<REDACTED>") || line.contains("<FRAGMENT>"))
-                .take(8)
-                .collect();
-            panic!(
-                "server log leaked secret:
-{}",
-                lines.join("\n")
-            );
         }
+        let lines: Vec<&str> = redacted
+            .lines()
+            .filter(|line| line.contains("<REDACTED>") || line.contains("<FRAGMENT>"))
+            .take(8)
+            .collect();
+        panic!(
+            "server log leaked secret:
+{}",
+            lines.join("\n")
+        );
     }
     session.close().await;
     Ok(())

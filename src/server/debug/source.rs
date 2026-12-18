@@ -529,14 +529,13 @@ impl SourceRegistry {
                         record.reason =
                             format!("source file became unavailable after observation: {error}");
                     }
-                } else if current.digest != observed.digest
+                } else if (current.digest != observed.digest
                     || current.size != observed.size
-                    || current.mtime_ms != observed.mtime_ms
+                    || current.mtime_ms != observed.mtime_ms)
+                    && record.status != "modified_after_observation"
                 {
-                    if record.status != "modified_after_observation" {
-                        record.status = "modified_after_observation".to_string();
-                        record.reason = "source file changed after observation; the executed source version is unverified and no automatic patch or reload was attempted".to_string();
-                    }
+                    record.status = "modified_after_observation".to_string();
+                    record.reason = "source file changed after observation; the executed source version is unverified and no automatic patch or reload was attempted".to_string();
                 }
             }
         }

@@ -159,19 +159,19 @@ async fn set_breakpoint(
     if let Some(max_hits) = max_hits {
         request["max_hits"] = json!(max_hits);
     }
-    Ok(session.call("debug_breakpoint", request).await?)
+    session.call("debug_breakpoint", request).await
 }
 
 async fn list_breakpoints(
     session: &mut McpSession,
     session_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session
+    session
         .call(
             "debug_breakpoint",
             json!({"action": "list", "session_id": session_id}),
         )
-        .await?)
+        .await
 }
 
 async fn remove_breakpoint(
@@ -179,24 +179,24 @@ async fn remove_breakpoint(
     session_id: &str,
     breakpoint_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session
+    session
         .call(
             "debug_breakpoint",
             json!({"action": "remove", "session_id": session_id, "breakpoint_id": breakpoint_id}),
         )
-        .await?)
+        .await
 }
 
 async fn clear_breakpoints(
     session: &mut McpSession,
     session_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session
+    session
         .call(
             "debug_breakpoint",
             json!({"action": "clear", "session_id": session_id}),
         )
-        .await?)
+        .await
 }
 
 async fn wait_for_hit(
@@ -224,7 +224,7 @@ async fn stack_call(
     session: &mut McpSession,
     request: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    Ok(session.call("debug_stack", request).await?)
+    session.call("debug_stack", request).await
 }
 
 async fn stack_call_raw(
@@ -1163,7 +1163,7 @@ return M
         exec_lua(
             &mut session,
             &conn,
-            &format!("return _G.B05.outer('EVICT-SECRET', 5)"),
+            "return _G.B05.outer('EVICT-SECRET', 5)",
         )
         .await?;
     }
