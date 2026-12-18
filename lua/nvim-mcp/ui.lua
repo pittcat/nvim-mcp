@@ -54,6 +54,26 @@ local function capture_summary(owner)
     }
 end
 
+local function expire_capture_owner(owner, reason)
+    if not owner then
+        return
+    end
+    cancel_capture_timer(owner)
+    local summary = capture_summary(owner)
+    summary.state = "expired"
+    summary.reason = reason
+    summary.expired_at_ms = now_ms()
+    M._capture_history[owner.handle_id] = summary
+    if M._capture_owner == owner then
+        M._capture_owner = nil
+    end
+    call_recorder("stop", owner.handle_id, reason)
+    local handle_id = owner.handle_id
+    vim.defer_fn(function()
+        call_recorder("release", handle_id, "expired retention ended")
+    end, 5000)
+end
+
 local function cancel_capture_timer(owner)
     if owner and owner.timer then
         pcall(vim.fn.timer_stop, owner.timer)
@@ -520,6 +540,7 @@ function M.capture_reserve(opts)
         generation = opts.generation,
         target = opts.target,
         scopes = vim.deepcopy(opts.scopes),
+        filters = vim.deepcopy(opts.filters),
         state = "pending",
         created_at_ms = now,
         expires_at_ms = expires_at_ms,
@@ -531,7 +552,7 @@ function M.capture_reserve(opts)
     owner.timer = vim.fn.timer_start(delay, function()
         vim.schedule(function()
             if M._capture_owner == owner and owner.state ~= "stopped" then
-                release_capture_owner(owner, "expired", "capture deadline reached")
+                expire_capture_owner(owner, "capture deadline reached")
             end
         end)
     end)
@@ -566,6 +587,7 @@ function M.capture_activate(handle_id)
         handle_id = handle_id,
         session_id = owner.session_id,
         scopes = owner.scopes,
+        filters = owner.filters,
         duration_ms = math.max(1, owner.expires_at_ms - now_ms()),
         expires_at_ms = owner.expires_at_ms,
     })
@@ -648,7 +670,28 @@ function M.capture_release(handle_id, reason)
         release_capture_owner(owner, "released", reason or "released")
         return { released = true, handle_id = handle_id }
     end
-    return { released = false, handle_id = handle_id }
+    local released = call_recorder("release", handle_id, reason or "released")
+    local history = M._capture_history[handle_id]
+    if history then
+        history.state = "released"
+        history.reason = reason or "released"
+        return { released = true, handle_id = handle_id, already_released = true }
+    end
+    return { released = released ~= nil, handle_id = handle_id }
+end
+
+function M.capture_pull(handle_id, after_seq, limit)
+    local result = call_recorder("pull", handle_id, after_seq, limit)
+    if type(result) == "table" then
+        return result
+    end
+    return {
+        entries = {},
+        next_seq = tonumber(after_seq) or 0,
+        state = "absent",
+        dropped = { total = 0, by_type = {} },
+        gaps = {},
+    }
 end
 
 function M.debug_status_text()

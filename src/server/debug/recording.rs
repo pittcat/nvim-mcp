@@ -13,14 +13,16 @@
 //! clears the copy immediately.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use rmcp::{ErrorData as McpError, model::CallToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 
+use crate::neovim::ui::UiRuntime;
 use crate::server::core::{NeovimMcpServer, identity_scope_for};
 
 use super::live::{
@@ -177,6 +179,59 @@ struct RecordingInner {
     reason: Option<String>,
     cleared: bool,
     release_attempted: bool,
+    /// Pulled events with a Rust-assigned receive sequence; bounded in U3.
+    events: Vec<Value>,
+    receive_seq: u64,
+    next_source_seq: u64,
+    target_dropped: Value,
+    gaps: Vec<Value>,
+    coverage: Option<Value>,
+    queue: Option<Value>,
+    rust_evicted: u64,
+}
+
+impl RecordingInner {
+    fn clear_data(&mut self) {
+        self.events.clear();
+        self.gaps.clear();
+    }
+
+    fn summary(&self) -> Value {
+        let mut by_type = serde_json::Map::new();
+        for entry in &self.events {
+            let kind = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let count = by_type.entry(kind.to_string()).or_insert_with(|| json!(0));
+            if let Some(number) = count.as_u64() {
+                *count = json!(number + 1);
+            }
+        }
+        let mut by_event = serde_json::Map::new();
+        for entry in &self.events {
+            if entry.get("type").and_then(Value::as_str) == Some("event")
+                && let Some(name) = entry.get("event").and_then(Value::as_str)
+            {
+                let count = by_event.entry(name.to_string()).or_insert_with(|| json!(0));
+                if let Some(number) = count.as_u64() {
+                    *count = json!(number + 1);
+                }
+            }
+        }
+        json!({
+            "count": self.events.len(),
+            "by_type": by_type,
+            "by_event": by_event,
+            "receive_seq": self.receive_seq,
+            "last_source_seq": self.next_source_seq,
+            "target_dropped": self.target_dropped,
+            "rust_evicted": self.rust_evicted,
+            "gaps": self.gaps,
+            "coverage": self.coverage,
+            "queue": self.queue,
+        })
+    }
 }
 
 pub struct RecordingSession {
@@ -195,6 +250,8 @@ pub struct RecordingSession {
     capture_deadline: Instant,
     authorization_deadline: Instant,
     pub dedicated: Arc<DedicatedClient>,
+    pub ui: Option<Arc<UiRuntime>>,
+    pub ui_attached: AtomicBool,
     inner: AsyncMutex<RecordingInner>,
     invalidated: AtomicBool,
     invalidate_reason: StdMutex<Option<String>>,
@@ -279,7 +336,40 @@ impl RecordingSession {
             "filters": self.filters,
             "capabilities": self.capabilities,
             "cleanup": inner.cleanup,
+            "captured": inner.summary(),
+            "ui": self.describe_ui(inner),
         })
+    }
+}
+
+impl RecordingSession {
+    fn describe_ui(&self, inner: &RecordingInner) -> Value {
+        if !self.scopes.contains(&CaptureScope::Ui)
+            || inner.state == CaptureState::Closed
+            || inner.cleared
+        {
+            return Value::Null;
+        }
+        let Some(runtime) = &self.ui else {
+            return Value::Null;
+        };
+        match runtime.latest() {
+            Ok(frame) => json!({
+                "attached": self.ui_attached.load(Ordering::SeqCst),
+                "frame_id": frame.frame_id,
+                "seq": frame.seq,
+                "width": frame.width,
+                "height": frame.height,
+                "mode": frame.mode,
+                "cursor": { "row": frame.cursor.row, "col": frame.cursor.col },
+                "lines": frame.lines,
+            }),
+            Err(_) => json!({
+                "attached": self.ui_attached.load(Ordering::SeqCst),
+                "frame_id": null,
+                "lines": [],
+            }),
+        }
     }
 }
 
@@ -287,6 +377,27 @@ impl RecordingSession {
 /// late receipt is reported as `pending`, never as success (KTD3).
 async fn release_target(session: &RecordingSession, reason: &str) -> CaptureCleanup {
     let mut cleanup = CaptureCleanup::pending("target cleanup was not attempted");
+    let was_attached = session.ui_attached.swap(false, Ordering::SeqCst);
+    cleanup.owned_ui_attached = was_attached;
+    let mut ui_detached = true;
+    if was_attached {
+        match timeout(Duration::from_secs(1), session.dedicated.ui_detach()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                ui_detached = false;
+                cleanup.detail = Some(format!("owned UI detach failed: {error}"));
+            }
+            Err(_) => {
+                ui_detached = false;
+                cleanup.detail = Some("owned UI detach timed out".to_string());
+            }
+        }
+    }
+    if let Some(runtime) = &session.ui {
+        runtime.cancel_waits();
+        runtime.close();
+    }
+    cleanup.ui_detached = ui_detached;
     let result = plugin_call(
         &session.dedicated,
         "capture_release",
@@ -352,6 +463,9 @@ async fn release_target(session: &RecordingSession, reason: &str) -> CaptureClea
             cleanup.detail = Some(format!("target release failed: {}", error.message));
         }
     }
+    if !ui_detached && cleanup.status == "confirmed" {
+        cleanup.status = "pending".to_string();
+    }
     match session.dedicated.disconnect().await {
         Ok(_) => cleanup.dedicated_closed = true,
         Err(error) => {
@@ -385,6 +499,7 @@ pub(crate) async fn finalize_invalidated(session: &Arc<RecordingSession>) {
     inner.read_deadline = None;
     inner.reason = Some(reason.clone());
     inner.cleared = true;
+    inner.clear_data();
     if !inner.release_attempted {
         inner.release_attempted = true;
         inner.cleanup = Some(release_target(session, &reason).await);
@@ -636,6 +751,7 @@ async fn start_session(
             "generation": resolved.generation,
             "target": resolved.target,
             "scopes": scope_names,
+            "filters": req.filters,
             "expires_at_ms": expires_at_ms,
         })],
         Duration::from_secs(2),
@@ -972,6 +1088,87 @@ async fn start_session(
         }
     }
 
+    // When UI observation is granted, attach a dedicated UI channel that
+    // preserves the target's existing editor size and frame history. Failure
+    // rolls back the already activated collectors and reservation.
+    let mut ui_runtime: Option<Arc<UiRuntime>> = None;
+    let mut ui_attached = false;
+    if scopes.contains(&CaptureScope::Ui) {
+        if usize::from(cols) > crate::neovim::ui::grid::MAX_GRID_COLS
+            || usize::from(rows) > crate::neovim::ui::grid::MAX_GRID_ROWS
+        {
+            cleanup_reservation("capture UI dimensions exceed supported grid".to_string()).await;
+            return Err(denied(
+                "unsupported_dimensions",
+                format!("existing UI size {cols}x{rows} exceeds the supported 500x200 grid"),
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+        let runtime = UiRuntime::new(
+            mcp_session_id.clone(),
+            format!("capture-{handle_id}"),
+            cols.max(1),
+            rows.max(1),
+        );
+        let Some(receiver) = dedicated.subscribe_redraw() else {
+            runtime.cancel_waits();
+            runtime.close();
+            cleanup_reservation("capture UI cannot subscribe to redraw notifications".to_string())
+                .await;
+            return Err(denied(
+                "ui_attach_failed",
+                "the dedicated channel cannot deliver redraw notifications",
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        };
+        runtime.set_persistent(true);
+        runtime.spawn_redraw_consumer(receiver);
+        let (_generation, before_seq) =
+            runtime.prepare_attach(cols, rows, false, "capture ui attach");
+        let attach_error =
+            match timeout(Duration::from_secs(3), dedicated.ui_attach(cols, rows)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some("nvim_ui_attach timed out".to_string()),
+            };
+        if let Some(error) = attach_error {
+            runtime.cancel_waits();
+            runtime.close();
+            cleanup_reservation("capture UI attach failed".to_string()).await;
+            return Err(denied(
+                "ui_attach_failed",
+                format!(
+                    "dedicated UI attach failed while the normal connection stayed usable: {error}"
+                ),
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match runtime
+            .wait_for_frame(before_seq, Some(cols), Some(rows), deadline)
+            .await
+        {
+            Ok(_) => {
+                ui_runtime = Some(runtime);
+                ui_attached = true;
+            }
+            Err(error) => {
+                let _ = timeout(Duration::from_secs(1), dedicated.ui_detach()).await;
+                runtime.cancel_waits();
+                runtime.close();
+                cleanup_reservation("capture UI first frame missing".to_string()).await;
+                return Err(denied(
+                    "ui_attach_failed",
+                    format!(
+                        "dedicated UI did not publish an initial {cols}x{rows} frame ({})",
+                        error.code()
+                    ),
+                    json!({ "connection_id": resolved.connection_id }),
+                ));
+            }
+        }
+    }
+
     let recording = Arc::new(RecordingSession {
         id: session_id.clone(),
         handle_id: handle_id.clone(),
@@ -991,6 +1188,8 @@ async fn start_session(
         capabilities: capabilities.clone(),
         scopes,
         dedicated,
+        ui: ui_runtime,
+        ui_attached: AtomicBool::new(ui_attached),
         inner: AsyncMutex::new(RecordingInner {
             state: CaptureState::Recording,
             read_deadline: None,
@@ -998,6 +1197,14 @@ async fn start_session(
             reason: None,
             cleared: false,
             release_attempted: false,
+            events: Vec::new(),
+            receive_seq: 0,
+            next_source_seq: 0,
+            target_dropped: json!({ "total": 0, "by_type": {} }),
+            gaps: Vec::new(),
+            coverage: None,
+            queue: None,
+            rust_evicted: 0,
         }),
         invalidated: AtomicBool::new(false),
         invalidate_reason: StdMutex::new(None),
@@ -1006,6 +1213,15 @@ async fn start_session(
     server
         .debug_session
         .insert_recording(Arc::clone(&recording));
+    // Background ownership monitor pulls target batches even while no Agent
+    // call is in flight and finalizes deadlines/local revocations.
+    {
+        let weak = Arc::downgrade(&recording);
+        let server_for_monitor = server.clone();
+        tokio::spawn(async move {
+            monitor_loop(server_for_monitor, weak).await;
+        });
+    }
 
     let mut warnings = Vec::new();
     if recording.scopes.contains(&CaptureScope::Ui) {
@@ -1051,6 +1267,91 @@ fn require_session(
     })
 }
 
+fn merge_gaps(existing: &mut Vec<Value>, incoming: &Value) {
+    let Some(items) = incoming.as_array() else {
+        return;
+    };
+    for item in items {
+        let duplicate = existing.iter().any(|known| {
+            known.get("source_seq") == item.get("source_seq")
+                && known.get("channel") == item.get("channel")
+                && known.get("reason") == item.get("reason")
+        });
+        if !duplicate && existing.len() < 128 {
+            existing.push(item.clone());
+        }
+    }
+}
+
+/// Pull one incremental batch from the target queue into the Rust copy and
+/// assign the Rust receive sequence used by paged reads.
+async fn pull_target(
+    session: &RecordingSession,
+    inner: &mut RecordingInner,
+) -> Result<(), McpError> {
+    let result = plugin_call(
+        &session.dedicated,
+        "capture_pull",
+        vec![
+            json!(session.handle_id),
+            json!(inner.next_source_seq),
+            json!(200),
+        ],
+        Duration::from_millis(800),
+    )
+    .await;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) if error.code == "target_rpc_failed" => return Ok(()),
+        Err(error) => {
+            return Err(denied(
+                error.code,
+                error.message,
+                json!({ "session_id": session.id }),
+            ));
+        }
+    };
+    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            let mut entry = entry.clone();
+            if let Some(source_seq) = entry.get("source_seq").and_then(Value::as_u64)
+                && source_seq > inner.next_source_seq
+            {
+                inner.next_source_seq = source_seq;
+            }
+            inner.receive_seq += 1;
+            if let Value::Object(map) = &mut entry {
+                map.insert("receive_seq".to_string(), json!(inner.receive_seq));
+            }
+            inner.events.push(entry);
+            if inner.events.len() > 2000 {
+                if let Some(index) = inner.events.iter().position(|_| true) {
+                    inner.events.remove(index);
+                }
+                inner.rust_evicted += 1;
+            }
+        }
+    }
+    if let Some(next_seq) = value.get("next_seq").and_then(Value::as_u64)
+        && next_seq > inner.next_source_seq
+    {
+        inner.next_source_seq = next_seq;
+    }
+    if let Some(dropped) = value.get("dropped") {
+        inner.target_dropped = dropped.clone();
+    }
+    if let Some(gaps) = value.get("gaps") {
+        merge_gaps(&mut inner.gaps, gaps);
+    }
+    if let Some(coverage) = value.get("coverage") {
+        inner.coverage = Some(coverage.clone());
+    }
+    if let Some(queue) = value.get("queue") {
+        inner.queue = Some(queue.clone());
+    }
+    Ok(())
+}
+
 /// Refresh a session against local revocations, connection replacement,
 /// capture/read deadlines and target-side local stop/revoke state.
 async fn refresh_session(
@@ -1070,6 +1371,7 @@ async fn refresh_session(
         inner.read_deadline = None;
         inner.reason = Some(reason.clone());
         inner.cleared = true;
+        inner.clear_data();
         if !inner.release_attempted {
             inner.release_attempted = true;
             inner.cleanup = Some(release_target(session, &reason).await);
@@ -1095,6 +1397,7 @@ async fn refresh_session(
                 inner.read_deadline = None;
                 inner.reason = Some("target connection or generation changed".to_string());
                 inner.cleared = true;
+                inner.clear_data();
                 inner.release_attempted = true;
                 let cleanup = if session.dedicated.is_alive() {
                     release_target(session, "target connection changed").await
@@ -1111,6 +1414,7 @@ async fn refresh_session(
                     json!({ "session_id": session.id, "handle_id": session.handle_id }),
                 ));
             }
+            let _ = pull_target(session, inner).await;
             if now >= session.capture_deadline {
                 inner.state = CaptureState::Frozen;
                 let remaining = session
@@ -1158,6 +1462,7 @@ async fn refresh_session(
                         inner.read_deadline = None;
                         inner.reason = Some(reason);
                         inner.cleared = true;
+                        inner.clear_data();
                         if !inner.release_attempted {
                             inner.release_attempted = true;
                             inner.cleanup = Some(release_target(session, "revoked locally").await);
@@ -1196,6 +1501,7 @@ async fn refresh_session(
                         inner.read_deadline = None;
                         inner.reason = Some("target capture owner disappeared".to_string());
                         inner.cleared = true;
+                        inner.clear_data();
                         if !inner.release_attempted {
                             inner.release_attempted = true;
                             inner.cleanup =
@@ -1218,6 +1524,7 @@ async fn refresh_session(
                     inner.read_deadline = None;
                     inner.reason = Some("plugin missing during capture".to_string());
                     inner.cleared = true;
+                    inner.clear_data();
                     if !inner.release_attempted {
                         inner.release_attempted = true;
                         inner.cleanup = Some(release_target(session, "plugin missing").await);
@@ -1238,6 +1545,7 @@ async fn refresh_session(
                         inner.read_deadline = None;
                         inner.reason = Some("target disconnected during capture".to_string());
                         inner.cleared = true;
+                        inner.clear_data();
                         inner.release_attempted = true;
                         let mut cleanup =
                             CaptureCleanup::pending("target disconnected before cleanup receipt");
@@ -1262,11 +1570,227 @@ async fn refresh_session(
                 inner.state = CaptureState::Closed;
                 inner.reason = Some("read deadline reached".to_string());
                 inner.cleared = true;
+                inner.clear_data();
                 inner.read_deadline = None;
             }
             Ok(())
         }
         CaptureState::Closed => Ok(()),
+    }
+}
+
+async fn monitor_loop(server: NeovimMcpServer, weak: Weak<RecordingSession>) {
+    let mut tick = 0u64;
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Some(session) = weak.upgrade() else {
+            break;
+        };
+        let mut inner = session.inner.lock().await;
+        let terminal = monitor_tick(&server, &session, &mut inner, tick).await;
+        drop(inner);
+        if terminal {
+            break;
+        }
+        tick = tick.wrapping_add(1);
+    }
+}
+
+fn close_monitor_session(inner: &mut RecordingInner, reason: String) {
+    inner.state = CaptureState::Closed;
+    inner.read_deadline = None;
+    inner.reason = Some(reason);
+    inner.cleared = true;
+    inner.clear_data();
+}
+
+async fn monitor_tick(
+    server: &NeovimMcpServer,
+    session: &Arc<RecordingSession>,
+    inner: &mut RecordingInner,
+    tick: u64,
+) -> bool {
+    let now = Instant::now();
+    if session.is_invalidated() {
+        if inner.state == CaptureState::Closed && inner.cleanup.is_some() {
+            return true;
+        }
+        let (reason, _) = session.invalidate_reason().unwrap_or_else(|| {
+            (
+                "authorization invalidated".to_string(),
+                "authorization_invalidated",
+            )
+        });
+        close_monitor_session(inner, reason.clone());
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(session, &reason).await);
+        }
+        return true;
+    }
+    match inner.state {
+        CaptureState::Recording => {
+            let generation_ok = server
+                .connection_generation(&session.connection.connection_id)
+                .is_some_and(|generation| generation == session.connection.generation);
+            if !generation_ok || !session.dedicated.is_alive() {
+                session.mark_invalidated(
+                    "target connection or generation changed",
+                    "authorization_invalidated",
+                );
+                close_monitor_session(inner, "target connection or generation changed".to_string());
+                inner.release_attempted = true;
+                let cleanup = if session.dedicated.is_alive() {
+                    release_target(session, "target connection changed").await
+                } else {
+                    let mut cleanup =
+                        CaptureCleanup::pending("target disconnected before cleanup receipt");
+                    cleanup.dedicated_closed = true;
+                    cleanup
+                };
+                inner.cleanup = Some(cleanup);
+                return true;
+            }
+            // Check local stop/revoke/expiry about once a second. Revocation is
+            // checked before pulling so no new data is collected after it.
+            if tick % 4 == 0 {
+                match plugin_call(
+                    &session.dedicated,
+                    "capture_status",
+                    vec![json!(session.handle_id)],
+                    Duration::from_millis(800),
+                )
+                .await
+                {
+                    Ok(status) => {
+                        let state = status
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("absent");
+                        let revoked = status
+                            .get("revoked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let reason = status
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        if revoked || state == "revoked" {
+                            let reason = reason.unwrap_or_else(|| "revoked locally".to_string());
+                            session.mark_invalidated(
+                                format!("local user revoked: {reason}"),
+                                "authorization_revoked",
+                            );
+                            close_monitor_session(inner, reason);
+                            if !inner.release_attempted {
+                                inner.release_attempted = true;
+                                inner.cleanup =
+                                    Some(release_target(session, "revoked locally").await);
+                            }
+                            return true;
+                        }
+                        if state == "stopped" || state == "expired" {
+                            let _ = pull_target(session, inner).await;
+                            inner.state = CaptureState::Frozen;
+                            let remaining = session
+                                .authorization_deadline()
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(READ_GRACE_MS));
+                            inner.read_deadline = Some(now + remaining);
+                            inner.reason = Some(if state == "stopped" {
+                                "stopped by local user".to_string()
+                            } else {
+                                "capture deadline reached".to_string()
+                            });
+                            if !inner.release_attempted {
+                                inner.release_attempted = true;
+                                inner.cleanup =
+                                    Some(release_target(session, "capture stopped locally").await);
+                            }
+                            return true;
+                        }
+                        if state == "absent" || state == "released" {
+                            session.mark_invalidated(
+                                "target capture owner disappeared",
+                                "authorization_invalidated",
+                            );
+                            close_monitor_session(
+                                inner,
+                                "target capture owner disappeared".to_string(),
+                            );
+                            if !inner.release_attempted {
+                                inner.release_attempted = true;
+                                inner.cleanup =
+                                    Some(release_target(session, "owner disappeared").await);
+                            }
+                            return true;
+                        }
+                    }
+                    Err(error)
+                        if matches!(error.code, "plugin_missing" | "plugin_incompatible") =>
+                    {
+                        session.mark_invalidated(
+                            "plugin missing during capture",
+                            "authorization_invalidated",
+                        );
+                        close_monitor_session(inner, "plugin missing during capture".to_string());
+                        if !inner.release_attempted {
+                            inner.release_attempted = true;
+                            inner.cleanup = Some(release_target(session, "plugin missing").await);
+                        }
+                        return true;
+                    }
+                    Err(error) if error.code == "target_rpc_failed" => {
+                        if !session.dedicated.is_alive() {
+                            session.mark_invalidated(
+                                "target disconnected during capture",
+                                "authorization_invalidated",
+                            );
+                            close_monitor_session(
+                                inner,
+                                "target disconnected during capture".to_string(),
+                            );
+                            inner.release_attempted = true;
+                            let mut cleanup = CaptureCleanup::pending(
+                                "target disconnected before cleanup receipt",
+                            );
+                            cleanup.dedicated_closed = true;
+                            inner.cleanup = Some(cleanup);
+                            return true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = pull_target(session, inner).await;
+            if now >= session.capture_deadline {
+                inner.state = CaptureState::Frozen;
+                let remaining = session
+                    .authorization_deadline()
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(READ_GRACE_MS));
+                inner.read_deadline = Some(now + remaining);
+                inner.reason = Some("capture deadline reached".to_string());
+                if !inner.release_attempted {
+                    inner.release_attempted = true;
+                    inner.cleanup = Some(release_target(session, "capture deadline reached").await);
+                }
+                return true;
+            }
+            false
+        }
+        CaptureState::Frozen => {
+            if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
+                inner.state = CaptureState::Closed;
+                inner.reason = Some("read deadline reached".to_string());
+                inner.cleared = true;
+                inner.clear_data();
+                inner.read_deadline = None;
+                return true;
+            }
+            false
+        }
+        CaptureState::Closed => true,
     }
 }
 
@@ -1328,6 +1852,7 @@ async fn stop_session(
         inner.read_deadline = None;
         inner.reason = Some(reason.clone());
         inner.cleared = true;
+        inner.clear_data();
         if !inner.release_attempted {
             inner.release_attempted = true;
             inner.cleanup = Some(release_target(&session, &reason).await);
@@ -1361,6 +1886,7 @@ async fn stop_session(
     }
     let already_stopped = inner.state != CaptureState::Recording;
     if inner.state == CaptureState::Recording {
+        let _ = pull_target(&session, &mut inner).await;
         let now = Instant::now();
         inner.state = CaptureState::Frozen;
         let remaining = session
@@ -1426,6 +1952,7 @@ async fn clear_session(
         }
     }
     inner.cleared = true;
+    inner.clear_data();
     if inner.state != CaptureState::Recording && inner.state != CaptureState::Frozen {
         inner.state = CaptureState::Closed;
     } else {

@@ -58,11 +58,11 @@ remain green.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| C01 | NOT RUN | — | — |
-| C02 | NOT RUN | — | — |
-| C03 | NOT RUN | — | — |
-| C04 | NOT RUN | — | — |
-| C05 | NOT RUN | — | — |
+| C01 | PASS | `cargo test --test debug_capture -- --test-threads=1`; `tests/debug_capture.rs::c01_transient_float_open_and_close_events_keep_same_winid` | Three scheduled float cycles end with 0 open floats; WinNew/WinClosed events carry the same three winids; authorized UI frame present and final lines lack the transient content; queue limits 512 entries / 512 KiB | Disposable target killed; capture/session closed |
+| C02 | PASS | `tests/debug_capture.rs::c02_selected_and_recursive_mappings_stay_filtered_and_unknown_source` | Real PTY input records selected-action and recursive-action with source `unknown`, `selected` and `recursive_unresolved`; programmatic feedkeys injects no synthetic/raw key event; no raw key or typed text fields exist | Disposable PTY target killed |
+| C03 | PASS | `tests/debug_capture.rs::c03_raw_typed_text_is_never_collected_or_returned` | Unique fake secret typed in insert, command-line, terminal, paste and prompt contexts; target queue, status/stop/clear responses and server log contain no secret or 8-char fragments; unauthorized UI field is null | Temp files/processes removed |
+| C04 | PASS | `tests/debug_capture.rs::c04_error_evidence_is_incremental_and_marks_coverage_limits` | Pre-start error excluded; repeated visible error counted 2; scheduled async error captured; caught silent exception produces no visible error and coverage limitation documents caught exceptions | Disposable target killed |
+| C05 | PASS | `tests/debug_capture.rs::c05_collector_faults_and_message_clear_report_gaps_without_breaking_user_actions` | Injected events/keys callback faults produce `collector_error` gaps while user autocmd and mapping still run; message history clear produces `message_history_reset` gap and later error still captured | Disposable target killed |
 
 ### U4 Timeline, wait and markers
 
@@ -160,11 +160,11 @@ remain green.
 | Requirement | Units | Status | Evidence / gap |
 | --- | --- | --- | --- |
 | R1 | U1 | IN PROGRESS | S01–S05 evidence exists; full scope authorization continues in U3/U8 |
-| R2 | U3 | NOT RUN | — |
-| R3 | U3, U4 | NOT RUN | — |
+| R2 | U3 | PASS | Event/key capture in `recorder.lua`: Win/mode events, approved normal-mode mappings resolved from pre-mapping typed stream, source unknown, unresolved/recursive marked; C01–C02 evidence |
+| R3 | U3, U4 | IN PROGRESS | U3 event/error evidence and gaps/limits implemented (C01/C04/C05); timeline paging/ordering lands in U4 |
 | R4 | U4 | NOT RUN | — |
 | R5 | U4, U5 | NOT RUN | — |
-| R6 | U1, U3, U8 | NOT RUN | U1 privacy/scope basics partly exercised; secret scan and value redaction pending U3/U8 |
+| R6 | U1, U3, U8 | IN PROGRESS | U3 C03 secret scan across queue/responses/log clean; variable white-list/redaction pending U8 |
 | R7 | U1, U5, U10 | NOT RUN | U1 local revoke/disconnect paths partly covered; lifecycle/SSH pending |
 | R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
 | R9 | U7 | NOT RUN | — |
@@ -188,7 +188,7 @@ remain green.
 | --- | --- | --- |
 | U1 | PASS | Implemented `recording.rs` session lifecycle/consent, target-side reservation/commands (`ui.lua`, `init.lua`), `debug_session` start/status/stop/clear tool schema/docs, routing and tests. |
 | U2 | PASS | Implemented `tests/debug_probe.rs`, `src/testdata/debug/runtime/probe.lua`, vendored fixed OSV fixture and `docs/reports/lua-debug-probe.md`; all P01–P06 executed on disposable processes. |
-| U3 | NOT RUN | — |
+| U3 | PASS | Implemented target recorder (`recorder.lua`), transient fixture, filtered keys/events/errors/UI attach, incremental Rust pull and background ownership monitor; C01–C05 tests pass and U1 regression passes. |
 | U4 | NOT RUN | — |
 | U5 | NOT RUN | — |
 | U6 | NOT RUN | — |
@@ -232,7 +232,10 @@ remain green.
 
 | ID | Severity | Requirement / scenario | Root cause | Fix | Regression | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | No candidate defects recorded yet. | — | — | — |
+| D-001 | High | U1/S05 | `PLUGIN_CALL_LUA` called `table.unpack` on LuaJIT when a plugin method had two arguments, breaking `capture_release` (rollback/stop cleanup). | Use `table.unpack or unpack`. | U1 `debug_session` suite (all cleanup confirmed). | CLOSED |
+| D-002 | Medium | U3/C04, C05 | Empty message history split into one empty line causing a false reset baseline, and scheduled callback errors were not recognized. | Use `trimempty=true`, include `vim.<name> callback:` error pattern; tested repeat/async/clear cases. | C04, C05. | CLOSED |
+| D-003 | High | U2/P06, U7/U8 | LuaJIT compiled traces skip line-hook events (9 vs 40009 events), which would silently miss hot-loop breakpoints/traces. | Recorded in U2 report; production hook must flush JIT when installing (U7/U8). | U2 P06 raw samples. | OPEN (tracked for U7) |
+| D-004 | Medium | U3/C02 | `vim.on_key` delivers post-mapping key, and programmatic input has an empty pre-mapping stream; matching raw key would misattribute synthetic input. | Match pre-mapping `typed` only; drop synthetic input; mark recursive mappings unresolved. | C02 PTY + injection test. | CLOSED |
 
 ## P2 boundary
 
