@@ -105,6 +105,54 @@ fn parse_filter_lists(filters: Option<&Value>) -> (Vec<String>, Vec<String>) {
     (files, roots)
 }
 
+fn parse_variable_lists(filters: Option<&Value>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut roots = Vec::new();
+    let mut names = Vec::new();
+    let Some(variables) = filters.and_then(|f| f.get("variables")) else {
+        return (files, roots, names);
+    };
+    if let Some(object) = variables.as_object() {
+        for key in ["files", "include"] {
+            if let Some(items) = object.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.as_str()
+                        && !path.is_empty()
+                    {
+                        files.push(path.to_string());
+                    }
+                }
+                break;
+            }
+        }
+        for key in ["roots", "include_roots"] {
+            if let Some(items) = object.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.as_str()
+                        && !path.is_empty()
+                    {
+                        roots.push(path.to_string());
+                    }
+                }
+                break;
+            }
+        }
+        for key in ["names", "fields"] {
+            if let Some(items) = object.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(name) = item.as_str()
+                        && !name.is_empty()
+                    {
+                        names.push(name.to_string());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    (files, roots, names)
+}
+
 fn normalize_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
@@ -233,7 +281,48 @@ impl SourceRegistry {
                 registry.roots.push(canonical);
             }
         }
+        // Snapshot variables-filter files too so breakpoint set can detect a
+        // source changed between capture start and breakpoint creation.
+        let (var_files, _var_roots, _var_names) = parse_variable_lists(filters);
+        for raw in var_files {
+            let Some(normalized) = normalize_path(&raw, registry.cwd.as_deref()) else {
+                continue;
+            };
+            let canonical = std::fs::canonicalize(&normalized).ok();
+            if let Some(canonical) = canonical {
+                registry
+                    .baselines
+                    .entry(path_string(&canonical))
+                    .or_insert_with(|| Baseline {
+                        fingerprint: fingerprint(&canonical),
+                    });
+            } else {
+                registry
+                    .baselines
+                    .entry(path_string(&normalized))
+                    .or_insert_with(|| Baseline {
+                        fingerprint: fingerprint(&normalized),
+                    });
+            }
+        }
         registry
+    }
+
+    /// Compare a file against its capture-start baseline when one exists.
+    pub fn baseline_check(&self, file: &Path) -> Option<bool> {
+        let normalized = normalize_path(file.to_str()?, self.cwd.as_deref())?;
+        let canonical = std::fs::canonicalize(&normalized).unwrap_or(normalized.clone());
+        let baseline = self.baseline_for(&normalized, &canonical)?;
+        let current = fingerprint(&canonical);
+        Some(match (&baseline.fingerprint.digest, &current.digest) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                baseline.fingerprint.error.is_none()
+                    && current.error.is_none()
+                    && baseline.fingerprint.size == current.size
+                    && baseline.fingerprint.mtime_ms == current.mtime_ms
+            }
+        })
     }
 
     fn is_included(&self, path: &Path) -> bool {

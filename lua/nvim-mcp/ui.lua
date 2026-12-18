@@ -494,6 +494,76 @@ end
 --- Capabilities declared by this target-side plugin. The MCP server only
 --- publishes implemented capabilities; optional collectors report their own
 --- availability.
+local function call_runtime(method, ...)
+    local ok, mod = pcall(require, "nvim-mcp.runtime")
+    if not ok or type(mod) ~= "table" or type(mod[method]) ~= "function" then
+        return {
+            error = {
+                code = "unsupported_capability",
+                message = "Lua runtime method is unavailable: " .. tostring(method),
+            },
+        }
+    end
+    local ok_call, result = pcall(mod[method], ...)
+    if not ok_call then
+        return { error = { code = "plugin_call_failed", message = tostring(result) } }
+    end
+    return result
+end
+
+local function active_owner_for(handle_id)
+    local owner = M._capture_owner
+    if not owner or owner.handle_id ~= handle_id or owner.state ~= "active" then
+        return nil
+    end
+    if M._revoked[handle_id] then
+        return nil
+    end
+    return owner
+end
+
+function M.capture_breakpoint_set(handle_id, opts)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("breakpoint_set", handle_id, opts)
+end
+
+function M.capture_breakpoint_list(handle_id)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("breakpoint_list", handle_id)
+end
+
+function M.capture_breakpoint_remove(handle_id, breakpoint_id)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("breakpoint_remove", handle_id, breakpoint_id)
+end
+
+function M.capture_breakpoint_clear(handle_id)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("breakpoint_clear", handle_id)
+end
+
+function M.capture_hit_get(handle_id, hit_id)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("hit_get", handle_id, hit_id)
+end
+
+function M.capture_hit_dump(handle_id)
+    if not active_owner_for(handle_id) then
+        return { error = { code = "not_reserved", message = "no active capture owner for handle" } }
+    end
+    return call_runtime("hit_dump", handle_id)
+end
+
 function M.capture_capabilities()
     local recorder = call_recorder("capabilities")
     local events = type(recorder) == "table" and recorder.events == true
@@ -521,6 +591,9 @@ function M.capture_capabilities()
             "interactive pause is not available in a working instance",
             calls
                     and "Lua call tracing flushes compiled JIT traces and reports unpaired tail or exception frames as incomplete"
+                or nil,
+            variables
+                    and "variable snapshots copy at most 16 frames, 3 value levels, 128 values and 32 KiB per hit without invoking metamethods"
                 or nil,
         },
     }

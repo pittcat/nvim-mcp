@@ -114,12 +114,12 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 
 | Scenario | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| B01 | NOT RUN | — | — |
-| B02 | NOT RUN | — | — |
-| B03 | NOT RUN | — | — |
-| B04 | NOT RUN | — | — |
-| B05 | NOT RUN | — | — |
-| B06 | NOT RUN | — | — |
+| B01 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b01`; `tests/debug_snapshot_hits.rs` | Real Lua fixture set local width=0 and upvalue config at hit line; snapshot local `width=0`, local table `state.width=0` and upvalue `config.width=0` stayed frozen after target tables were immediately mutated to 999; independent buffer edit succeeded without Agent resume; default max_hits=1 auto-completed breakpoint (hit_count 1, active false) |
+| B02 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b02` | Five triggers with max_hits=3 produced exactly hits 1,2,3 and auto-completed; latest snapshot readable; delete returned removed=true and three more triggers produced zero new hits; clear removed remaining completed breakpoints |
+| B03 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b03` | Nested frame snapshot distinguished cyclic table (`cycle=true`), repeated reference (`repeated=true`), nil kind, 1000-byte string truncated with length, userdata without metatable invocation, same-name locals in separate frame refs (2 vs 1), and table with `__index`/`__tostring`/`__len`/`__pairs` copied raw with metamethod counter 0 |
+| B04 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b04` | Function declaration line rejected `non_executable_line`, line 99999 `line_out_of_range`, outside file `path_outside_scope`, hook replacement reported `hook_conflict` while preserving external hook; post-capture file change caused list `source_changed`/removal with warning, no hit for changed breakpoint, and new set rejected `source_changed` |
+| B05 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b05` | Requesting unauthorized field `hidden_value` refused `unauthorized_variable`, sensitive `password` refused `denied_variable`; authorized width=5 returned and target secret absent from snapshot; cross-frame ref refused `invalid_ref` without data; 17 hits retained 16, oldest returned `hit_evicted`, latest readable; local revoke made stack and timeline reads fail `authorization_revoked` with no cached secret; status closed |
+| B06 | PASS | `cargo test --test debug_snapshot_hits -- --test-threads=1 b06`; `cargo test --test debug_overhead l08` | Deep 20-frame hit capped at 16 frames with `frame_limit` and `value_limit` reasons; high-frequency loop of 10,000 iterations produced exactly 3 hits with max_hits=3 and returned correct sum without pausing; capture-time exception and independent buffer edit succeeded; hook stayed `owned`. L08 snapshot edit-latency median p95 delta 0.507 ms (≤30 ms) and all-hit max 3.103 ms (<100 ms) across 20 rounds ×5 hits |
 
 ### U9 Replay draft and regression proof
 
@@ -170,12 +170,12 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | R3 | U3, U4 | PASS | C01/C04/C05 event/error evidence with gaps/limits; T01–T06 merged timeline with source/receive sequence, ordering, paging, truncation and coverage limits |
 | R4 | U4 | PASS | T01–T02 marker/wait/cursor lifecycle plus local `:NvimMcpDebugMark`/Stop commands; waits return last cursor on timeout without stopping capture |
 | R5 | U4, U5 | PASS | Summary→page read, eviction/stale cursor, gaps in T03–T06; L01–L05 lifecycle/performance evidence, including 60 s overflow accounting and 100-cycle RSS bounds |
-| R6 | U1, U3, U8 | IN PROGRESS | U3 C03 secret scan across queue/responses/log clean; variable white-list/redaction pending U8 |
+| R6 | U1, U3, U8 | PASS | C03 secret scan clean; B05 variable whitelist/deny list, unauthorized/denied/cross-frame/evicted/revoked refusals and zero secret leakage; B01 snapshot copies bounded and local revoke clears cached hits |
 | R7 | U1, U5, U10 | IN PROGRESS | U1 local revoke/deny and U5 L01–L04 cleanup/revocation evidence; U10 SSH remote host verification pending |
 | R8 | U2 | PASS | P01–P06 evidence in `docs/reports/lua-debug-probe.md`: built-in hook supported with JIT flush requirement; OSV attach/steps/pause probes supported for P2 research; no production pause endpoint |
 | R9 | U7 | PASS | F01–F05 and L07: only configured file/roots traced, actual callbacks recorded, nested/recursive pairs, tail/exception incompletes without negative duration, locked/tail source identity, JIT flush and hook replacement; directed tracing p95 delta 0.461 ms ≤15 ms |
-| R10 | U8 | NOT RUN | — |
-| R11 | U7, U8, U9 | IN PROGRESS | U7 F03/F04 symlink/canonical path, delayed load, modified-file unverified status, dynamic-source and coroutine limits with no auto patch; U8/U9 source and replay proof pending |
+| R10 | U8 | PASS | B01–B06: non-blocking line hit auto-continues, frozen frames/locals/upvalues copied before mutation, bounded budgets enforced, target remains editable and no expression evaluation or metamethod invocation |
+| R11 | U7, U8, U9 | IN PROGRESS | U7 F03/F04 canonical/symlink/delayed/modified/dynamic source identity; U8 B04 source_changed breakpoint rejection/removal and B03 raw frozen values; U9 replay proof and three-version source identity pending |
 | R12 | U9 | NOT RUN | — |
 | R13 | U9 | NOT RUN | — |
 | R14 | U10 | NOT RUN | — |
@@ -183,7 +183,7 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | R16 | U6, U12 | BLOCKED | U6 scripted installed workflow and real PTY consent evidence; independent Agent/evaluator audit and U12 blind scoring require an isolated evaluation environment |
 | AE1 | U3, U4, U6 | IN PROGRESS | C01 transient float events, T01/T02/T05 markers and A02 scripted installed workflow with winid/sequence/unknown-caller evidence; independent Agent audit blocked |
 | AE2 | U1, U5, U6 | PASS | L01 revoke during wait/frozen reads returns no cached evidence within 1 s; L02–L04 cleanup/revocation; A04 real PTY local revoke returns `capture: none` and MCP read refused |
-| AE3 | U7, U8 | NOT RUN | — |
+| AE3 | U7, U8 | PASS | B01 width=0 local/upvalue config frozen before immediate table mutation, B03 real source path/values and no metamethod invocation, B06 editable after hit and L08 p95 snapshot edit delta 0.507 ms |
 | AE4 | U9 | NOT RUN | — |
 | AE5 | U10 | NOT RUN | — |
 | AE6 | U6, U11 | IN PROGRESS | A03 scripted refusal branches distinct and cleanup clean, A04 real prompt/revoke; independent evaluator and full U11 matrix pending |
@@ -199,7 +199,7 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | U5 | PASS | L01–L05 lifecycle, forced cleanup, delayed RPC, 100-cycle RSS and 60 s overflow suites pass; dedicated nvim client task leak fixed; monitor pull cadence tightened for zero normal-load drops. |
 | U6 | BLOCKED | A01 clean install/upgrade/schema and A04 real PTY prompt/revoke pass; shared live-debug and safety/UI guidance installed. A02/A03 scripted real-tool workflows pass but independent new-Agent audit is unavailable; scripted checks do not substitute. |
 | U7 | PASS | Implemented `lua/nvim-mcp/runtime.lua` non-blocking call hook (JIT flush, per-thread stacks, tail/exception incompletes, hook conflict/replacement handling), `src/server/debug/source.rs` canonical path/symlink/load-unknown/modified/dynamic identity, recorder integration and F01–F05 + L07 tests; hook preservation and no-patch limits verified. |
-| U8 | NOT RUN | — |
+| U8 | PASS | Implemented runtime line breakpoint hook and bounded raw value freezing, `breakpoint.rs`/`stack.rs` tools and source/path/budget checks, B01–B06 tests and L08 performance; non-blocking auto-continue, hit caps/eviction, revoked/expired refusals and hook preservation verified. |
 | U9 | NOT RUN | — |
 | U10 | NOT RUN | — |
 | U11 | NOT RUN | — |
@@ -226,7 +226,7 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | Fast feedback (`./scripts/run-test.sh -- --skip=integration_tests`) | NOT RUN | — |
 | Prototype (`cargo test --test debug_probe`) | NOT RUN | — |
 | P0 protocol suites | PASS | `cargo test --test debug_session --test debug_capture --test debug_timeline --test debug_lifecycle` passed (6+5+6+4 tests) in current workspace; U5 L01–L05 evidence recorded |
-| P1 runtime suites | PARTIAL | `cargo test --test debug_calls` 5/5 passed (F01–F05) and `debug_overhead::l07` passed; U8 breakpoint/stack and U9 replay suites not yet run |
+| P1 runtime suites | PARTIAL | `cargo test --test debug_calls` 5/5 passed (F01–F05), `tests/debug_snapshot_hits.rs` 6/6 passed (B01–B06), `debug_overhead::l07` and `l08` passed; U9 replay suite not yet run |
 | Remote (`scripts/check-ssh-debug.sh`) | NOT RUN | — |
 | Load (`cargo test --release --test debug_overhead -- --test-threads=1`) | NOT RUN | — |
 | Distribution (`skills_catalog`, `skills_cli`, `skills_install`, package script) | NOT RUN | — |
@@ -240,7 +240,7 @@ event delta `0.184 ms`, allowlisted shortcut delta `0.319 ms`, zero drops.
 | --- | --- | --- | --- | --- | --- | --- |
 | D-001 | High | U1/S05 | `PLUGIN_CALL_LUA` called `table.unpack` on LuaJIT when a plugin method had two arguments, breaking `capture_release` (rollback/stop cleanup). | Use `table.unpack or unpack`. | U1 `debug_session` suite (all cleanup confirmed). | CLOSED |
 | D-002 | Medium | U3/C04, C05 | Empty message history split into one empty line causing a false reset baseline, and scheduled callback errors were not recognized. | Use `trimempty=true`, include `vim.<name> callback:` error pattern; tested repeat/async/clear cases. | C04, C05. | CLOSED |
-| D-003 | High | U2/P06, U7/U8 | LuaJIT compiled traces skip hook events (9 vs 40009 line events), which would silently miss hot-loop calls/breakpoints. | Production call hook calls `jit.flush()` on installation and reports `flushed_jit` plus the JIT cost in coverage limits. | `tests/debug_calls.rs::f04`, `tests/debug_overhead.rs::l07`; U2 P06 raw samples. | CLOSED (U7; line-hook breakpoint case to recheck U8) |
+| D-003 | High | U2/P06, U7/U8 | LuaJIT compiled traces skip hook events (9 vs 40009 line events), which would silently miss hot-loop calls/breakpoints. | Production runtime calls `jit.flush()` at hook installation (and when upgrading to line hooks) and reports `flushed_jit` plus JIT cost in coverage limits. | `tests/debug_calls.rs::f04`, `tests/debug_snapshot_hits.rs::b06` (10,000-iteration hot loop hit exactly 3 with max_hits=3), `tests/debug_overhead.rs::l07/l08`. | CLOSED |
 | D-004 | Medium | U3/C02 | `vim.on_key` delivers post-mapping key, and programmatic input has an empty pre-mapping stream; matching raw key would misattribute synthetic input. | Match pre-mapping `typed` only; drop synthetic input; mark recursive mappings unresolved. | C02 PTY + injection test. | CLOSED |
 | D-005 | High | U5/L03 | Dedicated `NeovimClient` wrapped nvim-rs `io_handler` in a spawned task; aborting the outer task detached the inner RPC task and retained redraw buffers (~33 MiB after 100 cycles), and disconnect did not clear redraw buffers. | Store the raw `io_handler` `JoinHandle` in `NeovimConnection`, clear tracked buffers in disconnect, and release UI frame runtime on cleanup. | `tests/debug_lifecycle.rs::l03` (MCP RSS growth +2.5 MiB, Neovim +1.0 MiB, resources clean). | CLOSED |
 | D-006 | Medium | U5/L05 | 100 ms target pull cadence could drop events in a normal 1000-action capture round (34 target drops observed) although the 512-entry queue limit is fixed. | Monitor pull ticks were reduced to 25 ms (status/heartbeat preserved at 1 s/2 s) and later supplemented by opportunistic drains. | `tests/debug_overhead.rs::l05_performance` (0 drops; current event p95 delta 0.184 ms, shortcut 0.319 ms) and `l07`. | CLOSED |

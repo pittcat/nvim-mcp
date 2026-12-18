@@ -143,6 +143,36 @@ async fn start_calls_capture(
     ))
 }
 
+async fn start_variables_capture(
+    session: &mut McpSession,
+    connection_id: &str,
+    fixture: &std::path::Path,
+    names: &[&str],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let started = session
+        .call(
+            "debug_session",
+            json!({
+                "action": "start",
+                "connection_id": connection_id,
+                "capture": ["variables"],
+                "duration_ms": 120000,
+                "filters": {
+                    "variables": {
+                        "files": [fixture.display().to_string()],
+                        "names": names
+                    }
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(started["data"]["state"], json!("recording"), "{started}");
+    Ok((
+        started["data"]["session_id"].as_str().unwrap().to_string(),
+        started["data"]["handle_id"].as_str().unwrap().to_string(),
+    ))
+}
+
 async fn stop_and_clear(
     session: &mut McpSession,
     session_id: &str,
@@ -658,6 +688,158 @@ return M
         delta <= 15.0,
         "call tracing p95 delta {delta:.3} ms exceeds 15 ms: {summary}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn l08_breakpoint_snapshot_edit_latency_within_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    const ROUNDS: usize = 20;
+    const HITS: usize = 5;
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path().join("bp_perf.lua");
+    let fixture_source = r#"local M = {}
+function M.hit(width)
+    local value = width + 1 -- b08-hit-line
+    return value
+end
+return M
+"#;
+    std::fs::write(&fixture, fixture_source)?;
+    let hit_line = fixture_source
+        .lines()
+        .position(|line| line.contains("b08-hit-line"))
+        .unwrap() as u64
+        + 1;
+    let target = start_target(dir.path(), "bp_overhead")?;
+    let mut session = McpSession::start().await?;
+    let conn = connect(&mut session, &target).await?;
+    set_allow(&mut session, &conn).await?;
+    exec_lua(
+        &mut session,
+        &conn,
+        &format!(
+            "local M = dofile({}); _G.BP_PERF = M; return true",
+            serde_json::to_string(&fixture.display().to_string())?
+        ),
+    )
+    .await?;
+    let (session_id, _handle) =
+        start_variables_capture(&mut session, &conn, &fixture, &["width", "value"]).await?;
+    let mcp_pid = session.pid().ok_or("missing MCP pid")?;
+    let nvim_pid = target.child.id();
+    let trigger = "return _G.BP_PERF.hit(1)";
+    let edit = "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'EDIT-OK'}); return vim.api.nvim_buf_get_lines(0, 0, -1, false)[1]";
+
+    let mut hit_rounds = Vec::new();
+    let mut baseline_rounds = Vec::new();
+    let mut report_rounds = Vec::new();
+    let mut all_hit_max = 0.0f64;
+    for round in 0..ROUNDS {
+        let mut baseline_samples = Vec::with_capacity(HITS);
+        for _ in 0..HITS {
+            let started = Instant::now();
+            let value = exec_lua(&mut session, &conn, trigger).await?;
+            let edited = exec_lua(&mut session, &conn, edit).await?;
+            baseline_samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(value, json!(2));
+            assert_eq!(edited, json!("EDIT-OK"));
+        }
+        let (b50, b95, bmax) = percentiles(&mut baseline_samples);
+        let created = session
+            .call(
+                "debug_breakpoint",
+                json!({
+                    "action": "set",
+                    "session_id": session_id,
+                    "file": fixture.display().to_string(),
+                    "line": hit_line,
+                    "fields": ["width", "value"],
+                    "max_hits": HITS
+                }),
+            )
+            .await?;
+        let breakpoint_id = created["data"]["breakpoint_id"]
+            .as_str()
+            .ok_or("breakpoint id missing")?
+            .to_string();
+        let mut hit_samples = Vec::with_capacity(HITS);
+        for _ in 0..HITS {
+            let started = Instant::now();
+            let value = exec_lua(&mut session, &conn, trigger).await?;
+            let edited = exec_lua(&mut session, &conn, edit).await?;
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            hit_samples.push(elapsed);
+            all_hit_max = all_hit_max.max(elapsed);
+            assert_eq!(value, json!(2));
+            assert_eq!(edited, json!("EDIT-OK"));
+        }
+        let (h50, h95, hmax) = percentiles(&mut hit_samples);
+        let status = session
+            .call(
+                "debug_session",
+                json!({"action": "status", "session_id": session_id}),
+            )
+            .await?;
+        let captured = &status["data"]["captured"];
+        assert_eq!(captured["target_dropped"]["total"], json!(0), "{captured}");
+        assert_eq!(captured["evicted"]["total"], json!(0), "{captured}");
+        let listed = session
+            .call(
+                "debug_breakpoint",
+                json!({"action": "list", "session_id": session_id}),
+            )
+            .await?;
+        let bp = listed["data"]["breakpoints"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["breakpoint_id"] == json!(breakpoint_id))
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(bp["hit_count"], json!(HITS), "{listed}");
+        report_rounds.push(json!({
+            "round": round,
+            "baseline_p50_ms": b50,
+            "baseline_p95_ms": b95,
+            "baseline_max_ms": bmax,
+            "hit_p50_ms": h50,
+            "hit_p95_ms": h95,
+            "hit_max_ms": hmax,
+            "mcp_cpu_percent": cpu_percent(mcp_pid)?,
+            "mcp_rss_kib": rss_kib(mcp_pid)?,
+            "nvim_cpu_percent": cpu_percent(nvim_pid)?,
+            "nvim_rss_kib": rss_kib(nvim_pid)?,
+            "breakpoint_id": breakpoint_id,
+        }));
+        hit_rounds.push(h95);
+        baseline_rounds.push(b95);
+    }
+    let deltas: Vec<f64> = hit_rounds
+        .iter()
+        .zip(baseline_rounds.iter())
+        .map(|(hit, base)| hit - base)
+        .collect();
+    let delta = median(deltas);
+    let summary = json!({
+        "baseline_p95_ms": baseline_rounds,
+        "hit_p95_ms": hit_rounds,
+        "median_p95_delta_ms": delta,
+        "all_hit_max_ms": all_hit_max,
+        "rounds": report_rounds,
+    });
+    println!("U8_L08_LATENCY {}", serde_json::to_string(&summary)?);
+    assert!(
+        delta <= 30.0,
+        "snapshot editable-latency p95 delta {delta:.3} ms exceeds 30 ms: {summary}"
+    );
+    assert!(
+        all_hit_max <= 100.0,
+        "a single hit-to-edit latency {all_hit_max:.3} ms exceeded 100 ms: {summary}"
+    );
+    stop_and_clear(&mut session, &session_id).await?;
     Ok(())
 }
 

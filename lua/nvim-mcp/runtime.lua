@@ -162,6 +162,409 @@ local function compile_filters(filters, cwd)
     return st
 end
 
+local MAX_BREAKPOINT_HITS = 16
+local MAX_EVICTED_HISTORY = 64
+local DENIED_NAME_PARTS = {
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "credential",
+    "private_key",
+}
+
+local function parse_variable_names(filters)
+    local names = {}
+    if type(filters) == "table" and type(filters.variables) == "table" then
+        local vars = filters.variables
+        local list = vars.names
+        if type(list) ~= "table" then
+            list = vars.fields
+        end
+        if type(list) == "table" then
+            for _, name in ipairs(list) do
+                if type(name) == "string" and name ~= "" and #names < 64 then
+                    names[#names + 1] = name
+                end
+            end
+        end
+    end
+    return names
+end
+
+local function is_denied_name(name)
+    local lower = type(name) == "string" and name:lower() or ""
+    for _, part in ipairs(DENIED_NAME_PARTS) do
+        if lower:find(part, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function value_name_allowed(st, bp, name)
+    if type(name) ~= "string" or name == "" or name:sub(1, 1) == "(" then
+        return false
+    end
+    if is_denied_name(name) then
+        return false
+    end
+    if bp and bp.names_count and bp.names_count > 0 then
+        return bp.names[name] == true
+    end
+    return st.allow_names[name] == true
+end
+
+local function safe_value(st, ctx, value, depth, path)
+    ctx.count = ctx.count + 1
+    if ctx.count > st.max_values then
+        ctx.value_limit = true
+        return { kind = "truncated", reason = "value_limit" }
+    end
+    if ctx.bytes >= st.max_bytes then
+        ctx.byte_limit = true
+        return { kind = "truncated", reason = "byte_limit" }
+    end
+    local kind = type(value)
+    if kind == "nil" then
+        return { kind = "nil" }
+    elseif kind == "boolean" then
+        return { kind = "boolean", value = value }
+    elseif kind == "number" then
+        if value ~= value then
+            return { kind = "number", value = "nan" }
+        elseif value == math.huge then
+            return { kind = "number", value = "inf" }
+        elseif value == -math.huge then
+            return { kind = "number", value = "-inf" }
+        end
+        return { kind = "number", value = value }
+    elseif kind == "string" then
+        local text = value
+        local truncated = false
+        if #text > st.max_string then
+            text = text:sub(1, st.max_string - 16) .. "...[truncated]"
+            truncated = true
+        end
+        ctx.bytes = ctx.bytes + #text + 16
+        if ctx.bytes > st.max_bytes then
+            ctx.byte_limit = true
+            return { kind = "truncated", reason = "byte_limit" }
+        end
+        return { kind = "string", value = text, length = #value, truncated = truncated }
+    elseif kind == "table" then
+        if ctx.active[value] then
+            return { kind = "table", cycle = true }
+        end
+        if ctx.seen[value] then
+            return { kind = "table", repeated = true, ref = ctx.seen[value] }
+        end
+        if depth >= st.max_depth then
+            return { kind = "table", truncated = true, reason = "depth_limit" }
+        end
+        ctx.active[value] = path
+        if ctx.seen_count < 256 then
+            ctx.seen[value] = path
+            ctx.seen_count = ctx.seen_count + 1
+        end
+        local entries = {}
+        local entry_count = 0
+        local truncated = false
+        local reason = nil
+        local key = nil
+        while true do
+            local next_key, next_value = next(value, key)
+            if next_key == nil then
+                break
+            end
+            key = next_key
+            if entry_count >= st.max_table_entries then
+                truncated = true
+                reason = "entry_limit"
+                break
+            end
+            if ctx.count + 2 > st.max_values then
+                ctx.value_limit = true
+                truncated = true
+                reason = "value_limit"
+                break
+            end
+            if ctx.bytes >= st.max_bytes then
+                ctx.byte_limit = true
+                truncated = true
+                reason = "byte_limit"
+                break
+            end
+            local key_tree = safe_value(st, ctx, next_key, depth + 1, path .. ".k" .. tostring(entry_count))
+            local value_tree = safe_value(st, ctx, next_value, depth + 1, path .. ".v" .. tostring(entry_count))
+            entry_count = entry_count + 1
+            entries[#entries + 1] = { key = key_tree, value = value_tree }
+            if ctx.byte_limit or ctx.value_limit then
+                truncated = true
+                reason = reason or (ctx.byte_limit and "byte_limit" or "value_limit")
+                break
+            end
+        end
+        ctx.active[value] = nil
+        return {
+            kind = "table",
+            entries = entries,
+            entry_count = entry_count,
+            truncated = truncated,
+            reason = reason,
+        }
+    elseif kind == "function" then
+        local info = debug.getinfo(value, "S")
+        ctx.bytes = ctx.bytes + 24
+        return {
+            kind = "function",
+            source = info and info.source or nil,
+            linedefined = info and info.linedefined or -1,
+            what = info and info.what or "Lua",
+        }
+    elseif kind == "userdata" then
+        ctx.bytes = ctx.bytes + 24
+        return { kind = "userdata", metatable_invoked = false }
+    elseif kind == "thread" then
+        ctx.bytes = ctx.bytes + 16
+        return { kind = "thread", metatable_invoked = false }
+    else
+        ctx.bytes = ctx.bytes + 16
+        return { kind = tostring(kind), metatable_invoked = false }
+    end
+end
+
+local function process_line(st, line)
+    if type(line) ~= "number" or line <= 0 then
+        return
+    end
+    -- Inside this helper (hook -> process_line), level 3 is the current
+    -- target frame and subsequent levels are its callers.
+    local info = debug.getinfo(3, "Sln")
+    if not info then
+        return
+    end
+    local source = info.source or "?"
+    local path = source_path(st, source)
+    if not path then
+        return
+    end
+    local by_line = st.bp_by_path[path]
+    if not by_line then
+        return
+    end
+    for _, bp in pairs(st.breakpoints) do
+        if bp.active and bp.aliases[path] and not bp.bound then
+            bp.bound = true
+            bp.state = "bound"
+            bp.bound_source = source
+        end
+    end
+    local bp_id = by_line[line]
+    if not bp_id then
+        return
+    end
+    local bp = st.breakpoints[bp_id]
+    if not bp or not bp.active then
+        return
+    end
+    bp.hit_count = bp.hit_count + 1
+    st.stats.hit_seq = (st.stats.hit_seq or 0) + 1
+    local hit_id = st.handle_id .. ":hit:" .. tostring(st.stats.hit_seq)
+    local ctx = {
+        count = 0,
+        bytes = 0,
+        active = {},
+        seen = {},
+        seen_count = 0,
+        value_limit = false,
+        byte_limit = false,
+        frame_limit = false,
+    }
+    local frames = {}
+    local frame_index = 0
+    local frame_level = 3
+    while frame_index < st.max_frames do
+        local frame_info = debug.getinfo(frame_level, "Slnf")
+        if not frame_info then
+            break
+        end
+        local locals = {}
+        local upvalues = {}
+        local local_index = 1
+        while true do
+            local lname, lval = debug.getlocal(frame_level, local_index)
+            if lname == nil then
+                break
+            end
+            if value_name_allowed(st, bp, lname) then
+                if ctx.count >= st.max_values then
+                    ctx.value_limit = true
+                elseif ctx.bytes >= st.max_bytes then
+                    ctx.byte_limit = true
+                else
+                    local item = {
+                        name = lname,
+                        value = safe_value(st, ctx, lval, 1, hit_id .. ".f" .. frame_index .. ".local." .. lname),
+                    }
+                    locals[#locals + 1] = item
+                end
+            end
+            local_index = local_index + 1
+            if local_index > 512 then
+                break
+            end
+        end
+        if frame_info.func then
+            local upvalue_index = 1
+            while true do
+                local uname, uval = debug.getupvalue(frame_info.func, upvalue_index)
+                if uname == nil then
+                    break
+                end
+                if value_name_allowed(st, bp, uname) then
+                    if ctx.count >= st.max_values then
+                        ctx.value_limit = true
+                    elseif ctx.bytes >= st.max_bytes then
+                        ctx.byte_limit = true
+                    else
+                        local item = {
+                            name = uname,
+                            value = safe_value(st, ctx, uval, 1, hit_id .. ".f" .. frame_index .. ".up." .. uname),
+                        }
+                        upvalues[#upvalues + 1] = item
+                    end
+                end
+                upvalue_index = upvalue_index + 1
+                if upvalue_index > 512 then
+                    break
+                end
+            end
+        end
+        local frame_path = source_path(st, frame_info.source or "?")
+        frames[#frames + 1] = {
+            frame_id = hit_id .. ":frame:" .. tostring(frame_index),
+            index = frame_index,
+            name = frame_info.name or "unknown",
+            namewhat = frame_info.namewhat or "",
+            what = frame_info.what or "Lua",
+            source = frame_info.source or "?",
+            file = frame_path or vim.NIL,
+            linedefined = frame_info.linedefined or -1,
+            currentline = frame_info.currentline and frame_info.currentline > 0 and frame_info.currentline or line,
+            scopes = {
+                locals = {
+                    name = "locals",
+                    scope_id = hit_id .. ":frame:" .. tostring(frame_index) .. ":locals",
+                    items = locals,
+                    count = #locals,
+                },
+                upvalues = {
+                    name = "upvalues",
+                    scope_id = hit_id .. ":frame:" .. tostring(frame_index) .. ":upvalues",
+                    items = upvalues,
+                    count = #upvalues,
+                },
+            },
+        }
+        frame_index = frame_index + 1
+        frame_level = frame_level + 1
+    end
+    if debug.getinfo(frame_level, "S") then
+        ctx.frame_limit = true
+    end
+    local reasons = {}
+    if ctx.frame_limit then
+        reasons[#reasons + 1] = "frame_limit"
+    end
+    if ctx.value_limit then
+        reasons[#reasons + 1] = "value_limit"
+    end
+    if ctx.byte_limit then
+        reasons[#reasons + 1] = "byte_limit"
+    end
+    local snapshot = {
+        hit_id = hit_id,
+        breakpoint_id = bp.id,
+        source = source,
+        file = path,
+        line = line,
+        hit_count = bp.hit_count,
+        max_hits = bp.max_hits,
+        captured_at_ms = now_ms(),
+        frames = frames,
+        frame_count = #frames,
+        value_count = ctx.count,
+        approximate_bytes = ctx.bytes,
+        truncated = #reasons > 0,
+        reasons = reasons,
+        limits = {
+            max_frames = st.max_frames,
+            max_depth = st.max_depth,
+            max_values = st.max_values,
+            max_bytes = st.max_bytes,
+            max_string = st.max_string,
+            max_table_entries = st.max_table_entries,
+        },
+    }
+    st.hits[hit_id] = snapshot
+    st.hit_order[#st.hit_order + 1] = hit_id
+    while #st.hit_order > MAX_BREAKPOINT_HITS do
+        local oldest = table.remove(st.hit_order, 1)
+        if oldest then
+            st.hits[oldest] = nil
+            st.evicted_hits[oldest] = true
+            st.evicted_order[#st.evicted_order + 1] = oldest
+            st.stats.hits_evicted = (st.stats.hits_evicted or 0) + 1
+            while #st.evicted_order > MAX_EVICTED_HISTORY do
+                local old_evicted = table.remove(st.evicted_order, 1)
+                if old_evicted then
+                    st.evicted_hits[old_evicted] = nil
+                end
+            end
+        end
+    end
+    st.stats.hits_emitted = (st.stats.hits_emitted or 0) + 1
+    if bp.hit_count >= bp.max_hits then
+        bp.active = false
+        bp.state = "completed"
+        for alias, line_map in pairs(st.bp_line_maps) do
+            if line_map[line] == bp.id then
+                line_map[line] = nil
+            end
+        end
+        st.has_breakpoints = false
+        for _, other in pairs(st.breakpoints) do
+            if other.active then
+                st.has_breakpoints = true
+                break
+            end
+        end
+    end
+    if type(st.emit) == "function" then
+        local ok, err = pcall(st.emit, {
+            type = "hit",
+            channel = "breakpoints",
+            hit_id = hit_id,
+            breakpoint_id = bp.id,
+            file = path,
+            line = line,
+            hit_count = bp.hit_count,
+            max_hits = bp.max_hits,
+            frame_count = #frames,
+            value_count = ctx.count,
+            truncated = #reasons > 0,
+            reasons = reasons,
+        })
+        if not ok then
+            st.stats.faults = st.stats.faults + 1
+            st.last_fault = tostring(err)
+        end
+    end
+end
+
 local function frame_payload(frame, extra)
     local payload = {
         channel = "calls",
@@ -337,6 +740,12 @@ local function new_hook(_st)
         if not st or not st.active or st.suspended then
             return
         end
+        if event == "line" then
+            if st.variables_enabled and st.has_breakpoints then
+                process_line(st, line)
+            end
+            return
+        end
         if event ~= "call" and event ~= "return" and event ~= "tail call" then
             return
         end
@@ -345,6 +754,9 @@ local function new_hook(_st)
         -- they have no traceable Lua source.
         local info = debug.getinfo(2, "Sln")
         if not info or info.what == "C" then
+            return
+        end
+        if not st.calls_enabled then
             return
         end
         handle_event(st, event, line, info)
@@ -387,7 +799,13 @@ local function describe_state(st)
         hook_removed = st.stats.hook_removed == true or hook_state == "removed",
         preserved_replacement = st.preserved_replacement == true,
         flushed_jit = st.flushed_jit == true,
-        filters = { exact_count = st.exact_count, roots = st.root_count },
+        calls_enabled = st.calls_enabled == true,
+        variables_enabled = st.variables_enabled == true,
+        filters = {
+            exact_count = st.exact_count,
+            roots = st.root_count,
+            variable_names = st.allow_name_count or 0,
+        },
         stats = {
             events = st.stats.events,
             calls = st.stats.calls,
@@ -399,6 +817,24 @@ local function describe_state(st)
             unclosed_frames = unclosed,
             faults = st.stats.faults,
             last_fault = st.stats.last_fault,
+            breakpoints = (function()
+                local count = 0
+                local active = 0
+                local bound = 0
+                for _, bp in pairs(st.breakpoints or {}) do
+                    count = count + 1
+                    if bp.active then
+                        active = active + 1
+                    end
+                    if bp.bound then
+                        bound = bound + 1
+                    end
+                end
+                return { total = count, active = active, bound = bound }
+            end)(),
+            hits_emitted = st.stats.hits_emitted or 0,
+            hits_retained = st.hit_order and #st.hit_order or 0,
+            hits_evicted = st.stats.hits_evicted or 0,
         },
         limits = {
             traced_files = "only Lua functions whose @source path matches the configured files or roots are recorded",
@@ -407,6 +843,7 @@ local function describe_state(st)
             coroutines = "the hook is inherited by new coroutines and depth is tracked per thread; incomplete returns remain unverified",
             jit = "compiled LuaJIT traces are flushed at installation so call/return hooks remain observable; this adds warm-up cost",
             preexisting_hook = "an existing Lua debug hook is never replaced; installation fails with hook_conflict",
+            snapshots = "each hit copies at most 16 frames, 3 value levels, 128 values, 32 KiB and 256-byte strings without invoking metamethods; only 16 hits are retained and older hit ids return hit_evicted",
         },
     }
 end
@@ -460,12 +897,44 @@ function M.start(handle_id, opts)
         }
     end
     local cwd = type(opts.cwd) == "string" and opts.cwd ~= "" and opts.cwd or vim.fn.getcwd()
+    local calls_enabled = opts.calls
+    if calls_enabled == nil then
+        calls_enabled = true
+    end
+    local variables_enabled = opts.variables == true
+    if not calls_enabled and not variables_enabled then
+        return {
+            error = {
+                code = "invalid_params",
+                message = "runtime requires at least one of calls or variables capture",
+            },
+        }
+    end
     local filters = compile_filters(opts.filters, cwd)
-    if filters.exact_count == 0 and filters.root_count == 0 then
+    if calls_enabled and filters.exact_count == 0 and filters.root_count == 0 then
         return {
             error = {
                 code = "invalid_params",
                 message = "calls capture requires filters.calls.files or filters.calls.roots",
+            },
+        }
+    end
+    local variable_names = parse_variable_names(opts.filters)
+    local allow_names = {}
+    for _, name in ipairs(variable_names) do
+        if not is_denied_name(name) then
+            allow_names[name] = true
+        end
+    end
+    local allow_name_count = 0
+    for _ in pairs(allow_names) do
+        allow_name_count = allow_name_count + 1
+    end
+    if variables_enabled and allow_name_count == 0 then
+        return {
+            error = {
+                code = "invalid_params",
+                message = "variables capture requires filters.variables.names with at least one allowed variable name",
             },
         }
     end
@@ -493,7 +962,25 @@ function M.start(handle_id, opts)
             faults = 0,
             next_id = 0,
         },
-        mask = "cr",
+        calls_enabled = calls_enabled,
+        variables_enabled = variables_enabled,
+        allow_names = allow_names,
+        allow_name_count = allow_name_count,
+        breakpoints = {},
+        bp_by_path = {},
+        bp_line_maps = {},
+        has_breakpoints = false,
+        hits = {},
+        hit_order = {},
+        evicted_hits = {},
+        evicted_order = {},
+        max_frames = 16,
+        max_depth = 3,
+        max_values = 128,
+        max_bytes = 32 * 1024,
+        max_string = 256,
+        max_table_entries = 16,
+        mask = (calls_enabled and "cr" or "") .. (variables_enabled and "l" or ""),
         flushed_jit = false,
         preserved_replacement = false,
     }
@@ -556,6 +1043,259 @@ function M.resume(handle_id)
         return { resumed = false, hook_state = "replaced" }
     end
     return { resumed = true }
+end
+
+local function require_active(handle_id)
+    local st = active_state
+    if not st or not st.active or st.handle_id ~= handle_id then
+        return nil,
+            {
+                error = {
+                    code = "not_reserved",
+                    message = "no active runtime capture owns this handle",
+                },
+            }
+    end
+    return st, nil
+end
+
+function M.breakpoint_set(handle_id, opts)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    if not st.variables_enabled then
+        return {
+            error = {
+                code = "scope_denied",
+                message = "variables capture scope was not granted for this session",
+            },
+        }
+    end
+    if check_hook_state(st) ~= "owned" then
+        return {
+            error = {
+                code = "hook_conflict",
+                message = "the Lua debug hook is no longer owned by this capture",
+                hook_state = check_hook_state(st),
+            },
+        }
+    end
+    if type(opts) ~= "table" then
+        return { error = { code = "invalid_params", message = "breakpoint options are required" } }
+    end
+    local breakpoint_id = opts.breakpoint_id
+    if type(breakpoint_id) ~= "string" or breakpoint_id == "" then
+        return { error = { code = "invalid_params", message = "breakpoint_id is required" } }
+    end
+    local line = tonumber(opts.line)
+    if not line or line <= 0 or line ~= math.floor(line) then
+        return { error = { code = "invalid_params", message = "line must be a positive integer" } }
+    end
+    local path = normalize_abs(opts.file, st.cwd)
+    if not path then
+        return { error = { code = "invalid_params", message = "file path is required" } }
+    end
+    local max_hits = math.max(1, math.min(5, tonumber(opts.max_hits) or 1))
+    local aliases = { [path] = true }
+    if vim.uv and vim.uv.fs_realpath then
+        local ok, resolved = pcall(vim.uv.fs_realpath, path)
+        if ok and type(resolved) == "string" and resolved ~= "" then
+            local real = normalize_abs(resolved, st.cwd)
+            if real then
+                aliases[real] = true
+            end
+        end
+    end
+    -- Ensure the hook observes line events and flushes JIT traces once if the
+    -- earlier mode did not include line hooks.
+    if not st.mask:find("l", 1, true) then
+        local current = debug.gethook()
+        if current ~= st.hook_func then
+            return {
+                error = {
+                    code = "hook_conflict",
+                    message = "the Lua debug hook is no longer owned by this capture",
+                },
+            }
+        end
+        st.mask = st.mask .. "l"
+        debug.sethook(st.hook_func, st.mask, 0)
+        if jit and type(jit.flush) == "function" then
+            st.flushed_jit = pcall(jit.flush) and true or st.flushed_jit
+        end
+    end
+    local names = {}
+    local names_count = 0
+    if type(opts.names) == "table" then
+        for _, name in ipairs(opts.names) do
+            if type(name) == "string" and name ~= "" and not names[name] then
+                names[name] = true
+                names_count = names_count + 1
+            end
+        end
+    end
+    local bp = {
+        id = breakpoint_id,
+        file = path,
+        line = line,
+        max_hits = max_hits,
+        names = names,
+        names_count = names_count,
+        aliases = aliases,
+        bound = false,
+        state = "pending",
+        active = true,
+        hit_count = 0,
+        created_at_ms = now_ms(),
+    }
+    st.breakpoints[breakpoint_id] = bp
+    for alias, _ in pairs(aliases) do
+        local line_map = st.bp_line_maps[alias]
+        if not line_map then
+            line_map = {}
+            st.bp_line_maps[alias] = line_map
+            st.bp_by_path[alias] = line_map
+        end
+        line_map[line] = breakpoint_id
+    end
+    st.has_breakpoints = true
+    return {
+        breakpoint_id = breakpoint_id,
+        state = bp.state,
+        file = bp.file,
+        line = bp.line,
+        max_hits = bp.max_hits,
+        names_count = bp.names_count,
+        hit_count = 0,
+        mask = st.mask,
+        hook_state = "owned",
+    }
+end
+
+function M.breakpoint_list(handle_id)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    local list = {}
+    for _, bp in pairs(st.breakpoints) do
+        list[#list + 1] = {
+            breakpoint_id = bp.id,
+            file = bp.file,
+            line = bp.line,
+            state = bp.active and (bp.bound and "bound" or "pending") or (bp.state or "completed"),
+            bound = bp.bound == true,
+            active = bp.active == true,
+            hit_count = bp.hit_count,
+            max_hits = bp.max_hits,
+            names_count = bp.names_count,
+            created_at_ms = bp.created_at_ms,
+        }
+    end
+    table.sort(list, function(a, b)
+        return tostring(a.breakpoint_id) < tostring(b.breakpoint_id)
+    end)
+    return {
+        breakpoints = list,
+        hits_retained = #st.hit_order,
+        hits_evicted = st.stats.hits_evicted or 0,
+        max_hits_retained = MAX_BREAKPOINT_HITS,
+        hook_state = check_hook_state(st),
+    }
+end
+
+function M.breakpoint_remove(handle_id, breakpoint_id)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    local bp = st.breakpoints[breakpoint_id]
+    if not bp then
+        return { removed = false, breakpoint_id = breakpoint_id }
+    end
+    st.breakpoints[breakpoint_id] = nil
+    for alias, line_map in pairs(st.bp_line_maps) do
+        if line_map[bp.line] == breakpoint_id then
+            line_map[bp.line] = nil
+        end
+    end
+    st.has_breakpoints = false
+    for _, other in pairs(st.breakpoints) do
+        if other.active then
+            st.has_breakpoints = true
+            break
+        end
+    end
+    return { removed = true, breakpoint_id = breakpoint_id }
+end
+
+function M.breakpoint_clear(handle_id)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    local ids = {}
+    local cleared = 0
+    for id, _ in pairs(st.breakpoints) do
+        ids[#ids + 1] = id
+        cleared = cleared + 1
+    end
+    table.sort(ids)
+    st.breakpoints = {}
+    st.bp_by_path = {}
+    st.bp_line_maps = {}
+    st.has_breakpoints = false
+    return { cleared = cleared, breakpoint_ids = ids }
+end
+
+function M.hit_get(handle_id, hit_id)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    if type(hit_id) ~= "string" or hit_id == "" then
+        return { error = { code = "invalid_params", message = "hit_id is required" } }
+    end
+    local hit = st.hits[hit_id]
+    if hit then
+        return { hit = hit }
+    end
+    if st.evicted_hits[hit_id] then
+        return {
+            error = {
+                code = "hit_evicted",
+                message = "this hit was evicted by the bounded hit store",
+                hit_id = hit_id,
+                max_hits_retained = MAX_BREAKPOINT_HITS,
+            },
+        }
+    end
+    return {
+        error = {
+            code = "invalid_hit",
+            message = "unknown hit id for this capture",
+            hit_id = hit_id,
+        },
+    }
+end
+
+function M.hit_dump(handle_id)
+    local st, err = require_active(handle_id)
+    if not st then
+        return err
+    end
+    local evicted = {}
+    for id, _ in pairs(st.evicted_hits) do
+        evicted[#evicted + 1] = id
+    end
+    table.sort(evicted)
+    return {
+        hits = st.hits,
+        hit_order = st.hit_order,
+        evicted = evicted,
+        max_hits_retained = MAX_BREAKPOINT_HITS,
+    }
 end
 
 function M.describe(handle_id)

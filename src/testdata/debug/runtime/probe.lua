@@ -75,6 +75,15 @@ function M.osv_workflow(width)
     return summary .. ":" .. tostring(result) -- probe-hit:osv-return
 end
 
+local snapshot_config = { width = 0, label = "known-config" }
+
+function M.snapshot_probe(width)
+    local state = { width = width, nested = { value = 7 } }
+    local marker = state.width
+    snapshot_config.width = width
+    return marker, state, snapshot_config
+end
+
 function M.workload(iterations)
     local sum = 0
     for i = 1, iterations do

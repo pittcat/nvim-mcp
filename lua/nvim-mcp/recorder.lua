@@ -462,14 +462,14 @@ end
 
 function M.capabilities()
     local rt = get_runtime()
-    local calls_available = rt ~= nil and type(rt.available) == "function" and rt.available() == true
+    local runtime_available = rt ~= nil and type(rt.available) == "function" and rt.available() == true
     return {
         events = true,
         errors = true,
         ui = true,
         keys = type(vim.on_key) == "function",
-        calls = calls_available,
-        variables = false,
+        calls = runtime_available,
+        variables = runtime_available and type(rt.breakpoint_set) == "function",
     }
 end
 
@@ -505,7 +505,7 @@ function M.start(opts)
     }
     sessions[handle_id] = session
     local runtime_started = nil
-    if has_scope(session, "calls") then
+    if has_scope(session, "calls") or has_scope(session, "variables") then
         local rt = get_runtime()
         if not rt or type(rt.start) ~= "function" or not rt.available() then
             detach_collectors(session)
@@ -513,13 +513,15 @@ function M.start(opts)
             return {
                 error = {
                     code = "unsupported_capability",
-                    message = "Lua call tracing runtime is unavailable in this target",
+                    message = "Lua runtime is unavailable in this target",
                 },
             }
         end
         local result = rt.start(handle_id, {
             filters = session.filters,
             cwd = vim.fn.getcwd(),
+            calls = has_scope(session, "calls"),
+            variables = has_scope(session, "variables"),
             emit = function(entry)
                 if sessions[handle_id] == session then
                     push_entry(session, entry)
@@ -558,7 +560,12 @@ function M.start(opts)
         input_text = "insert, command-line, terminal, prompt and pasted text is never stored",
     }
     if runtime_started and runtime_started.coverage then
-        coverage.calls = runtime_started.coverage
+        if runtime_started.coverage.calls_enabled ~= false then
+            coverage.calls = runtime_started.coverage
+        end
+        if runtime_started.coverage.variables_enabled == true then
+            coverage.variables = runtime_started.coverage
+        end
     end
     return {
         started = true,
@@ -696,7 +703,12 @@ function M.pull(handle_id, after_seq, limit, consume)
         pcall(suspended_runtime.resume, session.handle_id)
     end
     if calls_coverage then
-        coverage.calls = calls_coverage
+        if calls_coverage.calls_enabled ~= false then
+            coverage.calls = calls_coverage
+        end
+        if calls_coverage.variables_enabled == true then
+            coverage.variables = calls_coverage
+        end
     end
     return {
         entries = entries,

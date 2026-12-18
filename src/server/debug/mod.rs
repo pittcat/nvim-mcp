@@ -8,6 +8,7 @@
 
 pub mod artifacts;
 pub mod bisect;
+pub mod breakpoint;
 pub mod health;
 pub mod live;
 pub mod profile;
@@ -18,6 +19,7 @@ pub mod sandbox;
 pub mod session;
 pub mod snapshot;
 pub mod source;
+pub mod stack;
 pub mod terminal;
 pub mod tests;
 pub mod timeline;

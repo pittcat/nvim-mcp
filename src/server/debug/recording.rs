@@ -25,6 +25,7 @@ use tokio::time::timeout;
 use crate::neovim::ui::UiRuntime;
 use crate::server::core::{NeovimMcpServer, SharedNeovimClient, identity_scope_for};
 
+use super::breakpoint::BreakpointStore;
 use super::live::{
     DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
     plugin_call_shared, probe_identity_dedicated, resolve_target,
@@ -248,6 +249,8 @@ pub struct RecordingSession {
     pub ui: StdMutex<Option<Arc<UiRuntime>>>,
     pub ui_attached: AtomicBool,
     sources: StdMutex<SourceRegistry>,
+    pub(crate) breakpoints: StdMutex<BreakpointStore>,
+    pub(crate) stack_store: StdMutex<Option<Value>>,
     changes: tokio::sync::watch::Sender<u64>,
     inner: AsyncMutex<RecordingInner>,
     invalidated: AtomicBool,
@@ -268,6 +271,20 @@ impl RecordingSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .summary()
+    }
+
+    pub(crate) fn clear_stack_cache(&self) {
+        *self
+            .stack_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn source_baseline_check(&self, file: &std::path::Path) -> Option<bool> {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .baseline_check(file)
     }
 
     pub fn scope_names(&self) -> Vec<&'static str> {
@@ -295,6 +312,7 @@ impl RecordingSession {
     /// Synchronously stop new reads and wake waiters. Target cleanup is
     /// spawned on the current runtime when one is available.
     pub fn mark_invalidated(&self, reason: impl Into<String>, code: &'static str) -> bool {
+        self.clear_stack_cache();
         let first = !self.invalidated.swap(true, Ordering::SeqCst);
         if first {
             let reason = reason.into();
@@ -397,9 +415,135 @@ impl RecordingSession {
     }
 }
 
+impl RecordingSession {
+    /// Return the frozen snapshot for one hit. Active sessions consult the
+    /// target runtime; frozen sessions use the copy synced before release.
+    pub(crate) async fn fetch_hit(&self, hit_id: &str) -> Result<Value, McpError> {
+        if self.is_invalidated() {
+            let (reason, code) = self.invalidate_reason().unwrap_or_else(|| {
+                (
+                    "capture authorization is no longer valid".to_string(),
+                    "authorization_invalidated",
+                )
+            });
+            return Err(denied(
+                code,
+                reason,
+                json!({
+                    "session_id": self.id,
+                    "handle_id": self.handle_id,
+                    "hit_id": hit_id,
+                }),
+            ));
+        }
+        let state = {
+            let inner = self.inner.lock().await;
+            if inner.state == CaptureState::Closed || inner.cleared {
+                return Err(denied(
+                    "session_closed",
+                    "this capture session is closed or was cleared and cannot be read",
+                    json!({
+                        "session_id": self.id,
+                        "hit_id": hit_id,
+                    }),
+                ));
+            }
+            inner.state
+        };
+        if state == CaptureState::Recording {
+            let result = plugin_call(
+                &self.dedicated,
+                "capture_hit_get",
+                vec![json!(self.handle_id), json!(hit_id)],
+                Duration::from_millis(800),
+            )
+            .await;
+            return match result {
+                Ok(value) => value.get("hit").cloned().ok_or_else(|| {
+                    denied(
+                        "invalid_hit",
+                        "the target did not return a frozen hit snapshot",
+                        json!({ "session_id": self.id, "hit_id": hit_id }),
+                    )
+                }),
+                Err(error) => Err(denied(
+                    error.code,
+                    error.message,
+                    json!({
+                        "session_id": self.id,
+                        "handle_id": self.handle_id,
+                        "hit_id": hit_id,
+                    }),
+                )),
+            };
+        }
+        // Frozen copy.
+        let dump = self
+            .stack_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(dump) = dump else {
+            return Err(denied(
+                "hit_not_available",
+                "no frozen stack snapshot is retained for this session",
+                json!({ "session_id": self.id, "hit_id": hit_id }),
+            ));
+        };
+        if let Some(hit) = dump.get("hits").and_then(|hits| hits.get(hit_id)).cloned() {
+            return Ok(hit);
+        }
+        if dump
+            .get("evicted")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(hit_id)))
+        {
+            return Err(denied(
+                "hit_evicted",
+                "this hit was evicted by the bounded hit store",
+                json!({ "session_id": self.id, "hit_id": hit_id }),
+            ));
+        }
+        Err(denied(
+            "invalid_hit",
+            "unknown hit id for this capture session",
+            json!({ "session_id": self.id, "hit_id": hit_id }),
+        ))
+    }
+}
+
+/// Copy all retained hit snapshots into the Rust session before the dedicated
+/// channel is closed, so frozen debug_stack reads do not need the target.
+async fn freeze_stack_snapshots(session: &RecordingSession) {
+    if !session.scopes.contains(&CaptureScope::Variables)
+        || session.is_invalidated()
+        || session
+            .stack_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    {
+        return;
+    }
+    let result = plugin_call(
+        &session.dedicated,
+        "capture_hit_dump",
+        vec![json!(session.handle_id)],
+        Duration::from_millis(800),
+    )
+    .await;
+    if let Ok(value) = result {
+        *session
+            .stack_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    }
+}
+
 /// Release target-side collectors and the dedicated channel. A missing or
 /// late receipt is reported as `pending`, never as success (KTD3).
 async fn release_target(session: &RecordingSession, reason: &str) -> CaptureCleanup {
+    freeze_stack_snapshots(session).await;
     let mut cleanup = CaptureCleanup::pending("target cleanup was not attempted");
     let was_attached = session.ui_attached.swap(false, Ordering::SeqCst);
     cleanup.owned_ui_attached = was_attached;
@@ -572,7 +716,7 @@ pub fn invalidate_all_recordings(
     invalidated
 }
 
-fn denied(code: &'static str, message: impl Into<String>, data: Value) -> McpError {
+pub(crate) fn denied(code: &'static str, message: impl Into<String>, data: Value) -> McpError {
     let message = message.into();
     let mut payload = json!({ "error_type": code, "message": message });
     if let (Some(map), Value::Object(extra)) = (payload.as_object_mut(), data) {
@@ -608,6 +752,78 @@ fn capability_enabled(capabilities: &Value, scope: CaptureScope) -> bool {
     }
 }
 
+pub(crate) fn session_by_id(
+    server: &NeovimMcpServer,
+    session_id: &str,
+) -> Result<Arc<RecordingSession>, McpError> {
+    server.debug_session.recording(session_id).ok_or_else(|| {
+        denied(
+            "unknown_session",
+            format!("unknown or released capture session: {session_id}"),
+            json!({ "session_id": session_id }),
+        )
+    })
+}
+
+/// Refresh a session against target state and require it to be recording.
+pub(crate) async fn prepare_recording(
+    server: &NeovimMcpServer,
+    session: &Arc<RecordingSession>,
+) -> Result<(), McpError> {
+    let mut inner = session.inner.lock().await;
+    refresh_session(server, session, &mut inner).await?;
+    if inner.state != CaptureState::Recording || inner.cleared || inner.release_attempted {
+        return Err(denied(
+            "session_not_recording",
+            "this capture session is not recording",
+            json!({
+                "session_id": session.id,
+                "handle_id": session.handle_id,
+                "state": inner.state.as_str(),
+            }),
+        ));
+    }
+    Ok(())
+}
+
+/// Refresh a session before a frozen-stack read; active, frozen and closed
+/// states are distinguished and revocation refuses cached evidence.
+pub(crate) async fn prepare_stack_read(
+    server: &NeovimMcpServer,
+    session: &Arc<RecordingSession>,
+) -> Result<(), McpError> {
+    let mut inner = session.inner.lock().await;
+    refresh_session(server, session, &mut inner).await?;
+    if inner.state == CaptureState::Closed || inner.cleared {
+        let expired = inner
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("read deadline"));
+        let (code, message) = if expired {
+            (
+                "authorization_expired",
+                "the read-only window for this capture session has expired",
+            )
+        } else {
+            (
+                "session_closed",
+                "this capture session is closed or was cleared and cannot be read",
+            )
+        };
+        return Err(denied(
+            code,
+            message,
+            json!({
+                "session_id": session.id,
+                "state": inner.state.as_str(),
+                "reason": inner.reason,
+                "cleanup": inner.cleanup,
+            }),
+        ));
+    }
+    Ok(())
+}
+
 /// Handle one `debug_session` call.
 pub async fn handle_debug_session(
     server: &NeovimMcpServer,
@@ -637,6 +853,15 @@ async fn start_session(
             "invalid_params",
             "calls capture requires filters.calls.files or filters.calls.roots naming at least one traced file or directory",
             json!({ "connection_id": resolved.connection_id, "scope": "calls" }),
+        ));
+    }
+    if scopes.contains(&CaptureScope::Variables)
+        && !super::breakpoint::variables_filters_configured(req.filters.as_ref())
+    {
+        return Err(denied(
+            "invalid_params",
+            "variables capture requires filters.variables.files or filters.variables.roots and at least one authorized variable name in filters.variables.names",
+            json!({ "connection_id": resolved.connection_id, "scope": "variables" }),
         ));
     }
     let scope_names: Vec<String> = scopes
@@ -1232,6 +1457,8 @@ async fn start_session(
         ui: StdMutex::new(ui_runtime),
         ui_attached: AtomicBool::new(ui_attached),
         sources: StdMutex::new(source_registry),
+        breakpoints: StdMutex::new(BreakpointStore::default()),
+        stack_store: StdMutex::new(None),
         changes: tokio::sync::watch::channel(0).0,
         inner: AsyncMutex::new(RecordingInner {
             state: CaptureState::Recording,
@@ -2059,6 +2286,7 @@ async fn monitor_tick(
                 inner.cleared = true;
                 inner.clear_data();
                 inner.read_deadline = None;
+                session.clear_stack_cache();
                 return true;
             }
             false
@@ -2250,6 +2478,7 @@ async fn clear_session(
     let cleanup = inner.cleanup.clone();
     let state = inner.state.as_str();
     drop(inner);
+    session.clear_stack_cache();
     Ok(tool_result(envelope(
         json!({
             "session_id": session.id,

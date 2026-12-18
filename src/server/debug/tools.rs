@@ -23,6 +23,7 @@ use crate::server::core::NeovimMcpServer;
 
 use super::artifacts::base64_encode;
 use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
+use super::breakpoint::{DebugBreakpointRequest, handle_debug_breakpoint};
 use super::health::{ComponentInput, HealthBudget, summarize_components};
 use super::live::{LiveUiRequest, handle_debug_ui};
 use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
@@ -37,6 +38,7 @@ use super::session::{ConnectionRef, SandboxHandle, SandboxStatus, TraceHandle, T
 use super::snapshot::{
     ALL_SECTIONS, build_snapshot, collect_from_client, collect_from_sandbox, diff_snapshots,
 };
+use super::stack::{DebugStackRequest, handle_debug_stack};
 use super::{
     DEFAULT_PROBE_TIMEOUT, LUA_CONFIG, LUA_ENVIRONMENT, LUA_HIGHLIGHTS, LUA_LANGUAGE, LUA_RUNTIME,
     LUA_TRACE, envelope, now_rfc3339, page_size, paged_envelope, run_probe, target_value,
@@ -2327,6 +2329,34 @@ impl NeovimMcpServer {
         Parameters(request): Parameters<DebugSessionRequest>,
     ) -> Result<CallToolResult, McpError> {
         handle_debug_session(self, request).await
+    }
+
+    #[tool(
+        name = "debug_breakpoint",
+        description = "Manage non-blocking Lua line breakpoints for a live capture session with the variables scope: set, list, remove or clear. Setting requires an authorized file and executable line, authorized variable names, a bounded max_hits (default 1, maximum 5) and reports pending until the target binds the source path; a hit copies a bounded raw snapshot and immediately continues. Path denial, source changes, line bounds, non-executable lines and hook conflicts are distinct errors; replacing/removing a breakpoint preserves other tools' hooks and configuration",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Debug: breakpoint", read_only_hint = false)
+    )]
+    #[instrument(skip_all)]
+    pub async fn debug_breakpoint(
+        &self,
+        Parameters(request): Parameters<DebugBreakpointRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        handle_debug_breakpoint(self, request).await
+    }
+
+    #[tool(
+        name = "debug_stack",
+        description = "Read frozen stack frames, scopes and bounded raw variable copies for a breakpoint hit id: frames, scopes or variables with session_id, hit_id, frame_id, ref and cursor. References are bound to the hit and frame; unauthorized names, evicted hits, revoked/cleared sessions and invalid refs are refused without returning stale data. Values are copies taken at the hit, not live expressions, and never invoke metamethods",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Debug: frozen stack", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn debug_stack(
+        &self,
+        Parameters(request): Parameters<DebugStackRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        handle_debug_stack(self, request).await
     }
 
     #[tool(

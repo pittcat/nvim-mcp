@@ -707,6 +707,48 @@ markers. Truncated responses never claim to be complete.
     Lua callback as the caller, and `calls`/`variables` capabilities are
     published only when a later P1 target and schema support them.
 
+- **`debug_breakpoint`**: Manage non-blocking Lua line breakpoints for a live
+  capture session with the `variables` scope
+  - Parameters: `action` (`set`, `list`, `remove`, `clear`), `session_id`,
+    `file`, `line`, `fields`, `max_hits` (default 1, maximum 5),
+    `breakpoint_id`
+  - Returns for `set`: the `breakpoint_id`, `state` (`pending` until the target
+    binds the source path, then `bound`), canonical and raw path, target
+    `line`, authorized `fields`, `max_hits`, hit count, source fingerprint and
+    hook state. The session must have been started with explicit `variables`
+    files/roots and variable names; requesting an unauthorized or sensitive
+    field fails with `unauthorized_variable` or `denied_variable`.
+  - Notes: path outside scope (`path_outside_scope`), missing file
+    (`source_missing`), line bound (`line_out_of_range`), blank/comment/
+    declaration lines (`non_executable_line`), file changes (`source_changed`)
+    and an existing/replaced hook (`hook_conflict`) are distinct errors. A hit
+    copies at most 16 frames, 3 value levels, 128 values, 32 KiB and 256-byte
+    strings without invoking metamethods, then execution continues
+    immediately. Each hit emits a timeline `hit` event with a `hit_id`; the
+    final allowed hit removes the breakpoint from the hook map. Only 16 hit
+    snapshots are retained; older ids return `hit_evicted`. Listing reports
+    source changes and removes those breakpoints rather than returning stale
+    data.
+
+- **`debug_stack`**: Read frozen frames, scopes or variable copies for a
+  breakpoint hit
+  - Parameters: `action` (`frames`, `scopes`, `variables`), `session_id`,
+    `hit_id`, `frame_id`, `ref`, `cursor`
+  - Returns for `frames`: hit metadata and bounded frame summaries with their
+    scope references and page information. `scopes` requires a `frame_id` from
+    the hit and returns the `locals`/`upvalues` refs with counts. `variables`
+    requires `frame_id` and `ref` returned by `scopes` and returns raw copies
+    with kind, truncation, cycle/repeated-reference markers, limits and page
+    cursor.
+  - Notes: all reads are bound to the session, hit id, frame id and scope
+    ref; a ref from another frame or hit fails with `invalid_ref`, an unknown
+    frame fails with `invalid_frame`, and evicted/unknown hits fail with
+    `hit_evicted`/`invalid_hit`. Values are copies taken during the hit and
+    never evaluate expressions or invoke `__index`, `__pairs`, `__tostring` or
+    other metamethods. Reduce this interface to a reviewable fix in a copied
+    sandbox; this tool does not pause or evaluate code in the working
+    instance.
+
 - **`debug_ui`**: Authorized observation, waiting, assertions and input on a
   working Neovim instance
   - Parameters: `action` (`request`, `attach`, `observe`, `wait`, `diff`,

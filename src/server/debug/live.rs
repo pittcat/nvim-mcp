@@ -531,6 +531,9 @@ fn plugin_response(value: Value) -> Result<Value, LiveDenied> {
             "invalid_params" => "invalid_params",
             "hook_conflict" => "hook_conflict",
             "unsupported_capability" => "unsupported_capability",
+            "scope_denied" => "scope_denied",
+            "hit_evicted" => "hit_evicted",
+            "invalid_hit" => "invalid_hit",
             _ => "plugin_call_failed",
         };
         return Err(LiveDenied::new(mapped, message.to_string()));
