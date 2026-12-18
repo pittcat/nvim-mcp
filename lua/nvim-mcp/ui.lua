@@ -441,6 +441,281 @@ function M.clear(challenge)
     return false
 end
 
+--- Capabilities declared by this target-side plugin. The MCP server only
+--- publishes implemented capabilities; optional collectors report their own
+--- availability.
+function M.capture_capabilities()
+    local recorder = call_recorder("capabilities")
+    local events = type(recorder) == "table" and recorder.events == true
+    local errors = type(recorder) == "table" and recorder.errors == true
+    local ui = type(recorder) == "table" and recorder.ui == true
+    local calls = type(recorder) == "table" and recorder.calls == true
+    local variables = type(recorder) == "table" and recorder.variables == true
+    return {
+        protocol = 2,
+        session = true,
+        -- Session ownership is implemented at this protocol level; actual
+        -- event/error collection is added by the recorder module.
+        events = events or type(recorder) ~= "table",
+        errors = errors or type(recorder) ~= "table",
+        ui = ui,
+        keys = type(recorder) == "table" and recorder.keys == true,
+        calls = calls,
+        variables = variables,
+        pause = false,
+        max_duration_ms = 300000,
+        read_grace_ms = 60000,
+        limitations = {
+            "only events and errors are collected by default",
+            "input text outside approved mappings is dropped",
+            "interactive pause is not available in a working instance",
+        },
+    }
+end
+
+function M.capture_reserve(opts)
+    if type(opts) ~= "table" then
+        return { error = { code = "invalid_params", message = "capture options are required" } }
+    end
+    for _, field in ipairs({ "handle_id", "session_id", "connection_id", "target" }) do
+        if type(opts[field]) ~= "string" or opts[field] == "" then
+            return { error = { code = "invalid_params", message = field .. " is required" } }
+        end
+    end
+    if type(opts.scopes) ~= "table" or #opts.scopes == 0 then
+        return { error = { code = "invalid_params", message = "capture scopes are required" } }
+    end
+    local now = now_ms()
+    local owner = M._capture_owner
+    if owner then
+        if now >= tonumber(owner.expires_at_ms) or owner.state == "expired" then
+            release_capture_owner(owner, "expired", "capture deadline reached")
+            owner = nil
+        elseif
+            owner.handle_id ~= opts.handle_id
+            and owner.state ~= "stopped"
+            and owner.state ~= "revoked"
+            and owner.state ~= "expired"
+        then
+            return {
+                error = {
+                    code = "busy",
+                    message = "another capture owner is active on this instance",
+                },
+                owner = capture_summary(owner),
+            }
+        end
+    end
+    local expires_at_ms = tonumber(opts.expires_at_ms)
+    if not expires_at_ms or expires_at_ms <= now then
+        return { error = { code = "invalid_params", message = "expires_at_ms must be in the future" } }
+    end
+    if owner and owner.handle_id == opts.handle_id then
+        cancel_capture_timer(owner)
+    end
+    owner = {
+        handle_id = opts.handle_id,
+        session_id = opts.session_id,
+        connection_id = opts.connection_id,
+        generation = opts.generation,
+        target = opts.target,
+        scopes = vim.deepcopy(opts.scopes),
+        state = "pending",
+        created_at_ms = now,
+        expires_at_ms = expires_at_ms,
+        stopped_at_ms = nil,
+        reason = nil,
+    }
+    M._capture_owner = owner
+    local delay = math.max(1, math.floor(expires_at_ms - now))
+    owner.timer = vim.fn.timer_start(delay, function()
+        vim.schedule(function()
+            if M._capture_owner == owner and owner.state ~= "stopped" then
+                release_capture_owner(owner, "expired", "capture deadline reached")
+            end
+        end)
+    end)
+    M._capture_history[owner.handle_id] = nil
+    return { reserved = true, owner = capture_summary(owner) }
+end
+
+function M.capture_activate(handle_id)
+    local owner = M._capture_owner
+    if not owner or owner.handle_id ~= handle_id then
+        return {
+            error = { code = "not_reserved", message = "no matching capture reservation" },
+        }
+    end
+    if M._revoked[handle_id] then
+        release_capture_owner(owner, "revoked", "revoked before activation")
+        return {
+            error = { code = "authorization_revoked", message = "capture authorization was revoked" },
+        }
+    end
+    -- Controlled fault injection used by isolated tests to verify rollback.
+    if vim.g.nvim_mcp_capture_fail_stage == "activate" then
+        release_capture_owner(owner, "failed", "collector activation failed")
+        return {
+            error = {
+                code = "collector_install_failed",
+                message = "collector activation failed during test injection",
+            },
+        }
+    end
+    local installed = call_recorder("start", {
+        handle_id = handle_id,
+        session_id = owner.session_id,
+        scopes = owner.scopes,
+        duration_ms = math.max(1, owner.expires_at_ms - now_ms()),
+        expires_at_ms = owner.expires_at_ms,
+    })
+    if type(installed) == "table" and installed.error then
+        release_capture_owner(owner, "failed", installed.error.message or "collector start failed")
+        return installed
+    end
+    owner.state = "active"
+    return { active = true, owner = capture_summary(owner), collector = installed }
+end
+
+function M.capture_status(handle_id)
+    local owner = M._capture_owner
+    if owner and owner.handle_id == handle_id then
+        local now = now_ms()
+        if now >= tonumber(owner.expires_at_ms) and owner.state == "active" then
+            release_capture_owner(owner, "expired", "capture deadline reached")
+            local history = M._capture_history[handle_id]
+            return {
+                found = true,
+                owner = history,
+                state = "expired",
+                revoked = false,
+                pid = vim.fn.getpid(),
+                servername = vim.v.servername,
+            }
+        end
+        local revoked = M._revoked[handle_id]
+        return {
+            found = true,
+            owner = capture_summary(owner),
+            state = revoked and "revoked" or owner.state,
+            revoked = revoked ~= nil,
+            reason = revoked and revoked.reason or owner.reason,
+            pid = vim.fn.getpid(),
+            servername = vim.v.servername,
+        }
+    end
+    local history = M._capture_history[handle_id]
+    if history then
+        local revoked = M._revoked[handle_id]
+        return {
+            found = true,
+            owner = history,
+            state = revoked and "revoked" or history.state,
+            revoked = revoked ~= nil,
+            reason = revoked and revoked.reason or history.reason,
+            pid = vim.fn.getpid(),
+            servername = vim.v.servername,
+        }
+    end
+    return {
+        found = false,
+        state = "absent",
+        revoked = M._revoked[handle_id] ~= nil,
+        pid = vim.fn.getpid(),
+        servername = vim.v.servername,
+    }
+end
+
+function M.capture_local_stop(handle_id)
+    local owner = M._capture_owner
+    if not owner or (handle_id and owner.handle_id ~= handle_id) then
+        return { stopped = false, reason = "no active capture owner" }
+    end
+    if owner.state == "stopped" then
+        return { stopped = true, already_stopped = true, owner = capture_summary(owner) }
+    end
+    owner.state = "stopped"
+    owner.stopped_at_ms = now_ms()
+    owner.reason = "stopped by local user"
+    cancel_capture_timer(owner)
+    call_recorder("stop", owner.handle_id, "stopped by local user")
+    return { stopped = true, already_stopped = false, owner = capture_summary(owner) }
+end
+
+function M.capture_release(handle_id, reason)
+    local owner = M._capture_owner
+    if owner and owner.handle_id == handle_id then
+        release_capture_owner(owner, "released", reason or "released")
+        return { released = true, handle_id = handle_id }
+    end
+    return { released = false, handle_id = handle_id }
+end
+
+function M.debug_status_text()
+    local lines = {}
+    local owner = M._capture_owner
+    if owner then
+        table.insert(lines, "capture: " .. tostring(owner.state))
+        table.insert(lines, "handle_id: " .. tostring(owner.handle_id))
+        table.insert(lines, "session_id: " .. tostring(owner.session_id))
+        table.insert(lines, "connection_id: " .. tostring(owner.connection_id))
+        table.insert(lines, "scopes: " .. table.concat(owner.scopes or {}, ","))
+        table.insert(lines, "expires_at_ms: " .. tostring(owner.expires_at_ms))
+    else
+        table.insert(lines, "capture: none")
+    end
+    local ui_requests = 0
+    for _, entry in pairs(M._requests) do
+        if entry.decision == "pending" or entry.decision == "allow" then
+            ui_requests = ui_requests + 1
+        end
+    end
+    table.insert(lines, "ui_requests: " .. tostring(ui_requests))
+    table.insert(lines, "pid: " .. tostring(vim.fn.getpid()))
+    return table.concat(lines, "\n")
+end
+
+function M.print_debug_status()
+    local text = M.debug_status_text()
+    vim.g.nvim_mcp_debug_status_text = text
+    vim.api.nvim_echo({ { text, "None" } }, true, {})
+    return text
+end
+
+local commands_registered = false
+local function register_commands()
+    if commands_registered then
+        return
+    end
+    commands_registered = true
+    pcall(vim.api.nvim_create_user_command, "NvimMcpDebugStatus", function()
+        M.print_debug_status()
+    end, { desc = "Show active nvim-mcp debug capture and UI authorization" })
+    pcall(vim.api.nvim_create_user_command, "NvimMcpDebugStop", function()
+        local result = M.capture_local_stop()
+        local owner = M._capture_owner
+        local text = result
+                and result.stopped
+                and ("nvim-mcp capture stopped" .. (owner and (" (" .. owner.handle_id .. ")") or ""))
+            or "nvim-mcp capture: no active capture"
+        vim.g.nvim_mcp_debug_status_text = text
+        vim.api.nvim_echo({ { text, "None" } }, true, {})
+    end, { desc = "Stop the active nvim-mcp capture locally" })
+    pcall(vim.api.nvim_create_user_command, "NvimMcpDebugRevoke", function()
+        local owner = M._capture_owner
+        local text
+        if owner then
+            M.revoke(owner.handle_id, "revoked by local user command")
+            text = "nvim-mcp capture revoked (" .. owner.handle_id .. ")"
+        else
+            M.revoke_all("revoked by local user command")
+            text = "nvim-mcp authorizations revoked"
+        end
+        vim.g.nvim_mcp_debug_status_text = text
+        vim.api.nvim_echo({ { text, "None" } }, true, {})
+    end, { desc = "Revoke active nvim-mcp debug authorization locally" })
+end
+
 function M.reset_for_tests()
     if M._capture_owner then
         cancel_capture_timer(M._capture_owner)

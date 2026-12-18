@@ -749,6 +749,90 @@ impl DebugSession {
         revoked
     }
 
+    // ----- capture recording sessions -----
+
+    pub fn insert_recording(&self, recording: Arc<RecordingSession>) {
+        self.recordings.insert(recording.id.clone(), recording);
+    }
+
+    pub fn recording(&self, session_id: &str) -> Option<Arc<RecordingSession>> {
+        self.recordings
+            .get(session_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn remove_recording(&self, session_id: &str) -> Option<Arc<RecordingSession>> {
+        self.recordings
+            .remove(session_id)
+            .map(|(_, recording)| recording)
+    }
+
+    pub fn list_recordings(&self) -> Vec<serde_json::Value> {
+        let mut list: Vec<serde_json::Value> = self
+            .recordings
+            .iter()
+            .map(|entry| {
+                let recording = entry.value();
+                serde_json::json!({
+                    "session_id": recording.id,
+                    "handle_id": recording.handle_id,
+                    "connection_id": recording.connection.connection_id,
+                    "generation": recording.connection.generation,
+                    "target": recording.target,
+                    "scopes": recording.scope_names(),
+                    "expires_at": recording.expires_at,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
+        list
+    }
+
+    /// Invalidate recordings bound to a connection. `keep_generation` is the
+    /// newly installed generation, or `None` to invalidate every recording for
+    /// the connection when it is removed.
+    pub fn invalidate_recordings_for_connection(
+        &self,
+        connection_id: &str,
+        keep_generation: Option<u64>,
+    ) -> Vec<String> {
+        let mut invalidated = Vec::new();
+        for entry in self.recordings.iter() {
+            let recording = entry.value();
+            if recording.connection.connection_id != connection_id {
+                continue;
+            }
+            if keep_generation
+                .is_some_and(|generation| generation == recording.connection.generation)
+            {
+                continue;
+            }
+            invalidated.push(recording.id.clone());
+            invalidate_recording(
+                recording,
+                "target connection or generation changed",
+                "authorization_invalidated",
+            );
+        }
+        invalidated
+    }
+
+    /// Invalidate and finalize every recording during explicit shutdown.
+    pub async fn revoke_all_recordings(&self, reason: &str) -> Vec<String> {
+        let recordings: Vec<Arc<RecordingSession>> = self
+            .recordings
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        let mut invalidated = Vec::new();
+        for recording in recordings {
+            invalidated.push(recording.id.clone());
+            recording.mark_invalidated(reason, "authorization_revoked");
+            super::recording::finalize_invalidated(&recording).await;
+        }
+        invalidated
+    }
+
     // ----- expiry -----
 
     /// Release records that have been idle for too long. Running it twice in

@@ -1,0 +1,1471 @@
+//! Session-scoped, consent-gated live capture (KTD2, KTD3, R1, R6, R7).
+//!
+//! A capture session binds one MCP session, one connection generation and one
+//! target process. The target side reserves a single active capture owner
+//! atomically before the local confirmation prompt is shown; the reservation
+//! is released on denial, timeout, activation failure, stop, revocation,
+//! connection replacement or session shutdown.
+//!
+//! Stopping and revocation are deliberately different states: a normal stop
+//! (or natural capture deadline) freezes the already collected copy for a
+//! bounded read-only window, while revocation, authorization expiry,
+//! disconnect, session destruction or target replacement refuses reads and
+//! clears the copy immediately.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use rmcp::{ErrorData as McpError, model::CallToolResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::server::core::{NeovimMcpServer, identity_scope_for};
+
+use super::live::{
+    DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
+    probe_identity_dedicated, resolve_target,
+};
+use super::session::ConnectionRef;
+use super::{envelope, now_rfc3339, tool_result};
+
+/// Default capture duration (2 minutes).
+pub const DEFAULT_CAPTURE_MS: u64 = 120_000;
+/// Maximum capture duration (5 minutes).
+pub const MAX_CAPTURE_MS: u64 = 300_000;
+/// Maximum read-only window after a normal stop or natural capture end.
+pub const READ_GRACE_MS: u64 = 60_000;
+/// Default time allowed for the local confirmation prompt.
+pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 30_000;
+/// Maximum time allowed for the local confirmation prompt.
+pub const MAX_APPROVAL_TIMEOUT_MS: u64 = 120_000;
+
+fn random_token(prefix: &str, seed: &str) -> String {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let hash = blake3::hash(format!("{seed}:{nanos}:{counter}").as_bytes());
+    format!("{prefix}-{}", &hash.to_hex()[..12])
+}
+
+/// Explicit capture scopes. Basic observation is limited to `events` and
+/// `errors`; UI frames, approved input mappings, function calls and variable
+/// snapshots are only collected when requested and granted explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureScope {
+    #[serde(alias = "observe")]
+    Ui,
+    Events,
+    Errors,
+    Keys,
+    Calls,
+    Variables,
+}
+
+impl CaptureScope {
+    pub const BASIC: [CaptureScope; 2] = [CaptureScope::Events, CaptureScope::Errors];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureScope::Ui => "ui",
+            CaptureScope::Events => "events",
+            CaptureScope::Errors => "errors",
+            CaptureScope::Keys => "keys",
+            CaptureScope::Calls => "calls",
+            CaptureScope::Variables => "variables",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ui" | "observe" => Some(CaptureScope::Ui),
+            "events" => Some(CaptureScope::Events),
+            "errors" => Some(CaptureScope::Errors),
+            "keys" => Some(CaptureScope::Keys),
+            "calls" => Some(CaptureScope::Calls),
+            "variables" | "snapshots" => Some(CaptureScope::Variables),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugSessionAction {
+    Start,
+    Status,
+    Stop,
+    Clear,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DebugSessionRequest {
+    pub action: DebugSessionAction,
+    /// Connection to observe; required when more than one instance matches.
+    pub connection_id: Option<String>,
+    /// Explicit target address (socket path or TCP address); ambiguous targets are refused.
+    pub target: Option<String>,
+    /// Capture scopes: events and errors by default; ui, keys, calls and variables must be explicit.
+    pub capture: Option<Vec<CaptureScope>>,
+    /// Capture duration in milliseconds (default 120000, maximum 300000).
+    pub duration_ms: Option<u64>,
+    /// Time allowed for the local confirmation prompt (default 30000, maximum 120000).
+    #[serde(default, alias = "confirm_timeout_ms")]
+    pub approval_timeout_ms: Option<u64>,
+    /// Session identifier returned by `start`.
+    pub session_id: Option<String>,
+    /// Optional collection filters; stored with the session and bound to cursors.
+    #[serde(default)]
+    pub filters: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureState {
+    Recording,
+    Frozen,
+    Closed,
+}
+
+impl CaptureState {
+    fn as_str(self) -> &'static str {
+        match self {
+            CaptureState::Recording => "recording",
+            CaptureState::Frozen => "frozen",
+            CaptureState::Closed => "closed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CaptureCleanup {
+    /// `confirmed`, `pending` or `failed`.
+    status: String,
+    target_released: bool,
+    owned_ui_attached: bool,
+    ui_detached: bool,
+    dedicated_closed: bool,
+    target_preserved: bool,
+    detail: Option<String>,
+    confirmed_at: String,
+}
+
+impl CaptureCleanup {
+    fn pending(detail: impl Into<String>) -> Self {
+        Self {
+            status: "pending".to_string(),
+            target_released: false,
+            owned_ui_attached: false,
+            ui_detached: true,
+            dedicated_closed: false,
+            target_preserved: true,
+            detail: Some(detail.into()),
+            confirmed_at: now_rfc3339(),
+        }
+    }
+}
+
+struct RecordingInner {
+    state: CaptureState,
+    read_deadline: Option<Instant>,
+    cleanup: Option<CaptureCleanup>,
+    reason: Option<String>,
+    cleared: bool,
+    release_attempted: bool,
+}
+
+pub struct RecordingSession {
+    pub id: String,
+    pub handle_id: String,
+    pub mcp_session_id: String,
+    pub connection: ConnectionRef,
+    pub target: String,
+    pub identity: crate::neovim::InstanceIdentity,
+    pub scopes: Vec<CaptureScope>,
+    pub capabilities: Value,
+    pub created_at: String,
+    pub expires_at: String,
+    pub duration_ms: u64,
+    pub filters: Option<Value>,
+    capture_deadline: Instant,
+    authorization_deadline: Instant,
+    pub dedicated: Arc<DedicatedClient>,
+    inner: AsyncMutex<RecordingInner>,
+    invalidated: AtomicBool,
+    invalidate_reason: StdMutex<Option<String>>,
+    invalidate_code: StdMutex<Option<&'static str>>,
+}
+
+impl RecordingSession {
+    pub fn scope_names(&self) -> Vec<&'static str> {
+        self.scopes.iter().map(|scope| scope.as_str()).collect()
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::SeqCst)
+    }
+
+    pub fn invalidate_reason(&self) -> Option<(String, &'static str)> {
+        let reason = self
+            .invalidate_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let code = self
+            .invalidate_code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or("authorization_invalidated");
+        Some((reason, code))
+    }
+
+    /// Synchronously stop new reads and wake waiters. Target cleanup is
+    /// spawned on the current runtime when one is available.
+    pub fn mark_invalidated(&self, reason: impl Into<String>, code: &'static str) -> bool {
+        let first = !self.invalidated.swap(true, Ordering::SeqCst);
+        if first {
+            let reason = reason.into();
+            *self
+                .invalidate_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+            *self
+                .invalidate_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+        }
+        first
+    }
+
+    fn authorization_deadline(&self) -> Instant {
+        self.authorization_deadline
+    }
+
+    fn describe_state(&self, inner: &RecordingInner, now: Instant) -> Value {
+        let read_deadline_remaining = inner
+            .read_deadline
+            .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64);
+        let retained_until = inner.read_deadline.map(|deadline| {
+            let remaining = deadline.saturating_duration_since(now);
+            (chrono::Utc::now() + chrono::Duration::milliseconds(remaining.as_millis() as i64))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+        json!({
+            "session_id": self.id,
+            "handle_id": self.handle_id,
+            "mcp_session_id": self.mcp_session_id,
+            "state": inner.state.as_str(),
+            "cleared": inner.cleared,
+            "reason": inner.reason,
+            "scopes": self.scope_names(),
+            "duration_ms": self.duration_ms,
+            "target": {
+                "connection_id": self.connection.connection_id,
+                "generation": self.connection.generation,
+                "address": self.target,
+                "identity": self.identity,
+            },
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "retained_until": retained_until,
+            "read_deadline_remaining_ms": read_deadline_remaining,
+            "read_grace_ms": READ_GRACE_MS,
+            "no_implicit_renewal": true,
+            "filters": self.filters,
+            "capabilities": self.capabilities,
+            "cleanup": inner.cleanup,
+        })
+    }
+}
+
+/// Release target-side collectors and the dedicated channel. A missing or
+/// late receipt is reported as `pending`, never as success (KTD3).
+async fn release_target(session: &RecordingSession, reason: &str) -> CaptureCleanup {
+    let mut cleanup = CaptureCleanup::pending("target cleanup was not attempted");
+    let result = plugin_call(
+        &session.dedicated,
+        "capture_release",
+        vec![json!(session.handle_id), json!(reason)],
+        Duration::from_millis(1000),
+    )
+    .await;
+    match result {
+        Ok(value) => {
+            let released = value
+                .get("released")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            cleanup.target_released = released;
+            if released {
+                cleanup.status = "confirmed".to_string();
+                cleanup.detail = None;
+            } else {
+                // The owner may already have been released by its local
+                // deadline or a local revoke; check rather than assume.
+                match plugin_call(
+                    &session.dedicated,
+                    "capture_status",
+                    vec![json!(session.handle_id)],
+                    Duration::from_millis(800),
+                )
+                .await
+                {
+                    Ok(status) => {
+                        let active = status
+                            .get("owner")
+                            .and_then(|owner| owner.get("state"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|state| {
+                                state == "active" || state == "pending" || state == "stopped"
+                            });
+                        if active {
+                            cleanup.status = "failed".to_string();
+                            cleanup.detail =
+                                Some("target still reports an active capture owner".to_string());
+                        } else {
+                            cleanup.target_released = true;
+                            cleanup.status = "confirmed".to_string();
+                            cleanup.detail = Some("target reported no active owner".to_string());
+                        }
+                    }
+                    Err(error) => {
+                        cleanup.status = "pending".to_string();
+                        cleanup.detail = Some(format!(
+                            "target cleanup receipt could not be verified: {}",
+                            error.message
+                        ));
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            cleanup.status = if error.code == "target_rpc_failed" {
+                "pending".to_string()
+            } else {
+                "failed".to_string()
+            };
+            cleanup.detail = Some(format!("target release failed: {}", error.message));
+        }
+    }
+    match session.dedicated.disconnect().await {
+        Ok(_) => cleanup.dedicated_closed = true,
+        Err(error) => {
+            if cleanup.detail.is_none() {
+                cleanup.detail = Some(format!("dedicated channel close failed: {error}"));
+            }
+            if cleanup.status == "confirmed" {
+                cleanup.status = "pending".to_string();
+            }
+        }
+    }
+    cleanup.confirmed_at = now_rfc3339();
+    cleanup
+}
+
+/// Finalize a recording after synchronous invalidation (revocation, session
+/// drop, connection replacement). Idempotent: the first caller performs
+/// target cleanup, later callers observe the stored report.
+pub(crate) async fn finalize_invalidated(session: &Arc<RecordingSession>) {
+    let mut inner = session.inner.lock().await;
+    if inner.state == CaptureState::Closed && inner.cleanup.is_some() {
+        return;
+    }
+    let (reason, _code) = session.invalidate_reason().unwrap_or_else(|| {
+        (
+            "authorization invalidated".to_string(),
+            "authorization_invalidated",
+        )
+    });
+    inner.state = CaptureState::Closed;
+    inner.read_deadline = None;
+    inner.reason = Some(reason.clone());
+    inner.cleared = true;
+    if !inner.release_attempted {
+        inner.release_attempted = true;
+        inner.cleanup = Some(release_target(session, &reason).await);
+    } else if inner.cleanup.is_none() {
+        inner.cleanup = Some(CaptureCleanup::pending(
+            "cleanup receipt was not observed before invalidation",
+        ));
+    }
+}
+
+/// Invalidate one recording and spawn its asynchronous target cleanup.
+pub fn invalidate_recording(
+    session: &Arc<RecordingSession>,
+    reason: impl Into<String>,
+    code: &'static str,
+) {
+    let reason = reason.into();
+    if !session.mark_invalidated(reason, code) {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let session = Arc::clone(session);
+        handle.spawn(async move {
+            finalize_invalidated(&session).await;
+        });
+    }
+}
+
+/// Invalidate every recording in this MCP session.
+pub fn invalidate_all_recordings(
+    recordings: &dashmap::DashMap<String, Arc<RecordingSession>>,
+    reason: &str,
+) -> Vec<String> {
+    let mut invalidated = Vec::new();
+    for entry in recordings.iter() {
+        let session = entry.value();
+        invalidated.push(session.id.clone());
+        invalidate_recording(session, reason, "authorization_revoked");
+    }
+    invalidated
+}
+
+fn denied(code: &'static str, message: impl Into<String>, data: Value) -> McpError {
+    let message = message.into();
+    let mut payload = json!({ "error_type": code, "message": message });
+    if let (Some(map), Value::Object(extra)) = (payload.as_object_mut(), data) {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+    }
+    McpError::invalid_request(message, Some(payload))
+}
+
+fn normalize_scopes(capture: Option<Vec<CaptureScope>>) -> Vec<CaptureScope> {
+    let mut scopes = match capture {
+        None => CaptureScope::BASIC.to_vec(),
+        Some(list) if list.is_empty() => CaptureScope::BASIC.to_vec(),
+        Some(list) => list,
+    };
+    scopes.sort_by_key(|scope| scope.as_str());
+    scopes.dedup();
+    scopes
+}
+
+fn capability_enabled(capabilities: &Value, scope: CaptureScope) -> bool {
+    match scope {
+        // Basic session support is verified by the reservation method itself.
+        CaptureScope::Events | CaptureScope::Errors => capabilities
+            .get(scope.as_str())
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        _ => capabilities
+            .get(scope.as_str())
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// Handle one `debug_session` call.
+pub async fn handle_debug_session(
+    server: &NeovimMcpServer,
+    request: DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    server.debug_session.reap_idle().await;
+    match request.action {
+        DebugSessionAction::Start => start_session(server, &request).await,
+        DebugSessionAction::Status => status_session(server, &request).await,
+        DebugSessionAction::Stop => stop_session(server, &request).await,
+        DebugSessionAction::Clear => clear_session(server, &request).await,
+    }
+}
+
+async fn start_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let resolved = resolve_target(server, req.connection_id.as_deref(), req.target.as_deref())
+        .map_err(LiveDenied::into_mcp)?;
+    let scopes = normalize_scopes(req.capture.clone());
+    let scope_names: Vec<String> = scopes
+        .iter()
+        .map(|scope| scope.as_str().to_string())
+        .collect();
+    let duration_ms = req
+        .duration_ms
+        .unwrap_or(DEFAULT_CAPTURE_MS)
+        .clamp(1, MAX_CAPTURE_MS);
+    let approval_timeout_ms = req
+        .approval_timeout_ms
+        .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS)
+        .clamp(1, MAX_APPROVAL_TIMEOUT_MS);
+    if let Some(filters) = &req.filters
+        && !filters.is_object()
+        && !filters.is_null()
+    {
+        return Err(denied(
+            "invalid_params",
+            "filters must be a JSON object",
+            json!({}),
+        ));
+    }
+
+    let identity = crate::neovim::probe_identity(
+        resolved.client.as_ref(),
+        identity_scope_for(&resolved.target),
+        Duration::from_secs(2),
+    )
+    .await
+    .map_err(|error| {
+        denied(
+            "target_rpc_failed",
+            format!("identity probe failed: {error}"),
+            json!({}),
+        )
+    })?;
+
+    let dedicated = Arc::new(DedicatedClient::connect(&resolved.target).await.map_err(
+        |message| {
+            denied(
+                "dedicated_channel_failed",
+                message,
+                json!({ "connection_id": resolved.connection_id }),
+            )
+        },
+    )?);
+    let dedicated_identity = match probe_identity_dedicated(&dedicated).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = dedicated.disconnect().await;
+            return Err(denied(
+                "dedicated_channel_failed",
+                error,
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+    };
+    if !identity_matches_original(&identity, &dedicated_identity) {
+        let _ = dedicated.disconnect().await;
+        return Err(denied(
+            "target_mismatch",
+            "the dedicated RPC channel answered from a different process",
+            json!({ "connection_id": resolved.connection_id }),
+        ));
+    }
+
+    // New capture-capable plugin protocol. Older plugins that only expose
+    // debug_ui are refused explicitly instead of falling back to UI access.
+    let capabilities = match plugin_call(
+        &dedicated,
+        "capture_capabilities",
+        Vec::new(),
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = dedicated.disconnect().await;
+            let code = match error.code {
+                "plugin_missing" => "plugin_missing",
+                "plugin_incompatible" => "plugin_incompatible",
+                other => other,
+            };
+            let message = match code {
+                "plugin_incompatible" => {
+                    "the target nvim-mcp plugin does not support debug sessions; update lua/nvim-mcp on the target".to_string()
+                }
+                _ => error.message,
+            };
+            return Err(denied(
+                code,
+                message,
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+    };
+    if capabilities.get("session").and_then(Value::as_bool) != Some(true) {
+        let _ = dedicated.disconnect().await;
+        return Err(denied(
+            "plugin_incompatible",
+            "the target nvim-mcp plugin does not declare capture session support",
+            json!({ "connection_id": resolved.connection_id }),
+        ));
+    }
+    for scope in &scopes {
+        if !capability_enabled(&capabilities, *scope) {
+            let _ = dedicated.disconnect().await;
+            return Err(denied(
+                "unsupported_capability",
+                format!(
+                    "the target plugin does not implement the requested capture scope `{}`",
+                    scope.as_str()
+                ),
+                json!({
+                    "connection_id": resolved.connection_id,
+                    "scope": scope.as_str(),
+                    "capabilities": capabilities,
+                }),
+            ));
+        }
+    }
+
+    let session_id = server.debug_session.next_id("rec");
+    let mcp_session_id = server.debug_session.id().to_string();
+    let seed = format!(
+        "{session_id}:{mcp_session_id}:{}:{}:{}",
+        resolved.connection_id, resolved.generation, resolved.target
+    );
+    let handle_id = random_token("cap", &seed);
+    let challenge = random_token("ch", &seed);
+    let nonce = random_token("nonce", &seed);
+    let now = Instant::now();
+    let capture_deadline = now + Duration::from_millis(duration_ms);
+    let authorization_deadline = capture_deadline + Duration::from_millis(READ_GRACE_MS);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::milliseconds(duration_ms as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at_ms = (chrono::Utc::now() + chrono::Duration::milliseconds(duration_ms as i64))
+        .timestamp_millis() as u64;
+
+    // Atomically reserve target ownership before asking the local user.
+    let reserve = plugin_call(
+        &dedicated,
+        "capture_reserve",
+        vec![json!({
+            "handle_id": handle_id,
+            "session_id": session_id,
+            "mcp_session_id": mcp_session_id,
+            "connection_id": resolved.connection_id,
+            "generation": resolved.generation,
+            "target": resolved.target,
+            "scopes": scope_names,
+            "expires_at_ms": expires_at_ms,
+        })],
+        Duration::from_secs(2),
+    )
+    .await;
+    if let Err(error) = reserve {
+        let _ = dedicated.disconnect().await;
+        let code = match error.code {
+            "plugin_missing" => "plugin_missing",
+            "plugin_incompatible" => "plugin_incompatible",
+            "busy" => "capture_busy",
+            other => other,
+        };
+        let message = match code {
+            "plugin_incompatible" => {
+                "the target nvim-mcp plugin does not support capture reservations; update lua/nvim-mcp on the target".to_string()
+            }
+            _ => error.message,
+        };
+        return Err(denied(
+            code,
+            message,
+            json!({
+                "connection_id": resolved.connection_id,
+                "scope": scope_names,
+            }),
+        ));
+    }
+
+    let cleanup_reservation = |reason: String| {
+        let dedicated = Arc::clone(&dedicated);
+        let handle_id = handle_id.clone();
+        async move {
+            let _ = plugin_call(
+                &dedicated,
+                "capture_release",
+                vec![json!(handle_id), json!(reason)],
+                Duration::from_millis(800),
+            )
+            .await;
+            let _ = dedicated.disconnect().await;
+        }
+    };
+
+    let (cols, rows) = match existing_ui_size(&resolved.client).await {
+        Ok(size) => size,
+        Err(error) => {
+            cleanup_reservation("size probe failed".to_string()).await;
+            return Err(error.into_mcp());
+        }
+    };
+
+    let present_args = json!({
+        "challenge": challenge,
+        "nonce": nonce,
+        "handle_id": handle_id,
+        "session_id": session_id,
+        "mcp_session_id": mcp_session_id,
+        "connection_id": resolved.connection_id,
+        "generation": resolved.generation,
+        "target": resolved.target,
+        "kind": "capture",
+        "permissions": scope_names,
+        "scopes": scope_names,
+        "duration_ms": duration_ms,
+        "read_grace_ms": READ_GRACE_MS,
+        "ttl_ms": duration_ms,
+        "expires_at_ms": expires_at_ms,
+        "size": { "cols": cols, "rows": rows },
+    });
+    if let Err(error) = plugin_call(
+        &dedicated,
+        "present",
+        vec![present_args],
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        cleanup_reservation("consent prompt could not be presented".to_string()).await;
+        return Err(error.into_mcp());
+    }
+
+    let approval_deadline = Instant::now() + Duration::from_millis(approval_timeout_ms);
+    let decision = loop {
+        if Instant::now() >= approval_deadline {
+            let _ = plugin_call(
+                &dedicated,
+                "deny",
+                vec![json!(challenge), json!("approval timeout")],
+                Duration::from_millis(500),
+            )
+            .await;
+            cleanup_reservation("approval timeout".to_string()).await;
+            return Err(denied(
+                "authorization_timeout",
+                format!(
+                    "the local confirmation prompt was not answered within {approval_timeout_ms} ms"
+                ),
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+        match server.get_connection_pinned(&resolved.connection_id) {
+            Ok(pinned) if pinned.generation == resolved.generation => {}
+            _ => {
+                let _ = plugin_call(
+                    &dedicated,
+                    "deny",
+                    vec![json!(challenge), json!("target connection changed")],
+                    Duration::from_millis(500),
+                )
+                .await;
+                cleanup_reservation("target connection changed".to_string()).await;
+                return Err(denied(
+                    "authorization_invalidated",
+                    "the target connection changed while waiting for approval",
+                    json!({ "connection_id": resolved.connection_id }),
+                ));
+            }
+        }
+        match plugin_call(
+            &dedicated,
+            "status",
+            vec![json!(challenge)],
+            Duration::from_millis(500),
+        )
+        .await
+        {
+            Ok(status) => {
+                let found = status
+                    .get("found")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !found {
+                    cleanup_reservation("confirmation challenge was not recorded".to_string())
+                        .await;
+                    return Err(denied(
+                        "invalid_confirmation",
+                        "the local plugin did not record the challenge",
+                        json!({ "connection_id": resolved.connection_id }),
+                    ));
+                }
+                let decision_text = status
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending");
+                match decision_text {
+                    "pending" => {}
+                    "deny" | "cancelled" | "revoked" => {
+                        let reason = status
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("denied by local user");
+                        let _ = plugin_call(
+                            &dedicated,
+                            "clear",
+                            vec![json!(challenge)],
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                        cleanup_reservation(format!("denied: {reason}")).await;
+                        let code = if decision_text == "revoked" {
+                            "authorization_revoked"
+                        } else {
+                            "authorization_denied"
+                        };
+                        return Err(denied(
+                            code,
+                            format!("the local user did not authorize live capture: {reason}"),
+                            json!({
+                                "connection_id": resolved.connection_id,
+                                "requested_scopes": scope_names,
+                            }),
+                        ));
+                    }
+                    "allow" => {
+                        let actual_permissions: Vec<String> = status
+                            .get("permissions")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let actual_scopes: Vec<String> = status
+                            .get("scopes")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let fields_ok = status.get("challenge").and_then(Value::as_str)
+                            == Some(challenge.as_str())
+                            && status.get("nonce").and_then(Value::as_str) == Some(nonce.as_str())
+                            && status.get("handle_id").and_then(Value::as_str)
+                                == Some(handle_id.as_str())
+                            && status.get("session_id").and_then(Value::as_str)
+                                == Some(session_id.as_str())
+                            && status.get("mcp_session_id").and_then(Value::as_str)
+                                == Some(mcp_session_id.as_str())
+                            && status.get("connection_id").and_then(Value::as_str)
+                                == Some(resolved.connection_id.as_str())
+                            && status.get("generation").and_then(Value::as_u64)
+                                == Some(resolved.generation)
+                            && status.get("kind").and_then(Value::as_str) == Some("capture")
+                            && status.get("pid").and_then(Value::as_u64) == identity.pid
+                            && identity_matches_original(
+                                &identity,
+                                &json!({
+                                    "pid": status.get("pid").cloned().unwrap_or(Value::Null),
+                                    "servername": status.get("servername").cloned().unwrap_or(Value::Null),
+                                }),
+                            )
+                            && actual_permissions == scope_names
+                            && actual_scopes == scope_names;
+                        if !fields_ok {
+                            let _ = plugin_call(
+                                &dedicated,
+                                "revoke",
+                                vec![json!(handle_id), json!("invalid confirmation fields")],
+                                Duration::from_millis(500),
+                            )
+                            .await;
+                            cleanup_reservation("invalid confirmation fields".to_string()).await;
+                            return Err(denied(
+                                "invalid_confirmation",
+                                "the confirmation response did not match the challenge, target identity, session, capture kind or scopes",
+                                json!({ "connection_id": resolved.connection_id }),
+                            ));
+                        }
+                        break "allow";
+                    }
+                    other => {
+                        cleanup_reservation("unknown confirmation decision".to_string()).await;
+                        return Err(denied(
+                            "invalid_confirmation",
+                            format!("unknown confirmation decision: {other}"),
+                            json!({ "connection_id": resolved.connection_id }),
+                        ));
+                    }
+                }
+            }
+            Err(error) if matches!(error.code, "plugin_missing" | "plugin_incompatible") => {
+                cleanup_reservation("plugin missing during confirmation".to_string()).await;
+                return Err(error.into_mcp());
+            }
+            Err(error) if error.code == "target_rpc_failed" => {
+                if !dedicated.is_alive() {
+                    cleanup_reservation("dedicated channel disconnected".to_string()).await;
+                    return Err(denied(
+                        "target_disconnected",
+                        "the dedicated channel disconnected during confirmation",
+                        json!({ "connection_id": resolved.connection_id }),
+                    ));
+                }
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    debug_assert_eq!(decision, "allow");
+
+    // Recheck the pinned connection and identity after approval.
+    let pinned = match server.get_connection_pinned(&resolved.connection_id) {
+        Ok(pinned) if pinned.generation == resolved.generation => pinned,
+        _ => {
+            cleanup_reservation("target connection changed after approval".to_string()).await;
+            return Err(denied(
+                "authorization_invalidated",
+                "the target connection was replaced while approving",
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+    };
+    let _ = pinned;
+    match probe_identity_dedicated(&dedicated).await {
+        Ok(actual) if identity_matches_original(&identity, &actual) => {}
+        Ok(_) => {
+            cleanup_reservation("target identity changed after approval".to_string()).await;
+            return Err(denied(
+                "authorization_invalidated",
+                "the target identity changed while approving",
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+        Err(error) => {
+            cleanup_reservation("identity recheck failed".to_string()).await;
+            return Err(denied(
+                "target_rpc_failed",
+                error,
+                json!({ "connection_id": resolved.connection_id }),
+            ));
+        }
+    }
+
+    // Activate installed collectors. Any partial installation is rolled back.
+    match plugin_call(
+        &dedicated,
+        "capture_activate",
+        vec![json!(handle_id)],
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(error) => {
+            let _ = plugin_call(
+                &dedicated,
+                "revoke",
+                vec![json!(handle_id), json!(error.message)],
+                Duration::from_millis(500),
+            )
+            .await;
+            cleanup_reservation(format!("collector activation failed: {}", error.message)).await;
+            let code = match error.code {
+                "collector_install_failed" => "collector_install_failed",
+                "authorization_revoked" => "authorization_revoked",
+                other => other,
+            };
+            return Err(denied(
+                code,
+                format!(
+                    "capture collectors could not be installed; the reservation was released: {}",
+                    error.message
+                ),
+                json!({ "connection_id": resolved.connection_id, "requested_scopes": scope_names }),
+            ));
+        }
+    }
+
+    let recording = Arc::new(RecordingSession {
+        id: session_id.clone(),
+        handle_id: handle_id.clone(),
+        mcp_session_id: mcp_session_id.clone(),
+        connection: ConnectionRef {
+            connection_id: resolved.connection_id.clone(),
+            generation: resolved.generation,
+        },
+        target: resolved.target.clone(),
+        identity,
+        created_at: now_rfc3339(),
+        expires_at,
+        duration_ms,
+        filters: req.filters.clone(),
+        capture_deadline,
+        authorization_deadline,
+        capabilities: capabilities.clone(),
+        scopes,
+        dedicated,
+        inner: AsyncMutex::new(RecordingInner {
+            state: CaptureState::Recording,
+            read_deadline: None,
+            cleanup: None,
+            reason: None,
+            cleared: false,
+            release_attempted: false,
+        }),
+        invalidated: AtomicBool::new(false),
+        invalidate_reason: StdMutex::new(None),
+        invalidate_code: StdMutex::new(None),
+    });
+    server
+        .debug_session
+        .insert_recording(Arc::clone(&recording));
+
+    let mut warnings = Vec::new();
+    if recording.scopes.contains(&CaptureScope::Ui) {
+        warnings.push(
+            "UI observation can expose visible text on the target; only the granted scopes are collected".to_string(),
+        );
+    }
+    warnings.push(
+        "capture stops at its deadline; after a normal stop the frozen copy stays readable for at most 60000 ms unless revoked".to_string(),
+    );
+    let inner = recording.inner.lock().await;
+    let data = recording.describe_state(&inner, Instant::now());
+    tool_result(envelope(
+        json!({
+            "session_id": session_id,
+            "mcp_session_id": mcp_session_id,
+            "handle_id": handle_id,
+            "connection_id": resolved.connection_id,
+        }),
+        data,
+        warnings,
+        None,
+    ))
+}
+
+fn require_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<Arc<RecordingSession>, McpError> {
+    let session_id = req.session_id.clone().ok_or_else(|| {
+        denied(
+            "invalid_params",
+            "session_id is required for this action",
+            json!({}),
+        )
+    })?;
+    server.debug_session.recording(&session_id).ok_or_else(|| {
+        denied(
+            "unknown_session",
+            format!("unknown or released capture session: {session_id}"),
+            json!({ "session_id": session_id }),
+        )
+    })
+}
+
+/// Refresh a session against local revocations, connection replacement,
+/// capture/read deadlines and target-side local stop/revoke state.
+async fn refresh_session(
+    server: &NeovimMcpServer,
+    session: &Arc<RecordingSession>,
+    inner: &mut RecordingInner,
+) -> Result<(), McpError> {
+    let now = Instant::now();
+    if session.is_invalidated() {
+        let (reason, code) = session.invalidate_reason().unwrap_or_else(|| {
+            (
+                "authorization invalidated".to_string(),
+                "authorization_invalidated",
+            )
+        });
+        inner.state = CaptureState::Closed;
+        inner.read_deadline = None;
+        inner.reason = Some(reason.clone());
+        inner.cleared = true;
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(session, &reason).await);
+        }
+        return Err(denied(
+            code,
+            "capture authorization is no longer valid",
+            json!({ "session_id": session.id, "handle_id": session.handle_id }),
+        ));
+    }
+    match inner.state {
+        CaptureState::Recording => {
+            // Generation and channel checks happen before any target read.
+            let generation_ok = server
+                .connection_generation(&session.connection.connection_id)
+                .is_some_and(|generation| generation == session.connection.generation);
+            if !generation_ok || !session.dedicated.is_alive() {
+                session.mark_invalidated(
+                    "target connection or generation changed",
+                    "authorization_invalidated",
+                );
+                inner.state = CaptureState::Closed;
+                inner.read_deadline = None;
+                inner.reason = Some("target connection or generation changed".to_string());
+                inner.cleared = true;
+                inner.release_attempted = true;
+                let cleanup = if session.dedicated.is_alive() {
+                    release_target(session, "target connection changed").await
+                } else {
+                    let mut cleanup =
+                        CaptureCleanup::pending("target disconnected before cleanup receipt");
+                    cleanup.dedicated_closed = true;
+                    cleanup
+                };
+                inner.cleanup = Some(cleanup);
+                return Err(denied(
+                    "authorization_invalidated",
+                    "the authorized target connection is no longer available",
+                    json!({ "session_id": session.id, "handle_id": session.handle_id }),
+                ));
+            }
+            if now >= session.capture_deadline {
+                inner.state = CaptureState::Frozen;
+                let remaining = session
+                    .authorization_deadline()
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(READ_GRACE_MS));
+                inner.read_deadline = Some(now + remaining);
+                inner.reason = Some("capture deadline reached".to_string());
+                if !inner.release_attempted {
+                    inner.release_attempted = true;
+                    inner.cleanup = Some(release_target(session, "capture deadline reached").await);
+                }
+                return Ok(());
+            }
+            // Target-side local commands (stop, revoke, local deadline) are
+            // authoritative and surface on the next ownership check.
+            match plugin_call(
+                &session.dedicated,
+                "capture_status",
+                vec![json!(session.handle_id)],
+                Duration::from_millis(800),
+            )
+            .await
+            {
+                Ok(status) => {
+                    let state = status
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("absent");
+                    let revoked = status
+                        .get("revoked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reason = status
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if revoked || state == "revoked" {
+                        let reason = reason.unwrap_or_else(|| "revoked locally".to_string());
+                        session.mark_invalidated(
+                            format!("local user revoked: {reason}"),
+                            "authorization_revoked",
+                        );
+                        inner.state = CaptureState::Closed;
+                        inner.read_deadline = None;
+                        inner.reason = Some(reason);
+                        inner.cleared = true;
+                        if !inner.release_attempted {
+                            inner.release_attempted = true;
+                            inner.cleanup = Some(release_target(session, "revoked locally").await);
+                        }
+                        return Err(denied(
+                            "authorization_revoked",
+                            "capture authorization was revoked by the local user",
+                            json!({ "session_id": session.id, "handle_id": session.handle_id }),
+                        ));
+                    }
+                    if state == "stopped" || state == "expired" {
+                        inner.state = CaptureState::Frozen;
+                        let remaining = session
+                            .authorization_deadline()
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(READ_GRACE_MS));
+                        inner.read_deadline = Some(now + remaining);
+                        inner.reason = Some(if state == "stopped" {
+                            "stopped by local user".to_string()
+                        } else {
+                            "capture deadline reached".to_string()
+                        });
+                        if !inner.release_attempted {
+                            inner.release_attempted = true;
+                            inner.cleanup =
+                                Some(release_target(session, "capture stopped locally").await);
+                        }
+                        return Ok(());
+                    }
+                    if state == "absent" || state == "released" {
+                        session.mark_invalidated(
+                            "target capture owner disappeared",
+                            "authorization_invalidated",
+                        );
+                        inner.state = CaptureState::Closed;
+                        inner.read_deadline = None;
+                        inner.reason = Some("target capture owner disappeared".to_string());
+                        inner.cleared = true;
+                        if !inner.release_attempted {
+                            inner.release_attempted = true;
+                            inner.cleanup =
+                                Some(release_target(session, "owner disappeared").await);
+                        }
+                        return Err(denied(
+                            "authorization_invalidated",
+                            "the target no longer reports the capture owner",
+                            json!({ "session_id": session.id, "handle_id": session.handle_id }),
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(error) if matches!(error.code, "plugin_missing" | "plugin_incompatible") => {
+                    session.mark_invalidated(
+                        "plugin missing during capture",
+                        "authorization_invalidated",
+                    );
+                    inner.state = CaptureState::Closed;
+                    inner.read_deadline = None;
+                    inner.reason = Some("plugin missing during capture".to_string());
+                    inner.cleared = true;
+                    if !inner.release_attempted {
+                        inner.release_attempted = true;
+                        inner.cleanup = Some(release_target(session, "plugin missing").await);
+                    }
+                    Err(denied(
+                        "plugin_incompatible",
+                        "the nvim-mcp capture plugin is no longer available on the target",
+                        json!({ "session_id": session.id }),
+                    ))
+                }
+                Err(error) if error.code == "target_rpc_failed" => {
+                    if !session.dedicated.is_alive() {
+                        session.mark_invalidated(
+                            "target disconnected during capture",
+                            "authorization_invalidated",
+                        );
+                        inner.state = CaptureState::Closed;
+                        inner.read_deadline = None;
+                        inner.reason = Some("target disconnected during capture".to_string());
+                        inner.cleared = true;
+                        inner.release_attempted = true;
+                        let mut cleanup =
+                            CaptureCleanup::pending("target disconnected before cleanup receipt");
+                        cleanup.dedicated_closed = true;
+                        inner.cleanup = Some(cleanup);
+                        Err(denied(
+                            "authorization_invalidated",
+                            "the target dedicated channel disconnected",
+                            json!({ "session_id": session.id }),
+                        ))
+                    } else {
+                        // A busy target that missed one lightweight poll is not
+                        // by itself a revocation.
+                        Ok(())
+                    }
+                }
+                Err(_) => Ok(()),
+            }
+        }
+        CaptureState::Frozen => {
+            if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
+                inner.state = CaptureState::Closed;
+                inner.reason = Some("read deadline reached".to_string());
+                inner.cleared = true;
+                inner.read_deadline = None;
+            }
+            Ok(())
+        }
+        CaptureState::Closed => Ok(()),
+    }
+}
+
+async fn status_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let mut inner = session.inner.lock().await;
+    let refresh = refresh_session(server, &session, &mut inner).await;
+    let data = session.describe_state(&inner, Instant::now());
+    let warnings = match refresh {
+        Ok(()) => Vec::new(),
+        Err(error) => {
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("error_type"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if matches!(
+                code.as_deref(),
+                Some("authorization_invalidated" | "authorization_revoked" | "plugin_incompatible")
+            ) {
+                // Status still reports the terminal state and cleanup evidence.
+                vec![error.message.to_string()]
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    Ok(tool_result(envelope(
+        json!({
+            "session_id": session.id,
+            "mcp_session_id": session.mcp_session_id,
+            "handle_id": session.handle_id,
+            "connection_id": session.connection.connection_id,
+        }),
+        data,
+        warnings,
+        None,
+    ))?)
+}
+
+async fn stop_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let mut inner = session.inner.lock().await;
+    if session.is_invalidated() {
+        let (reason, code) = session.invalidate_reason().unwrap_or_else(|| {
+            (
+                "authorization invalidated".to_string(),
+                "authorization_invalidated",
+            )
+        });
+        inner.state = CaptureState::Closed;
+        inner.read_deadline = None;
+        inner.reason = Some(reason.clone());
+        inner.cleared = true;
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(&session, &reason).await);
+        }
+        return Err(denied(
+            code,
+            "capture authorization is no longer valid; the session was closed",
+            json!({
+                "session_id": session.id,
+                "cleanup": inner.cleanup,
+            }),
+        ));
+    }
+    // Refresh first so target-side local stop/revoke and deadlines are honored
+    // before the caller's stop request.
+    if inner.state == CaptureState::Recording {
+        match refresh_session(server, &session, &mut inner).await {
+            Ok(()) => {}
+            Err(error)
+                if error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("error_type"))
+                    .and_then(Value::as_str)
+                    == Some("authorization_revoked") =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+    }
+    let already_stopped = inner.state != CaptureState::Recording;
+    if inner.state == CaptureState::Recording {
+        let now = Instant::now();
+        inner.state = CaptureState::Frozen;
+        let remaining = session
+            .authorization_deadline()
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(READ_GRACE_MS));
+        inner.read_deadline = Some(now + remaining);
+        inner.reason = Some("stopped by caller".to_string());
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(&session, "stopped by caller").await);
+        }
+    }
+    let data = session.describe_state(&inner, Instant::now());
+    let mut warnings = Vec::new();
+    if already_stopped {
+        warnings.push("stop is idempotent; the session was already stopped or closed".to_string());
+    }
+    if let Some(cleanup) = &inner.cleanup
+        && cleanup.status != "confirmed"
+    {
+        warnings.push(format!(
+            "target cleanup is {} and is not reported as confirmed released",
+            cleanup.status
+        ));
+    }
+    Ok(tool_result(envelope(
+        json!({
+            "session_id": session.id,
+            "mcp_session_id": session.mcp_session_id,
+            "handle_id": session.handle_id,
+            "connection_id": session.connection.connection_id,
+        }),
+        json!({
+            "session_id": session.id,
+            "handle_id": session.handle_id,
+            "stopped": inner.state != CaptureState::Recording,
+            "already_stopped": already_stopped,
+            "state": inner.state.as_str(),
+            "cleanup": inner.cleanup,
+            "retained_until": data.get("retained_until").cloned().unwrap_or(Value::Null),
+            "details": data,
+        }),
+        warnings,
+        None,
+    ))?)
+}
+
+async fn clear_session(
+    server: &NeovimMcpServer,
+    req: &DebugSessionRequest,
+) -> Result<CallToolResult, McpError> {
+    let session = require_session(server, req)?;
+    let mut inner = session.inner.lock().await;
+    let already_cleared = inner.cleared;
+    if inner.state == CaptureState::Recording {
+        inner.state = CaptureState::Closed;
+        inner.read_deadline = None;
+        inner.reason = Some("cleared by caller".to_string());
+        if !inner.release_attempted {
+            inner.release_attempted = true;
+            inner.cleanup = Some(release_target(&session, "cleared by caller").await);
+        }
+    }
+    inner.cleared = true;
+    if inner.state != CaptureState::Recording && inner.state != CaptureState::Frozen {
+        inner.state = CaptureState::Closed;
+    } else {
+        inner.state = CaptureState::Closed;
+        inner.read_deadline = None;
+    }
+    if inner.reason.is_none() {
+        inner.reason = Some("cleared by caller".to_string());
+    }
+    let mut warnings = Vec::new();
+    if already_cleared {
+        warnings.push("clear is irreversible; the session was already cleared".to_string());
+    }
+    if let Some(cleanup) = &inner.cleanup
+        && cleanup.status != "confirmed"
+    {
+        warnings.push(format!(
+            "target cleanup is {} and is not reported as confirmed released",
+            cleanup.status
+        ));
+    }
+    let cleanup = inner.cleanup.clone();
+    let state = inner.state.as_str();
+    drop(inner);
+    Ok(tool_result(envelope(
+        json!({
+            "session_id": session.id,
+            "mcp_session_id": session.mcp_session_id,
+            "handle_id": session.handle_id,
+            "connection_id": session.connection.connection_id,
+        }),
+        json!({
+            "session_id": session.id,
+            "handle_id": session.handle_id,
+            "cleared": !already_cleared,
+            "already_cleared": already_cleared,
+            "state": state,
+            "cleanup": cleanup,
+        }),
+        warnings,
+        None,
+    ))?)
+}
