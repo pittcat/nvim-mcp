@@ -196,7 +196,8 @@ async fn s02_minimal_scopes_are_scoped_to_the_target() -> Result<(), Box<dyn std
     assert_eq!(data["scopes"], serde_json::json!(["errors", "events"]));
     assert_eq!(data["target"]["connection_id"], serde_json::json!(a_conn));
     assert_eq!(data["read_grace_ms"], serde_json::json!(60000));
-    assert_eq!(data["capabilities"]["variables"], serde_json::json!(false));
+    assert_eq!(data["capabilities"]["calls"], serde_json::json!(true));
+    assert_eq!(data["capabilities"]["variables"], serde_json::json!(true));
     assert_eq!(data["capabilities"]["pause"], serde_json::json!(false));
     assert_eq!(data["duration_ms"], serde_json::json!(60000));
     assert!(data["expires_at"].as_str().is_some());
@@ -215,7 +216,8 @@ async fn s02_minimal_scopes_are_scoped_to_the_target() -> Result<(), Box<dyn std
             .contains("capture: none")
     );
 
-    // Variable access was not granted and the target does not implement it yet.
+    // Variable access was not granted by the minimal scopes: requesting the
+    // P1 variables scope without an explicit file/name allowlist is refused.
     let unsupported = session
         .call_raw(
             "debug_session",
@@ -228,7 +230,7 @@ async fn s02_minimal_scopes_are_scoped_to_the_target() -> Result<(), Box<dyn std
         .await
         .unwrap_err();
     assert!(
-        unsupported.contains("unsupported_capability"),
+        unsupported.contains("invalid_params") && unsupported.contains("variables"),
         "{unsupported}"
     );
     assert!(

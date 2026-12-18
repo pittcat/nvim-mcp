@@ -209,10 +209,18 @@ fn plugin_dir() -> PathBuf {
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata("/proc/self") {
-        Ok(metadata) => Some(metadata.uid()),
-        Err(_) => std::env::var("UID").ok()?.parse().ok(),
+    if let Ok(metadata) = std::fs::metadata("/proc/self") {
+        return Some(metadata.uid());
     }
+    if let Some(uid) = std::env::var("UID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Some(uid);
+    }
+    // SAFETY: getuid has no preconditions and reports the real uid without
+    // touching process state or memory.
+    Some(unsafe { libc::getuid() })
 }
 
 #[cfg(not(unix))]

@@ -753,6 +753,61 @@ function M.pull(handle_id, after_seq, limit, consume)
     }
 end
 
+function M.consume(handle_id, upto_seq)
+    local session = sessions[handle_id]
+    if not session then
+        return {
+            consumed = false,
+            reason = "unknown capture session",
+            consumed_total = 0,
+            state = "absent",
+            queue = {
+                count = 0,
+                bytes = 0,
+                source_total = 0,
+                consumed_total = 0,
+                max_entries = MAX_ENTRIES,
+                max_bytes = MAX_BYTES,
+            },
+        }
+    end
+    local upto = tonumber(upto_seq) or 0
+    local retained = {}
+    local retained_sizes = {}
+    local retained_bytes = 0
+    local consumed_now = 0
+    for index, entry in ipairs(session.entries or {}) do
+        local seq = tonumber(entry.source_seq) or 0
+        if seq <= upto then
+            consumed_now = consumed_now + 1
+        else
+            retained[#retained + 1] = entry
+            local size = session.entry_sizes and session.entry_sizes[index] or encode_len(entry)
+            retained_sizes[#retained_sizes + 1] = size
+            retained_bytes = retained_bytes + size
+        end
+    end
+    session.entries = retained
+    session.entry_sizes = retained_sizes
+    session.bytes = retained_bytes
+    session.consumed_total = (session.consumed_total or 0) + consumed_now
+    return {
+        consumed = true,
+        upto_seq = upto,
+        consumed_total = session.consumed_total,
+        state = session.state,
+        next_seq = session.seq or 0,
+        queue = {
+            count = #retained,
+            bytes = retained_bytes,
+            source_total = session.seq or 0,
+            consumed_total = session.consumed_total,
+            max_entries = MAX_ENTRIES,
+            max_bytes = MAX_BYTES,
+        },
+    }
+end
+
 function M.snapshot(handle_id)
     return M.pull(handle_id, 0, MAX_ENTRIES)
 end

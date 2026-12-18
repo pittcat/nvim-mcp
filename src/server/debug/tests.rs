@@ -1404,8 +1404,39 @@ fn process_descendants(pid: u32) -> Vec<u32> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
-        Vec::new()
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut children: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(child), Some(parent)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if let (Ok(child), Ok(parent)) = (child.parse::<u32>(), parent.parse::<u32>()) {
+                children.entry(parent).or_default().push(child);
+            }
+        }
+        let mut found = Vec::new();
+        let mut queue = vec![pid];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(pid);
+        while let Some(current) = queue.pop() {
+            if let Some(next) = children.get(&current) {
+                for child in next {
+                    if seen.insert(*child) {
+                        found.push(*child);
+                        queue.push(*child);
+                    }
+                }
+            }
+        }
+        found
     }
 }
 

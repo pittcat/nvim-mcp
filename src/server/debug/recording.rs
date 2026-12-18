@@ -1571,11 +1571,25 @@ async fn pull_target(
             json!(session.handle_id),
             json!(inner.next_source_seq),
             json!(512),
+            json!(false),
         ],
         Duration::from_millis(800),
     )
     .await;
-    apply_pull_result(session, inner, result).await
+    let applied_upto = apply_pull_result(session, inner, result).await?;
+    if applied_upto > 0 {
+        // Two-phase acknowledgement: entries stay in the target queue until
+        // the response has been decoded and stored here. A pull timeout that
+        // races a busy target can no longer consume undelivered records.
+        let _ = plugin_call(
+            &session.dedicated,
+            "capture_consume",
+            vec![json!(session.handle_id), json!(applied_upto)],
+            Duration::from_millis(800),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 async fn pull_target_shared(
@@ -1590,21 +1604,32 @@ async fn pull_target_shared(
             json!(session.handle_id),
             json!(inner.next_source_seq),
             json!(512),
+            json!(false),
         ],
         Duration::from_millis(800),
     )
     .await;
-    apply_pull_result(session, inner, result).await
+    let applied_upto = apply_pull_result(session, inner, result).await?;
+    if applied_upto > 0 {
+        let _ = plugin_call_shared(
+            client,
+            "capture_consume",
+            vec![json!(session.handle_id), json!(applied_upto)],
+            Duration::from_millis(800),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 async fn apply_pull_result(
     session: &RecordingSession,
     inner: &mut RecordingInner,
     result: Result<Value, LiveDenied>,
-) -> Result<(), McpError> {
+) -> Result<u64, McpError> {
     let value = match result {
         Ok(value) => value,
-        Err(error) if error.code == "target_rpc_failed" => return Ok(()),
+        Err(error) if error.code == "target_rpc_failed" => return Ok(0),
         Err(error) => {
             return Err(denied(
                 error.code,
@@ -1614,14 +1639,16 @@ async fn apply_pull_result(
         }
     };
     let mut added = 0usize;
+    let mut applied_upto = 0u64;
     if let Some(entries) = value.get("entries").and_then(Value::as_array) {
         for entry in entries {
             let mut entry = entry.clone();
             session.enrich_source_entry(&mut entry);
-            if let Some(source_seq) = entry.get("source_seq").and_then(Value::as_u64)
-                && source_seq > inner.next_source_seq
-            {
-                inner.next_source_seq = source_seq;
+            if let Some(source_seq) = entry.get("source_seq").and_then(Value::as_u64) {
+                applied_upto = applied_upto.max(source_seq);
+                if source_seq > inner.next_source_seq {
+                    inner.next_source_seq = source_seq;
+                }
             }
             inner.timeline.push(entry);
             added += 1;
@@ -1647,7 +1674,7 @@ async fn apply_pull_result(
     if added > 0 {
         session.notify();
     }
-    Ok(())
+    Ok(if added > 0 { applied_upto } else { 0 })
 }
 
 /// Drain active capture queues after a normal `exec_lua` tool call returns.

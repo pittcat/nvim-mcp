@@ -856,8 +856,9 @@ function M.capture_release(handle_id, reason)
     return result
 end
 
-function M.capture_pull(handle_id, after_seq, limit)
-    local result = call_recorder("pull", handle_id, after_seq, limit, true)
+function M.capture_pull(handle_id, after_seq, limit, consume)
+    local should_consume = consume == nil and true or consume == true
+    local result = call_recorder("pull", handle_id, after_seq, limit, should_consume)
     if type(result) == "table" then
         return result
     end
@@ -867,6 +868,19 @@ function M.capture_pull(handle_id, after_seq, limit)
         state = "absent",
         dropped = { total = 0, by_type = {} },
         gaps = {},
+    }
+end
+
+function M.capture_consume(handle_id, upto_seq)
+    local result = call_recorder("consume", handle_id, upto_seq)
+    if type(result) == "table" then
+        return result
+    end
+    return {
+        consumed = false,
+        reason = "recorder consume unavailable",
+        consumed_total = 0,
+        state = "absent",
     }
 end
 
