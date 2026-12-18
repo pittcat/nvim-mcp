@@ -20,6 +20,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::artifacts::ArtifactStore;
 use super::bisect::BisectJob;
 use super::live::LiveGrant;
+use super::recording::{RecordingSession, invalidate_all_recordings, invalidate_recording};
 use super::recovery::{DirectoryIdentity, OrphanGrant, compute_grant_digest, random_hex};
 use super::sandbox::{CleanupReport, Sandbox, SandboxSpec, UiBackend};
 use super::snapshot::Snapshot;
@@ -164,6 +165,7 @@ pub struct ReapReport {
     pub removed_sandboxes: Vec<String>,
     pub removed_jobs: Vec<String>,
     pub revoked_live: Vec<String>,
+    pub invalidated_recordings: Vec<String>,
 }
 
 impl ReapReport {
@@ -175,6 +177,7 @@ impl ReapReport {
             && self.removed_sandboxes.is_empty()
             && self.removed_jobs.is_empty()
             && self.revoked_live.is_empty()
+            && self.invalidated_recordings.is_empty()
     }
 }
 
@@ -200,6 +203,7 @@ pub struct DebugSession {
     jobs: DashMap<String, Arc<BisectJob>>,
     job_handles: DashMap<String, tokio::task::JoinHandle<()>>,
     live_grants: DashMap<String, Arc<LiveGrant>>,
+    recordings: DashMap<String, Arc<RecordingSession>>,
     /// Image evidence owned by this MCP session (KTD9).
     pub artifacts: Arc<ArtifactStore>,
 }
@@ -219,6 +223,7 @@ impl Drop for DebugSession {
         for entry in self.live_grants.iter() {
             entry.value().mark_revoked("mcp session dropped");
         }
+        invalidate_all_recordings(&self.recordings, "mcp session dropped");
         self.orphan_grants.clear();
     }
 }
@@ -232,6 +237,7 @@ impl std::fmt::Debug for DebugSession {
             .field("sandboxes", &self.sandboxes.len())
             .field("jobs", &self.jobs.len())
             .field("live_grants", &self.live_grants.len())
+            .field("recordings", &self.recordings.len())
             .field("images", &self.artifacts.len())
             .finish()
     }
@@ -266,6 +272,7 @@ impl DebugSession {
             jobs: DashMap::new(),
             job_handles: DashMap::new(),
             live_grants: DashMap::new(),
+            recordings: DashMap::new(),
             artifacts: Arc::new(ArtifactStore::new(session_id_for_artifacts)),
         });
 
@@ -926,6 +933,7 @@ impl DebugSession {
 
         self.cancel_all_jobs();
         report.revoked_live = self.revoke_all_live("mcp session shutdown").await;
+        report.invalidated_recordings = self.revoke_all_recordings("mcp session shutdown").await;
         for entry in self.traces.iter() {
             report.expired_traces.push(entry.key().clone());
         }

@@ -124,6 +124,9 @@ function M.setup(opts)
         return
     end
 
+    -- Load the local consent surface and debug commands on normal instances.
+    pcall(require, "nvim-mcp.ui")
+
     -- PRESERVE: Existing RPC server setup
     local pipe_path = generate_pipe_path()
     -- vim.notify("Using pipe path: " .. pipe_path, vim.log.levels.INFO)

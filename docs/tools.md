@@ -655,6 +655,36 @@ markers. Truncated responses never claim to be complete.
     commands (`command`) inside the experiment instance with the current
     user's permissions and side effects; only use steps you trust
 
+- **`debug_session`**: Consent-gated live capture session for transient editor
+  faults
+  - Parameters: `action` (`start`, `status`, `stop`, `clear`),
+    `connection_id` or `target`, `capture` (`events`, `errors` and explicit
+    optional scopes `ui`, `keys`, `calls`, `variables`), `duration_ms` (default
+    `120000`, maximum `300000`), `approval_timeout_ms`, `session_id`, `filters`
+  - Returns for `start`: a recording `session_id`, `handle_id`, target
+    connection/generation/identity, granted `scopes`, capture/authorization
+    deadlines, target `capabilities`, a maximum `60000` ms read-only window
+    (`read_grace_ms`) after a normal stop, and cleanup status. The target
+    plugin (`lua/nvim-mcp/ui.lua`) atomically reserves one capture owner before
+    the local confirmation prompt; a second owner gets `capture_busy`, and
+    ambiguous targets are refused before any reservation. Denial, timeout,
+    missing or older plugin (`plugin_incompatible`), unmatched confirmation
+    fields and collector activation failure release the reservation and leave
+    no half-created session. Only implemented capabilities are published;
+    unsupported scopes return `unsupported_capability`.
+  - `stop` is idempotent, releases target collectors and the dedicated channel,
+    and freezes the already collected copy for at most the remaining
+    authorization lifetime capped at 60 seconds; cleanup is reported as
+    `confirmed`, `pending` or `failed`, and only a target receipt or verified
+    absence is `confirmed`. `clear` is irreversible. `status` reports the
+    state, deadlines, cleanup evidence and reason. Revocation, authorization
+    expiry, disconnect, MCP session destruction or a replaced connection
+    generation immediately refuse reads and clear cached data. Local commands
+    `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and `:NvimMcpDebugRevoke` show,
+    stop or revoke the active capture on the target. The authorization is not
+    a sandbox and does not change the target's Lua execution boundary; a
+    session handle is private to the MCP session that created it.
+
 - **`debug_ui`**: Authorized observation, waiting, assertions and input on a
   working Neovim instance
   - Parameters: `action` (`request`, `attach`, `observe`, `wait`, `diff`,

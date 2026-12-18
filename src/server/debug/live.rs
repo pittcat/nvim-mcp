@@ -40,6 +40,7 @@ pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PLUGIN_CALL_LUA: &str = r#"
 local params = vim.json.decode(...)
+local unpack_args = table.unpack or unpack
 local ok, mod = pcall(require, "nvim-mcp.ui")
 if not ok then
     return { error = { code = "plugin_missing", message = tostring(mod) } }
@@ -55,7 +56,7 @@ local ok_call, result = pcall(function()
     elseif #args == 1 then
         return mod[method](args[1])
     else
-        return mod[method](table.unpack(args))
+        return mod[method](unpack_args(args))
     end
 end)
 if not ok_call then
@@ -314,7 +315,7 @@ pub struct LiveDenied {
 }
 
 impl LiveDenied {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
             code,
@@ -499,7 +500,7 @@ pub fn live_capabilities(permissions: &[LivePermission], attached: bool) -> Valu
     })
 }
 
-async fn plugin_call(
+pub(crate) async fn plugin_call(
     client: &DedicatedClient,
     method: &str,
     args: Vec<Value>,
@@ -514,7 +515,10 @@ async fn plugin_call(
         .map_err(|error| LiveDenied::new("target_rpc_failed", error))?;
     let value = convert_nvim_value_to_json(raw)
         .map_err(|error| LiveDenied::new("target_rpc_failed", error.to_string()))?;
-    if let Some(error) = value.get("error") {
+    let error = value
+        .get("error")
+        .or_else(|| value.get("data").and_then(|data| data.get("error")));
+    if let Some(error) = error {
         let code = error
             .get("code")
             .and_then(Value::as_str)
@@ -525,7 +529,12 @@ async fn plugin_call(
             .unwrap_or("plugin call failed");
         let mapped = match code {
             "plugin_missing" => "plugin_missing",
-            "plugin_method_missing" => "plugin_missing",
+            "plugin_method_missing" => "plugin_incompatible",
+            "busy" => "busy",
+            "collector_install_failed" => "collector_install_failed",
+            "not_reserved" => "not_reserved",
+            "authorization_revoked" => "authorization_revoked",
+            "invalid_params" => "invalid_params",
             _ => "plugin_call_failed",
         };
         return Err(LiveDenied::new(mapped, message.to_string()));
@@ -533,7 +542,7 @@ async fn plugin_call(
     Ok(value.get("data").cloned().unwrap_or(Value::Null))
 }
 
-async fn probe_identity_dedicated(client: &DedicatedClient) -> Result<Value, String> {
+pub(crate) async fn probe_identity_dedicated(client: &DedicatedClient) -> Result<Value, String> {
     let raw = client
         .execute_lua_bounded(
             "return vim.json.encode({ pid = vim.fn.getpid(), cwd = vim.fn.getcwd(), servername = vim.v.servername, version = tostring(vim.version()) })",
@@ -545,7 +554,10 @@ async fn probe_identity_dedicated(client: &DedicatedClient) -> Result<Value, Str
     serde_json::from_str(text).map_err(|error| error.to_string())
 }
 
-fn identity_matches_original(original: &crate::neovim::InstanceIdentity, actual: &Value) -> bool {
+pub(crate) fn identity_matches_original(
+    original: &crate::neovim::InstanceIdentity,
+    actual: &Value,
+) -> bool {
     let pid = actual.get("pid").and_then(Value::as_u64);
     let servername = actual.get("servername").and_then(Value::as_str);
     let cwd = actual.get("cwd").and_then(Value::as_str);
@@ -694,7 +706,7 @@ async fn verify_active(
                     ));
                 }
             }
-            Err(error) if error.code == "plugin_missing" => {
+            Err(error) if matches!(error.code, "plugin_missing" | "plugin_incompatible") => {
                 revoke_and_spawn_release(grant, "plugin missing");
                 return Err(LiveDenied::new(
                     "plugin_missing",
@@ -723,14 +735,14 @@ async fn verify_active(
     Ok(())
 }
 
-struct ResolvedTarget {
-    connection_id: String,
-    generation: u64,
-    target: String,
-    client: SharedNeovimClient,
+pub(crate) struct ResolvedTarget {
+    pub(crate) connection_id: String,
+    pub(crate) generation: u64,
+    pub(crate) target: String,
+    pub(crate) client: SharedNeovimClient,
 }
 
-fn resolve_target(
+pub(crate) fn resolve_target(
     server: &NeovimMcpServer,
     connection_id: Option<&str>,
     target: Option<&str>,
@@ -887,7 +899,9 @@ fn random_token(prefix: &str, seed: &str) -> String {
     format!("{prefix}-{}", &hash.to_hex()[..12])
 }
 
-async fn existing_ui_size(client: &SharedNeovimClient) -> Result<(u16, u16), LiveDenied> {
+pub(crate) async fn existing_ui_size(
+    client: &SharedNeovimClient,
+) -> Result<(u16, u16), LiveDenied> {
     let raw = client
         .execute_lua_bounded(EXISTING_UI_SIZE_LUA, Vec::new(), Duration::from_secs(2))
         .await
@@ -1256,7 +1270,7 @@ async fn request_grant(
                     }
                 }
             }
-            Err(error) if error.code == "plugin_missing" => {
+            Err(error) if matches!(error.code, "plugin_missing" | "plugin_incompatible") => {
                 let _ = dedicated.disconnect().await;
                 return Err(error.into_mcp());
             }

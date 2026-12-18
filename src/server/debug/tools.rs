@@ -26,6 +26,7 @@ use super::bisect::{BisectJob, DEFAULT_BUDGET, SandboxTrialRunner, run_bisect};
 use super::health::{ComponentInput, HealthBudget, summarize_components};
 use super::live::{LiveUiRequest, handle_debug_ui};
 use super::profile::{DEFAULT_SAMPLES, MAX_SAMPLES, ProfileOptions, run_profile_resolved};
+use super::recording::{DebugSessionRequest, handle_debug_session};
 use super::replay::{
     DEFAULT_STEP_TIMEOUT, MAX_STEP_TIMEOUT, RunReport, Step, check_health_resolved, run_steps,
 };
@@ -2312,6 +2313,20 @@ impl NeovimMcpServer {
             warnings,
             None,
         ))
+    }
+
+    #[tool(
+        name = "debug_session",
+        description = "Runs configuration: start, check status, stop or clear a consent-gated live capture session on a working Neovim instance. Start requires an explicit target (ambiguous targets are refused), capture scopes (events and errors by default; ui, keys, calls and variables must be requested explicitly), a finite duration (default 120000 ms, maximum 300000 ms) and local confirmation in Neovim through the nvim-mcp.ui plugin. The target reserves a single active capture owner atomically before confirmation and reports busy to a second owner; denial, timeout, missing or old plugin, forged fields and activation failure leave no half-created session. Stop is idempotent and freezes the already collected copy for at most 60000 ms of read-only access; clear is irreversible. Revocation, expiration, disconnect, session destruction or connection replacement immediately refuse reads and release owned collectors while preserving the target process, buffers and windows",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Debug: live session", read_only_hint = false)
+    )]
+    #[instrument(skip_all)]
+    pub async fn debug_session(
+        &self,
+        Parameters(request): Parameters<DebugSessionRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        handle_debug_session(self, request).await
     }
 
     #[tool(

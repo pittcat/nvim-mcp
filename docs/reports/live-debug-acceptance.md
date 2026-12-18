@@ -1,0 +1,240 @@
+# Neovim Live and Lua Debugging P0–P1 Acceptance Report
+
+Candidate version: implementation in progress (baseline commit `03a436a`). This
+report is updated after each unit; only rows with current-state evidence count.
+The plan itself is not edited.
+
+## Environment and baseline
+
+| Item | Recorded value |
+| --- | --- |
+| Baseline commit | `03a436a` (`feat(debug): add sandbox ownership records and restart orphan recovery`) |
+| Pre-existing workspace diff | Untracked `task.md` and `docs/plans/2026-12-18-2323-feat-neovim-live-lua-debugging-plan.md` (kept untouched) |
+| OS / arch | macOS 24.6.0 arm64 (darwin) |
+| Rust toolchain | `cargo 1.100.1 (3acc79c0f 2026-11-05)` |
+| Neovim | `NVIM v0.13.0`, Build type Release, LuaJIT `2.1.1795877850` |
+| Nix / StyLua / pre-commit | `nix`: not installed in this environment; `stylua`: `/opt/homebrew/bin/stylua`; `pre-commit`: not installed (`IN_NIX_SHELL` unset) |
+| OSV | Not installed locally; feasibility unit records what could be executed |
+| Test isolation | Every Neovim target is a fresh process with private socket/cwd; stdio MCP server spawned from the built binary |
+
+Baseline targeted tests executed before edits: `cargo check --tests` and the
+existing tool documentation/identifier unit tests (`server::tools::tests`),
+`tests/live_ui.rs`, plus the separate test files listed below as they are added.
+
+## Scenario matrix (all 62 plan scenarios)
+
+Status meanings follow the plan: `PASS` requires matching expected/actual with
+accessible evidence; `FAIL` keeps the first error and minimal repro; `BLOCKED`
+names the missing environment or independent evaluator; `NOT RUN` has no
+execution evidence yet.
+
+### U1 Session ownership and consent
+
+| Scenario | Status | Candidate | Entry / Evidence | Expected / Observed | Cleanup |
+| --- | --- | --- | --- | --- | --- |
+| S01 | PASS | U1 working tree | `cargo test --test debug_session -- --test-threads=1 s01_ambiguous_same_directory_targets_get_no_collector`; `tests/debug_session.rs` | Two instances in one directory with no unique connection return target-ambiguous; both target-side status texts report `capture: none`; explicit selection activates only target A | Both targets killed by test guards; session closed |
+| S02 | PASS | U1 working tree | `cargo test --test debug_session -- --test-threads=1 s02_minimal_scopes_are_scoped_to_the_target` | Minimal grant exposes only `["errors","events"]` on target A; `variables` refused as `unsupported_capability`; second collector refused as busy; stop/status/clear lifecycle and idempotency match | Stop cleanup `confirmed`, target status `capture: none`; process preserved |
+| S03 | PASS | U1 working tree | `cargo test --test debug_session -- --test-threads=1 s03_refusals_are_distinguishable_and_leave_no_session` | Deny, timeout, missing plugin (`plugin_missing`), old plugin (`plugin_incompatible`), and forged approval fields are distinct; every failure leaves no target owner; genuine approval succeeds afterward | Every refusal releases reservation; target process preserved |
+| S04 | PASS | U1 working tree | `cargo test --test debug_session -- --test-threads=1 s04_two_clients_contend_and_cannot_read_each_other` | Two independent MCP clients contend for one target: second start is busy, and status/stop/clear with the first session id fail with `unknown_session`; owner session remains active and stops cleanly | First session stop cleanup `confirmed`; both MCP clients closed |
+| S05 | PASS | U1 working tree | `cargo test --test debug_session -- --test-threads=1 s05_activation_failure_rolls_back_and_keeps_existing_ui_grant` | Controlled activation failure after reservation/approval returns `collector_install_failed`, rolls back target owner and dedicated channel; pre-existing `debug_ui` observe handle still returns target lines; next capture starts normally | Rolled-back owner absent; old UI grant preserved; session closed |
+
+Additional U1 evidence: `local_commands_stop_and_revoke_the_active_capture` passes
+(`:NvimMcpDebugStatus`, `:NvimMcpDebugStop`, `:NvimMcpDebugRevoke`); regression
+checks `tests/live_ui.rs` (2 passed) and `server::tools::tests` (5 passed)
+remain green.
+
+### U2 Lua and DAP feasibility
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| P01 | NOT RUN | — | — |
+| P02 | NOT RUN | — | — |
+| P03 | NOT RUN | — | — |
+| P04 | NOT RUN | — | — |
+| P05 | NOT RUN | — | — |
+| P06 | NOT RUN | — | — |
+
+### U3 Filtered capture and error evidence
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| C01 | NOT RUN | — | — |
+| C02 | NOT RUN | — | — |
+| C03 | NOT RUN | — | — |
+| C04 | NOT RUN | — | — |
+| C05 | NOT RUN | — | — |
+
+### U4 Timeline, wait and markers
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| T01 | NOT RUN | — | — |
+| T02 | NOT RUN | — | — |
+| T03 | NOT RUN | — | — |
+| T04 | NOT RUN | — | — |
+| T05 | NOT RUN | — | — |
+| T06 | NOT RUN | — | — |
+
+### U5 Cleanup and performance
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| L01 | NOT RUN | — | — |
+| L02 | NOT RUN | — | — |
+| L03 | NOT RUN | — | — |
+| L04 | NOT RUN | — | — |
+| L05 | NOT RUN | — | — |
+
+### U6 P0 installed workflows
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| A01 | NOT RUN | — | — |
+| A02 | NOT RUN | — | — |
+| A03 | NOT RUN | — | — |
+| A04 | NOT RUN | — | — |
+
+### U7 Lua call tracing and source identity
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| F01 | NOT RUN | — | — |
+| F02 | NOT RUN | — | — |
+| F03 | NOT RUN | — | — |
+| F04 | NOT RUN | — | — |
+| F05 | NOT RUN | — | — |
+
+### U8 Non-blocking breakpoints and stack inspection
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| B01 | NOT RUN | — | — |
+| B02 | NOT RUN | — | — |
+| B03 | NOT RUN | — | — |
+| B04 | NOT RUN | — | — |
+| B05 | NOT RUN | — | — |
+| B06 | NOT RUN | — | — |
+
+### U9 Replay draft and regression proof
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| V01 | NOT RUN | — | — |
+| V02 | NOT RUN | — | — |
+| V03 | NOT RUN | — | — |
+| V04 | NOT RUN | — | — |
+| V05 | NOT RUN | — | — |
+
+### U10 SSH remote backend
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| H01 | NOT RUN | — | — |
+| H02 | NOT RUN | — | — |
+| H03 | NOT RUN | — | — |
+| H04 | NOT RUN | — | — |
+| H05 | NOT RUN | — | — |
+
+### U11 Skill packaging and upgrade
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| K01 | NOT RUN | — | — |
+| K02 | NOT RUN | — | — |
+| K03 | NOT RUN | — | — |
+| K04 | NOT RUN | — | — |
+| K05 | NOT RUN | — | — |
+
+### U12 Independent blind evaluation
+
+| Scenario | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| O01 | NOT RUN | — | — |
+| O02 | NOT RUN | — | — |
+| O03 | NOT RUN | — | — |
+| O04 | NOT RUN | — | — |
+| O05 | NOT RUN | — | — |
+
+## Requirements and acceptance examples
+
+| Requirement | Units | Status | Evidence / gap |
+| --- | --- | --- | --- |
+| R1 | U1 | IN PROGRESS | S01–S05 evidence exists; full scope authorization continues in U3/U8 |
+| R2 | U3 | NOT RUN | — |
+| R3 | U3, U4 | NOT RUN | — |
+| R4 | U4 | NOT RUN | — |
+| R5 | U4, U5 | NOT RUN | — |
+| R6 | U1, U3, U8 | NOT RUN | U1 privacy/scope basics partly exercised; secret scan and value redaction pending U3/U8 |
+| R7 | U1, U5, U10 | NOT RUN | U1 local revoke/disconnect paths partly covered; lifecycle/SSH pending |
+| R8 | U2 | NOT RUN | — |
+| R9 | U7 | NOT RUN | — |
+| R10 | U8 | NOT RUN | — |
+| R11 | U7, U8, U9 | NOT RUN | — |
+| R12 | U9 | NOT RUN | — |
+| R13 | U9 | NOT RUN | — |
+| R14 | U10 | NOT RUN | — |
+| R15 | U6, U11 | NOT RUN | — |
+| R16 | U6, U12 | NOT RUN | — |
+| AE1 | U3, U4, U6 | NOT RUN | — |
+| AE2 | U1, U5 | NOT RUN | U1 revoke/deny basics present; full cached-frame and reconnect checks pending U5 |
+| AE3 | U7, U8 | NOT RUN | — |
+| AE4 | U9 | NOT RUN | — |
+| AE5 | U10 | NOT RUN | — |
+| AE6 | U6, U11 | NOT RUN | — |
+
+## Unit status
+
+| Unit | Status | Notes |
+| --- | --- | --- |
+| U1 | PASS | Implemented `recording.rs` session lifecycle/consent, target-side reservation/commands (`ui.lua`, `init.lua`), `debug_session` start/status/stop/clear tool schema/docs, routing and tests. |
+| U2 | NOT RUN | — |
+| U3 | NOT RUN | — |
+| U4 | NOT RUN | — |
+| U5 | NOT RUN | — |
+| U6 | NOT RUN | — |
+| U7 | NOT RUN | — |
+| U8 | NOT RUN | — |
+| U9 | NOT RUN | — |
+| U10 | NOT RUN | — |
+| U11 | NOT RUN | — |
+| U12 | NOT RUN | — |
+
+## Skills matrix status
+
+| Skill | P0/P1 status | Evidence |
+| --- | --- | --- |
+| nvim-mcp | NOT RUN | — |
+| nvim-debug | NOT RUN | — |
+| nvim-plugin-dev | NOT RUN | — |
+| nvim-config-fix | NOT RUN | — |
+| nvim-performance | NOT RUN | — |
+| nvim-lsp-debug | NOT RUN | — |
+| nvim-context | NOT RUN | — |
+| generate-safe-nvim-lua | NOT RUN | — |
+| rewrite-unsafe-nvim-lua | NOT RUN | — |
+
+## Cross-stage gates
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| Fast feedback (`./scripts/run-test.sh -- --skip=integration_tests`) | NOT RUN | — |
+| Prototype (`cargo test --test debug_probe`) | NOT RUN | — |
+| P0 protocol suites | NOT RUN | U1 `debug_session` suite added; U3–U5 pending |
+| P1 runtime suites | NOT RUN | — |
+| Remote (`scripts/check-ssh-debug.sh`) | NOT RUN | — |
+| Load (`cargo test --release --test debug_overhead -- --test-threads=1`) | NOT RUN | — |
+| Distribution (`skills_catalog`, `skills_cli`, `skills_install`, package script) | NOT RUN | — |
+| Behavior (`live_debug_eval.py`, `live_debug_oracle.py`) | NOT RUN | — |
+| Full suite (`./scripts/run-test.sh --no-fail-fast -- --show-output`) | NOT RUN | — |
+| Quality (`cargo fmt --check`, clippy `-D warnings`, pre-commit) | NOT RUN | — |
+
+## Defects
+
+| ID | Severity | Requirement / scenario | Root cause | Fix | Regression | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| — | — | — | No candidate defects recorded yet. | — | — | — |
+
+## P2 boundary
+
+Interactive DAP, conditional breakpoints, watch expressions and multi-language
+debugging remain out of scope. No production pause endpoint is exposed.

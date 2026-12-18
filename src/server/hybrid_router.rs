@@ -341,7 +341,7 @@ impl HybridToolRouter {
         let result = self.static_router.call(tool_context).await;
         if matches!(
             tool_name,
-            "debug_sandbox" | "debug_reproduce_issue" | "debug_ui"
+            "debug_sandbox" | "debug_reproduce_issue" | "debug_ui" | "debug_session"
         ) {
             return result.map(attach_structured_content);
         }

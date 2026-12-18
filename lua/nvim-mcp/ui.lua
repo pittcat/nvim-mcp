@@ -10,12 +10,72 @@ local M = {}
 
 M._requests = {}
 M._revoked = {}
+M._capture_owner = nil
+M._capture_history = {}
 
 local function now_ms()
-    if vim.uv and vim.uv.hrtime then
-        return math.floor(vim.uv.hrtime() / 1e6)
+    if vim.uv and vim.uv.gettimeofday then
+        local sec, usec = vim.uv.gettimeofday()
+        return sec * 1000 + math.floor((usec or 0) / 1000)
     end
-    return math.floor(vim.loop.hrtime() / 1e6)
+    return os.time() * 1000
+end
+
+local function call_recorder(method, ...)
+    local ok, mod = pcall(require, "nvim-mcp.recorder")
+    if not ok or type(mod) ~= "table" or type(mod[method]) ~= "function" then
+        return nil
+    end
+    local ok_call, result = pcall(mod[method], ...)
+    if not ok_call then
+        return nil
+    end
+    return result
+end
+
+local function capture_summary(owner)
+    if not owner then
+        return nil
+    end
+    return {
+        handle_id = owner.handle_id,
+        session_id = owner.session_id,
+        connection_id = owner.connection_id,
+        generation = owner.generation,
+        target = owner.target,
+        scopes = owner.scopes,
+        state = owner.state,
+        created_at_ms = owner.created_at_ms,
+        expires_at_ms = owner.expires_at_ms,
+        stopped_at_ms = owner.stopped_at_ms,
+        reason = owner.reason,
+        pid = vim.fn.getpid(),
+        servername = vim.v.servername,
+    }
+end
+
+local function cancel_capture_timer(owner)
+    if owner and owner.timer then
+        pcall(vim.fn.timer_stop, owner.timer)
+        owner.timer = nil
+    end
+end
+
+local function release_capture_owner(owner, state, reason)
+    if not owner then
+        return false
+    end
+    cancel_capture_timer(owner)
+    local summary = capture_summary(owner)
+    summary.state = state or "released"
+    summary.reason = reason
+    summary.released_at_ms = now_ms()
+    M._capture_history[owner.handle_id] = summary
+    if M._capture_owner == owner then
+        M._capture_owner = nil
+    end
+    call_recorder("release", owner.handle_id, reason or state or "released")
+    return true
 end
 
 local function finish(challenge, decision, reason)
@@ -74,6 +134,11 @@ function M.present(opts)
         target = opts.target,
         permissions = permissions,
         permissions_label = permissions_label(permissions),
+        kind = opts.kind or "ui",
+        mcp_session_id = opts.mcp_session_id,
+        scopes = opts.scopes,
+        duration_ms = opts.duration_ms,
+        read_grace_ms = opts.read_grace_ms,
         ttl_ms = opts.ttl_ms,
         expires_at_ms = opts.expires_at_ms,
         size = opts.size,
@@ -112,6 +177,10 @@ function M.present(opts)
         end
         local scripted = vim.g.nvim_mcp_ui_auto_decision
         if type(scripted) == "string" then
+            if scripted == "pending" then
+                -- Deterministic test automation: leave the prompt unanswered.
+                return
+            end
             if scripted == "allow" or scripted == "deny" or scripted == "cancel" then
                 answer(scripted == "allow" and "allow" or "deny", "local scripted decision")
             else
@@ -128,23 +197,35 @@ function M.present(opts)
             return
         end
         local size = opts.size or {}
+        local capture_lines = ""
+        if entry.kind == "capture" then
+            capture_lines = string.format(
+                "capture scopes: %s\nduration: %s ms; read-only window after stop: up to %s ms\n",
+                entry.permissions_label,
+                tostring(entry.duration_ms or 120000),
+                tostring(entry.read_grace_ms or 60000)
+            )
+        end
         local message = string.format(
-            "nvim-mcp session %s requests %s access\n"
+            "nvim-mcp session %s requests %s %s\n"
                 .. "target: %s (pid %d)\n"
                 .. "connection: %s generation %s\n"
                 .. "size: %sx%s  expires: %d ms\n"
+                .. "%s"
                 .. "Input permission allows arbitrary editor operations.\n"
                 .. "Choose Deny or Allow; closing this prompt denies by default.\n"
                 .. "y = Allow    n / Esc / q = Deny",
             tostring(opts.session_id),
             entry.permissions_label,
+            entry.kind == "capture" and "capture access" or "access",
             tostring(opts.target or "current instance"),
             vim.fn.getpid(),
             tostring(opts.connection_id),
             tostring(opts.generation),
             tostring(size.cols or vim.o.columns),
             tostring(size.rows or vim.o.lines),
-            tonumber(opts.ttl_ms) or 300000
+            tonumber(opts.ttl_ms) or 300000,
+            capture_lines
         )
         local lines = vim.split(message, "\n")
         local width = 44
@@ -246,6 +327,11 @@ function M.status(challenge)
         generation = entry.generation,
         target = entry.target,
         permissions = entry.permissions,
+        kind = entry.kind,
+        mcp_session_id = entry.mcp_session_id,
+        scopes = entry.scopes,
+        duration_ms = entry.duration_ms,
+        read_grace_ms = entry.read_grace_ms,
         decision = revoked and "revoked" or entry.decision,
         reason = revoked and (revoked.reason or "revoked") or entry.reason,
         pid = vim.fn.getpid(),
@@ -311,6 +397,11 @@ function M.revoke(handle_id, reason)
         reason = reason or "revoked by local user",
         at_ms = now_ms(),
     }
+    if M._capture_owner and M._capture_owner.handle_id == handle_id then
+        M._capture_owner.state = "revoked"
+        M._capture_owner.reason = reason or "revoked by local user"
+        release_capture_owner(M._capture_owner, "revoked", reason or "revoked by local user")
+    end
     return matched or true
 end
 
@@ -329,6 +420,15 @@ function M.revoke_all(reason)
             }
         end
     end
+    if M._capture_owner and M._capture_owner.state ~= "revoked" then
+        local owner = M._capture_owner
+        M._revoked[owner.handle_id] = {
+            revoked = true,
+            reason = reason or "revoked by local user",
+            at_ms = now_ms(),
+        }
+        release_capture_owner(owner, "revoked", reason or "revoked by local user")
+    end
     return true
 end
 
@@ -342,8 +442,15 @@ function M.clear(challenge)
 end
 
 function M.reset_for_tests()
+    if M._capture_owner then
+        cancel_capture_timer(M._capture_owner)
+        M._capture_owner = nil
+    end
     M._requests = {}
     M._revoked = {}
+    M._capture_history = {}
 end
+
+register_commands()
 
 return M

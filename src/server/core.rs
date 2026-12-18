@@ -474,6 +474,9 @@ impl NeovimMcpServer {
         let _ = self
             .debug_session
             .revoke_live_for_connection(connection_id, Some(generation));
+        let _ = self
+            .debug_session
+            .invalidate_recordings_for_connection(connection_id, Some(generation));
         generation
     }
 
@@ -631,6 +634,9 @@ impl NeovimMcpServer {
             let _ = self
                 .debug_session
                 .revoke_live_for_connection(connection_id, Some(generation));
+            let _ = self
+                .debug_session
+                .invalidate_recordings_for_connection(connection_id, None);
         }
         removed
     }
