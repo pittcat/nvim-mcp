@@ -153,6 +153,34 @@ Each HTTP session has its own connection table. Two sessions may point at the
 same or different instances; a manual binding made in one session is not
 inherited by another, and an expired session must be initialized again.
 
+## Remote project over SSH
+
+When Neovim runs on another machine, install the same binary and plugin there
+and register a fixed SSH stdio command in the local MCP client. The local
+client starts `ssh`, and the remote host starts `nvim-mcp`; all paths, sockets
+and sandboxes resolve on the remote host. Never send local socket paths or
+fall back to a local server when the remote command fails.
+
+```bash
+# Remote installation checks (run from the local machine)
+ssh -T -o BatchMode=yes nvim-remote -- /home/alice/.local/bin/nvim-mcp --version
+ssh -T -o BatchMode=yes nvim-remote -- true   # stdout must be empty
+
+# Codex registration with a fixed remote command
+codex mcp add nvim-remote -- ssh -T -o BatchMode=yes nvim-remote \
+  -- /home/alice/.local/bin/nvim-mcp --connect manual
+```
+
+Use `--connect manual` and select the remote target through `get_targets`,
+`list_instances`, `resolve_instance` and `connect`; confirm remote PID, remote
+working directory and buffer. An unknown host key, authentication failure,
+missing remote binary, stdout banner, ambiguous remote target, missing plugin
+or dropped SSH connection must be reported as a distinct failure, not repaired
+by connecting to a local editor. For a fixed remote project, use a
+preconfigured wrapper script or `Host` block instead of interpolating a
+model-generated path into a shell command. See `docs/usage.md` for
+troubleshooting and cleanup expectations.
+
 ## 4. Verify the connection
 
 A successful registration does not prove that Neovim is connected. Check each

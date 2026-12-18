@@ -343,6 +343,94 @@ In multi-client HTTP mode, sessions may occasionally need to be recovered:
 | HTTP 401 Unauthorized on resume | Session expired or server restarted | Re-initialize MCP session; connections will need to be re-established |
 | `connect_tcp` rejects path | Unix socket path passed to `connect_tcp` | Use `connect` tool for Unix sockets, `connect_tcp` for TCP addresses only |
 
+## Remote Neovim over SSH
+
+Run `nvim-mcp` on the SSH host that owns the editor; the local MCP client talks
+only stdio to that remote process. The SSH host resolves all project paths,
+sockets and sandbox directories, so local paths are never sent to a remote
+server and a failed remote launch never falls back to a local instance.
+
+### Preconfigure a fixed SSH host and launch command
+
+Use an SSH alias in `~/.ssh/config` with host-key checking and non-interactive
+authentication, for example:
+
+```sshconfig
+Host nvim-remote
+    HostName devbox.example.internal
+    User alice
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    BatchMode yes
+    ConnectTimeout 10
+```
+
+Install the same `nvim-mcp` binary, Neovim plugin and bundled Skills on the
+remote host, then register a fixed command. Keep the command in the MCP
+client configuration; do not build remote paths from model output or shell
+interpolation.
+
+```bash
+# Codex
+codex mcp add nvim-remote -- ssh -T -o BatchMode=yes nvim-remote \
+  -- /home/alice/.local/bin/nvim-mcp --connect manual
+
+# Claude Code
+claude mcp add --transport stdio --scope local nvim-remote -- \
+  ssh -T -o BatchMode=yes nvim-remote -- \
+  /home/alice/.local/bin/nvim-mcp --connect manual
+```
+
+`--connect manual` is the safest remote default: after `initialize`, call
+`get_targets`, `list_instances` and `resolve_instance` to choose the remote
+instance by PID, remote working directory and buffer, then `connect` with the
+returned remote socket. Do not use a local socket or local `--listen` path on
+the remote server. When the remote project is fixed, a preconfigured wrapper
+script or `Host` block may run `cd` to that fixed directory and use
+`--connect auto`; never concatenate a model-generated project path into an
+SSH remote command.
+
+The remote Neovim plugin must be installed and `require("nvim-mcp").setup()`
+loaded. A remote target without the plugin reports `plugin_missing`; an older
+plugin reports `plugin_incompatible`. Resolve the remote installation instead
+of injecting Lua or retrying against a local editor.
+
+### Verify and troubleshoot the remote hop
+
+Run these from the local machine before registering the client:
+
+```bash
+# 1. Non-interactive authentication and clean stdout (no banner pollution)
+ssh -T -o BatchMode=yes nvim-remote -- true
+
+# 2. Remote binary and version
+ssh -T -o BatchMode=yes nvim-remote -- /home/alice/.local/bin/nvim-mcp --version
+
+# 3. Remote project and plugin socket
+ssh -T -o BatchMode=yes nvim-remote -- sh -c 'cd "$HOME/project" && ls -l /tmp/nvim-mcp.*.sock'
+```
+
+| Symptom | Meaning / action |
+| --- | --- |
+| `Host key verification failed` | Do not disable host checking. Verify the host fingerprint with the user, update `known_hosts`, then retry |
+| `Permission denied (publickey)` | Fix the SSH agent/key or `User`/`IdentityFile`; never put credentials in examples or MCP config |
+| SSH exits `127` / `not found` | Install the binary at the configured absolute path on the remote host; no local fallback is attempted |
+| Non-JSON text before the MCP frame | A login shell banner polluted stdout. Use a silent non-interactive shell or fixed command; the MCP handshake fails diagnostically and must not be worked around by redirecting to a local server |
+| `get_targets` returns several remote sockets | Compare remote PID, cwd and buffer with `inspect_instance`; ask the user if still ambiguous. Do not pick the first |
+| `debug_session` reports `plugin_missing` | Install/enable the nvim-mcp plugin on the remote Neovim; do not answer consent locally |
+| SSH disconnects during a wait | The remote server exits and remote lease cleanup releases its owned collectors; on reconnect, re-run target discovery and request a new capture authorization rather than reusing any old session or handle |
+
+### Remote live capture and replay
+
+All `debug_session` confirmation prompts appear on the remote Neovim UI; the
+local user does not see or approve them locally. Remote paths with spaces or
+non-ASCII characters are resolved on the remote host, and `debug_sandbox` /
+`debug_reproduce_issue` create and destroy their temporary files there, not
+on the local filesystem. Record the remote host alias, remote version and
+cleanup receipt in the report; never describe a loopback SSH test as proof of
+separate-host filesystem isolation.
+
 ## Diagnostics Workflows
 
 The `debug_*` tools (see [Tools Reference](tools.md#diagnostics)) cover three

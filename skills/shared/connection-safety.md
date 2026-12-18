@@ -132,6 +132,33 @@ and treat `pending` or `failed` cleanup as an unproven cleanup warning rather
 than success. Capture authorization does not grant arbitrary execution or
 input, and a UI capture scope does not grant `debug_ui` input permission.
 
+## Remote hosts over SSH
+
+When the server is launched over SSH, every path, socket, project root and
+sandbox directory is resolved on the remote host. Keep a preconfigured fixed
+SSH host alias and launch command; never insert a model-generated path,
+credential or shell pipeline into the remote command. Verify the host key with
+the user and keep `StrictHostKeyChecking=yes` (unknown keys fail); never
+disable host-key verification or store private credentials in examples.
+
+- Prefer `--connect manual` on the remote server, then inspect `get_targets`,
+  `list_instances`, `resolve_instance` and the selected instance's remote PID,
+  working directory and buffer before connecting. Do not pass a local socket
+  path to a remote server and do not fall back to a local instance when SSH,
+  the remote binary or the remote plugin is unavailable.
+- A non-JSON line before MCP frames (for example a login banner), unknown host
+  key, authentication failure, missing binary, ambiguous remote target or
+  missing/old plugin is a diagnosable stop condition. Report the distinct error
+  and ask for the remote installation or SSH configuration to be fixed.
+- Remote capture consent is shown on the remote Neovim UI. The local user
+  cannot approve it from the local machine; after an SSH disconnect or remote
+  reconnect, rediscover the target and obtain fresh consent. Do not reuse old
+  session or handle identifiers.
+- A remote sandbox or replay runs with remote paths and remote filesystem
+  boundaries. Report the remote host alias, remote version and cleanup receipt,
+  and never describe a local loopback or mock SSH run as proof of a different
+  host filesystem.
+
 ## Branch on server and host capabilities
 
 Check the actual tool schema and resource list before using a newer capability.

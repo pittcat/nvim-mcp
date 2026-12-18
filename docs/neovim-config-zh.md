@@ -343,3 +343,57 @@ claude mcp add -s local nvim -- nvim-mcp --connect auto
 这是最省心的默认方案。
 
   claude mcp add -s user nvim -- nvim-mcp --connect auto
+
+
+## 10. 通过 SSH 使用远端 Neovim
+
+让 `nvim-mcp` 在运行 Neovim 的远端主机上执行，本地 MCP 客户端只通过 SSH
+stdio 连接它。远端进程解析项目目录、socket 和 Sandbox 路径；本地路径不会
+被发送到远端，远端启动失败也不会回落到本机实例。
+
+### 固定 SSH Host 配置
+
+在 `~/.ssh/config` 中预先配置别名，并保留主机密钥校验与非交互认证：
+
+```sshconfig
+Host nvim-remote
+    HostName devbox.example.internal
+    User alice
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    BatchMode yes
+    ConnectTimeout 10
+```
+
+在远端安装相同版本的 `nvim-mcp`、Neovim 插件和随包 Skills 后，在 MCP 客户端
+中配置固定命令：
+
+```bash
+claude mcp add --transport stdio --scope local nvim-remote -- \
+  ssh -T -o BatchMode=yes nvim-remote -- \
+  /home/alice/.local/bin/nvim-mcp --connect manual
+```
+
+推荐远端使用 `--connect manual`，初始化后调用 `get_targets`、
+`list_instances`、`resolve_instance` 比较远端 PID、工作目录和缓冲区，再用
+`connect` 连接远端 socket。不要把模型生成的路径拼接进 SSH 命令；固定项目可
+使用预配置的远端包装脚本或 Host 块。
+
+### 远端排错
+
+```bash
+ssh -T -o BatchMode=yes nvim-remote -- true
+ssh -T -o BatchMode=yes nvim-remote -- /home/alice/.local/bin/nvim-mcp --version
+```
+
+- 主机密钥未知或认证失败：停止并修复 `known_hosts` 或密钥，不要关闭
+  `StrictHostKeyChecking`，不要把凭据写进示例。
+- 缺少二进制：SSH 返回非零并在 stderr 报告，不能改连本机。
+- stdout 出现登录 banner：MCP 握手会诊断失败；修复远端 shell 启动输出，不要
+  把协议帧混入其他文本。
+- 多个远端目标：比较远端 PID、cwd 和 buffer；仍不明确时询问用户。
+- 缺插件或旧插件：远端返回 `plugin_missing` / `plugin_incompatible`，安装
+  匹配插件后再申请授权。
+- 等待期间 SSH 断开：远端清理租约释放采集器；重连后重新选择目标并重新授权，
+  不复用旧 `session_id` 或 `handle_id`。
