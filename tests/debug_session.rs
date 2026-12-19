@@ -755,3 +755,191 @@ async fn local_commands_stop_and_revoke_the_active_capture()
     session.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn s06_collector_receipts_and_old_protocol_are_rejected_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let target = start_target(dir.path(), "receipts", true)?;
+    let mut session = McpSession::start().await?;
+    let conn = connect(&mut session, &target).await?;
+    set_decision(&mut session, &conn, "allow").await?;
+    let baseline = session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "format": "json",
+                "code": "return #vim.api.nvim_get_autocmds({ event = 'WinNew' })"
+            }),
+        )
+        .await?;
+    let baseline_autocmds = baseline["result"].clone();
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "vim.g.s06_orig_start = require('nvim-mcp.recorder').start; return true"
+            }),
+        )
+        .await?;
+
+    // Collector start throws.
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "require('nvim-mcp.recorder').start = function() error('s06-boost') end; return true"
+            }),
+        )
+        .await?;
+    let thrown = session
+        .call_raw(
+            "debug_session",
+            serde_json::json!({"action": "start", "connection_id": conn, "capture": ["events"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(thrown.contains("collector_install_failed"), "{thrown}");
+    assert!(
+        target_status(&mut session, &conn)
+            .await?
+            .contains("capture: none"),
+        "throw left a reservation"
+    );
+
+    // Collector start returns no receipt at all.
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "require('nvim-mcp.recorder').start = function() return nil end; return true"
+            }),
+        )
+        .await?;
+    let empty = session
+        .call_raw(
+            "debug_session",
+            serde_json::json!({"action": "start", "connection_id": conn, "capture": ["events"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(empty.contains("collector_invalid_receipt"), "{empty}");
+    assert!(
+        target_status(&mut session, &conn)
+            .await?
+            .contains("capture: none"),
+        "empty receipt left a reservation"
+    );
+
+    // Partial installation followed by a missing-field receipt must clean up
+    // the collectors that were already installed.
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "require('nvim-mcp.recorder').start = function(opts) local original = vim.g.s06_orig_start; local result = original(opts); return { started = true, handle_id = opts.handle_id, scopes = {} } end; return true"
+            }),
+        )
+        .await?;
+    let partial = session
+        .call_raw(
+            "debug_session",
+            serde_json::json!({"action": "start", "connection_id": conn, "capture": ["events"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(partial.contains("collector_invalid_receipt"), "{partial}");
+    assert!(
+        target_status(&mut session, &conn)
+            .await?
+            .contains("capture: none"),
+        "partial receipt left a reservation"
+    );
+    let after_partial = session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "format": "json",
+                "code": "return { autocmds = #vim.api.nvim_get_autocmds({ event = 'WinNew' }), recorder = require('nvim-mcp.recorder').snapshot('missing').state }"
+            }),
+        )
+        .await?;
+    let result = after_partial
+        .get("result")
+        .cloned()
+        .unwrap_or(after_partial);
+    assert_eq!(
+        result["autocmds"], baseline_autocmds,
+        "partial activation left event autocmds installed: {result}"
+    );
+    assert_eq!(result["recorder"], serde_json::json!("absent"), "{result}");
+
+    // Restoring the real collector allows a clean retry.
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "require('nvim-mcp.recorder').start = vim.g.s06_orig_start; return true"
+            }),
+        )
+        .await?;
+    let started = session
+        .call(
+            "debug_session",
+            serde_json::json!({"action": "start", "connection_id": conn, "capture": ["events", "errors"]}),
+        )
+        .await?;
+    assert_eq!(started["data"]["state"], serde_json::json!("recording"));
+    let session_id = started["data"]["session_id"].as_str().unwrap().to_string();
+    let stopped = session
+        .call(
+            "debug_session",
+            serde_json::json!({"action": "stop", "session_id": session_id}),
+        )
+        .await?;
+    assert_eq!(
+        stopped["data"]["cleanup"]["status"],
+        serde_json::json!("confirmed")
+    );
+    session
+        .call(
+            "debug_session",
+            serde_json::json!({"action": "clear", "session_id": session_id}),
+        )
+        .await?;
+
+    // An old protocol-2 plugin cannot guarantee filtered evidence and must be
+    // rejected before reserving or installing anything.
+    session
+        .call(
+            "exec_lua",
+            serde_json::json!({
+                "connection_id": conn,
+                "code": "local ui = require('nvim-mcp.ui'); vim.g.s06_orig_caps = ui.capture_capabilities; ui.capture_capabilities = function() local c = vim.g.s06_orig_caps(); c.protocol = 2; c.filtered_errors = nil; c.frame_evidence = nil; c.source_binding = nil; return c end; return true"
+            }),
+        )
+        .await?;
+    let old = session
+        .call_raw(
+            "debug_session",
+            serde_json::json!({"action": "start", "connection_id": conn, "capture": ["events"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(old.contains("plugin_incompatible"), "{old}");
+    assert!(
+        target_status(&mut session, &conn)
+            .await?
+            .contains("capture: none"),
+        "old protocol reserved a capture owner"
+    );
+    session.close().await;
+    Ok(())
+}

@@ -658,8 +658,12 @@ markers. Truncated responses never claim to be complete.
     `draft` confirmation object is supplied (`session_id`, `draft_hash`,
     `config_digest`, `confirm: true`), the server requires explicit
     confirmation, re-verifies the executing experiment's confirmed plan
-    digest, rejects evicted/mismatched steps (`draft_changed`) and refuses
-    drafts with gaps (`draft_gaps_blocked`) before running any step; legacy
+    digest, re-checks the owning capture session's read authorization at
+    validation and again at execution admission after all asynchronous
+    preparation (an expired read window, revoked or cleared session rejects
+    with `authorization_expired`/`session_closed`/`draft_invalidated`), rejects
+    evicted/mismatched steps (`draft_changed`) and refuses drafts with gaps
+    (`draft_gaps_blocked`) before running any step; legacy
     requests that omit `draft` keep the original validation and response
     shape. The response includes a `draft` verification block only when a
     draft was supplied; a run that times out still reports the failed step
@@ -682,7 +686,13 @@ markers. Truncated responses never claim to be complete.
     ambiguous targets are refused before any reservation. Denial, timeout,
     missing or older plugin (`plugin_incompatible`), unmatched confirmation
     fields and collector activation failure release the reservation and leave
-    no half-created session. Only implemented capabilities are published;
+    no half-created session. Capture protocol 3 (or an explicit
+    `filtered_errors` capability) is required before reservation. Activation
+    receipts must confirm the owner, installed collector handle and all
+    requested scopes; missing, thrown, partial or nil collector starts return
+    `collector_install_failed` or `collector_invalid_receipt` and roll back
+    owned listeners, and an absent target queue is reported as a coverage gap
+    instead of an empty timeline. Only implemented capabilities are published;
     unsupported scopes return `unsupported_capability`.
   - `stop` is idempotent, releases target collectors and the dedicated channel,
     and freezes the already collected copy for at most the remaining
@@ -709,7 +719,16 @@ markers. Truncated responses never claim to be complete.
     expiry, disconnect, MCP session destruction or a replaced connection
     generation immediately refuse reads and clear cached data. Local commands
     `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and `:NvimMcpDebugRevoke` show,
-    stop or revoke the active capture on the target. The authorization is not
+    stop or revoke the active capture on the target. A local stop after the MCP
+    client is gone starts an independent target retention timer and destroys
+    the temporary queue by the read deadline; a stopped or expired session keeps
+    its monitor alive until the read window ends, then clears events, frames,
+    stack hits and drafts without requiring another request. Default error
+    evidence keeps only error code/class, safe file/line positions and counts;
+    message bodies (search terms, commands, exception text) are redacted before
+    entering the target queue and are rejected or stripped again on the Rust
+    side. Nested sensitive keys are removed at every depth and variable reads
+    are limited per frame to authorized real files. The authorization is not
     a sandbox and does not change the target's Lua execution boundary; a
     session handle is private to the MCP session that created it. On a P0
     target/plugin this tool records visible events, errors, approved shortcut
@@ -727,13 +746,18 @@ markers. Truncated responses never claim to be complete.
     interactive pause remains P2 research. `draft`
     converts a bounded `from_seq`/`to_seq` range of a readable session into
     reviewable replay `steps`: selected allowlisted normal-mode key events
-    become `keys` steps, trusted `REGRESSION:` UI marker lines become a
-    conditional `screen_wait` plus candidate `screen_assert`, intervals never
-    become fixed sleeps, and error log text is never converted into commands.
-    The result includes `draft_hash`, `step_events` mapping steps to receive
+    become `keys` steps, trusted `REGRESSION:` UI marker lines from bounded
+    frames captured for that range become a conditional `screen_wait` plus
+    candidate `screen_assert`, intervals never become fixed sleeps, and error
+    log text is never converted into commands. `ui_evidence` lists the frame
+    ids and receive anchors used; later screens are never borrowed for earlier
+    ranges, and frame copies remain readable in the frozen copy after a normal
+    stop until the read deadline. The result includes `draft_hash` (covering
+    steps, evidence ids and gaps), `step_events` mapping steps to receive
     sequences/frame ids, `gaps`, `required_confirmations`, `auto_executable`
-    and `capture_config_digest`; missing, evicted, unresolved or non-replayable
-    evidence becomes an explicit gap that blocks automatic execution. Pass the
+    and `capture_config_digest`; missing, evicted, target-queue-overflow,
+    unresolved or non-replayable evidence becomes an explicit gap that blocks
+    automatic execution. Pass the
     returned steps and hash with the experiment's confirmed plan trust digest
     as `draft.config_digest` to `debug_reproduce_issue`
 
@@ -748,17 +772,23 @@ markers. Truncated responses never claim to be complete.
     hook state. The session must have been started with explicit `variables`
     files/roots and variable names; requesting an unauthorized or sensitive
     field fails with `unauthorized_variable` or `denied_variable`.
-  - Notes: path outside scope (`path_outside_scope`), missing file
-    (`source_missing`), line bound (`line_out_of_range`), blank/comment/
-    declaration lines (`non_executable_line`), file changes (`source_changed`)
-    and an existing/replaced hook (`hook_conflict`) are distinct errors. A hit
-    copies at most 16 frames, 3 value levels, 128 values, 32 KiB and 256-byte
-    strings without invoking metamethods, then execution continues
-    immediately. Each hit emits a timeline `hit` event with a `hit_id`; the
-    final allowed hit removes the breakpoint from the hook map. Only 16 hit
-    snapshots are retained; older ids return `hit_evicted`. Listing reports
-    source changes and removes those breakpoints rather than returning stale
-    data.
+  - Notes: path outside scope (`path_outside_scope`) is decided against
+    canonical real paths; symlinks escaping an approved root, same-prefix
+    sibling directories and unresolvable paths are rejected, while explicitly
+    authorized aliases resolve normally. Missing file (`source_missing`), line
+    bound (`line_out_of_range`), blank/comment/declaration lines
+    (`non_executable_line`), file changes (`source_changed`) and an
+    existing/replaced hook (`hook_conflict`) are distinct errors. A bound file
+    modified and reloaded marks the hit `source_changed`/`valid: false`,
+    removes the breakpoint and makes `debug_stack` refuse that hit even before
+    `list` runs. A hit copies at most 16 frames, 3 value levels, 128 values,
+    32 KiB and 256-byte strings without invoking metamethods, then execution
+    continues immediately; only authorized frames and variable names are read
+    and nested denied keys are stripped before copying. Each hit emits a
+    timeline `hit` event with a `hit_id`; the final allowed hit removes the
+    breakpoint from the hook map. Only 16 hit snapshots are retained; older
+    ids return `hit_evicted`. Listing reports source changes and removes those
+    breakpoints rather than returning stale data.
 
 - **`debug_stack`**: Read frozen frames, scopes or variable copies for a
   breakpoint hit
@@ -773,7 +803,13 @@ markers. Truncated responses never claim to be complete.
   - Notes: all reads are bound to the session, hit id, frame id and scope
     ref; a ref from another frame or hit fails with `invalid_ref`, an unknown
     frame fails with `invalid_frame`, and evicted/unknown hits fail with
-    `hit_evicted`/`invalid_hit`. Values are copies taken during the hit and
+    `hit_evicted`/`invalid_hit`. Frames outside the authorized real files keep
+    only safe location metadata and a `restricted_reason` with zero locals and
+    upvalues; nested fields matching the sensitive deny list are removed at
+    every depth before any copy or reference is created, and the server
+    re-applies frame and field filtering to the returned snapshot. A
+    modified-and-reloaded source returns `source_changed` and discards the
+    affected hit. Values are copies taken during the hit and
     never evaluate expressions or invoke `__index`, `__pairs`, `__tostring` or
     other metamethods. Reduce this interface to a reviewable fix in a copied
     sandbox; this tool does not pause or evaluate code in the working

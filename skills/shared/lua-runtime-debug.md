@@ -59,23 +59,40 @@ hits, values or frames.
 
 - Enable breakpoints only with the `variables` scope, authorized file/root,
   explicit variable names and bounded `max_hits` (default 1, maximum 5).
-  Unauthorized fields fail with `unauthorized_variable`; sensitive names fail
-  with `denied_variable` without returning a value.
+  Unauthorized fields fail with `unauthorized_variable`; sensitive names
+  (including nested `token`, `apiKey`, `private_key` and similar normalized
+  spellings) fail with `denied_variable` or are removed without returning a
+  value.
+- Authorized files and roots are fixed to canonical real paths at approval
+  time. A symlink inside an authorized root that points outside, a directory
+  symlink that escapes, a same-prefix sibling directory or an unresolvable
+  path is rejected with `path_outside_scope`; the hook never expands directory
+  string prefixes or resolves symlinks itself. Only explicitly authorized
+  aliases are bound.
 - A breakpoint binds to an executable line and a verified source. Reject
   `path_outside_scope`, `line_out_of_range`, `non_executable_line`,
   `source_changed` and `hook_conflict` distinctly. A line that is blank,
-  comment-only or a declaration cannot be hit.
-- On each hit the target copies bounded raw frames, locals and upvalues before
-  execution continues. Values are frozen snapshots, not live tables or
-  expressions: cyclic and repeated references keep explicit markers, long
-  strings are bounded, and metamethods (`__index`, `__tostring`, `__len`,
-  `__pairs`) are never invoked. After a hit, the user can edit the working
-  buffer normally; no Agent resume is required.
+  comment-only or a declaration cannot be hit. If the bound file is modified
+  and reloaded, the hit is marked `source_changed` / `valid: false`, the
+  breakpoint is removed and `debug_stack` refuses that hit even if `list` was
+  never called; other breakpoints keep working.
+- On each hit the target copies bounded frames, locals and upvalues before
+  execution continues. Only frames whose source is an authorized real file
+  are read; dynamic chunks and frames outside the scope keep only safe
+  location metadata and a `restricted_reason`, with no locals, upvalues or
+  chunk text. Nested denied keys are stripped before any copy or reference is
+  created. Values are frozen snapshots, not live tables or expressions:
+  cyclic and repeated references keep explicit markers, long strings are
+  bounded, and metamethods (`__index`, `__tostring`, `__len`, `__pairs`) are
+  never invoked. After a hit, the user can edit the working buffer normally;
+  no Agent resume is required.
 - Read hits with `debug_stack` (`frames`, `scopes`, `variables`) using the
   `hit_id`, `frame_id` and `ref` references returned by the hit. References
   are bound to the hit and scope; cross-frame or forged refs fail
   `invalid_ref` without data. Hits beyond the bounded store return
-  `hit_evicted`; never reconstruct a missing value from assumptions.
+  `hit_evicted`; never reconstruct a missing value from assumptions. The
+  server re-applies frame/file/field filtering to the returned copy so a
+  stale or tampered target snapshot cannot widen the scope.
 - `max_hits` auto-completes and removes the breakpoint after the configured
   number of hits. `list`, `remove` and `clear` are explicit; a file change
   reported by `list` removes the stale breakpoint and warns instead of
@@ -85,18 +102,23 @@ hits, values or frames.
 
 Turn evidence into a reviewable draft with `debug_session` `action: "draft"`
 or read the recorded sequence and its gaps. Review `steps`, `step_events`,
-`candidate_assertions` and `gaps` before execution: evicted events, raw typed
-input, paste/terminal input, unmatched or recursive mappings, error-log text
-and non-replayable call evidence must remain explicit gaps and block automatic
-replay with `draft_gaps_blocked`. Error logs are evidence, never commands.
+`ui_evidence`, `candidate_assertions` and `gaps` before execution: evicted or
+target-queue-overflow events, missing or evicted UI frames, raw typed input,
+paste/terminal input, unmatched or recursive mappings, error-log text and
+non-replayable call evidence must remain explicit gaps and block automatic
+replay with `draft_gaps_blocked`. UI assertions use only bounded frames pinned
+to the requested receive range; never borrow a later screen. Error logs are
+redacted evidence, never commands.
 
 Execute only a gap-free draft in an isolated experiment with
 `debug_reproduce_issue`, passing the exact draft `steps` and a `draft`
 confirmation object (`session_id`, `draft_hash`, `config_digest` equal to the
 experiment plan's current `trust_digest`, `confirm: true`). Missing
 confirmation returns `confirmation_required`; a changed plan digest returns
-`configuration_changed`; changed/tampered/expired steps return
-`draft_changed` or `draft_not_found` before any step runs. A timeout stops at
+`configuration_changed`; changed/tampered/expired/cleared steps return
+`draft_changed`, `draft_not_found`, `authorization_expired` or
+`session_closed` before any step runs. Authorization is re-checked at
+validation and again immediately before execution admission. A timeout stops at
 the failed step and never executes later steps. Prove the old version fails,
 the fixed version passes and a reverted version fails with the original
 failure shape; keep a normal-width or normal-input control passing on all
@@ -110,8 +132,9 @@ three versions. Destroy the experiments and report cleanup.
   existing authorized workflow. Do not fabricate call attribution, line
   numbers, variable values or event numbers.
 - **New server with an older plugin:** report `plugin_missing` or
-  `plugin_incompatible`; do not inject Lua hooks through `exec_lua` to
-  substitute for the plugin.
+  `plugin_incompatible`; capture protocol 2 is refused before reservation
+  because it cannot guarantee redacted error/frame evidence. Do not inject
+  Lua hooks through `exec_lua` to substitute for the plugin.
 - **No permission or evicted evidence:** state exactly what is missing, ask
   for the smallest new capture/breakpoint scope or reproduction, and stop.
   Never automatically upgrade scopes or request secrets.

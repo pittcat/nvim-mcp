@@ -772,28 +772,39 @@ async fn c04_error_evidence_is_incremental_and_marks_coverage_limits()
         .collect();
     let joined = messages.join("\n");
     assert!(
-        !joined.contains("before-start-marker"),
-        "pre-start error was reported as new: {messages:?}"
-    );
-    let repeat_count = messages
-        .iter()
-        .filter(|line| line.contains("repeated-marker"))
-        .count();
-    assert_eq!(repeat_count, 2, "repeated error count: {messages:?}");
-    assert!(
-        messages
+        !errors
             .iter()
-            .any(|line| line.contains("async-boom-marker"))
-            || errors.iter().any(|entry| {
-                entry["stack"]
-                    .as_str()
-                    .is_some_and(|stack| stack.contains("async-boom-marker"))
-            }),
+            .any(|entry| entry["error_code"] == json!("E124")),
+        "pre-start error was reported as new: {errors:?}"
+    );
+    let repeat_count = errors
+        .iter()
+        .filter(|entry| entry["error_code"] == json!("E123"))
+        .count();
+    assert_eq!(repeat_count, 2, "repeated error count: {errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|entry| entry["error_code"].is_null() && entry["error_class"].as_str().is_some()),
         "async error missing: {errors:?}"
     );
+    assert_eq!(
+        errors.len(),
+        3,
+        "unexpected extra error entries: {errors:?}"
+    );
     assert!(
-        !joined.contains("hidden-caught-marker"),
-        "caught silent exception must not appear as visible error: {messages:?}"
+        errors
+            .iter()
+            .all(|entry| entry["message_redacted"] == json!(true)),
+        "error messages must be redacted: {errors:?}"
+    );
+    assert!(
+        !joined.contains("before-start-marker")
+            && !joined.contains("repeated-marker")
+            && !joined.contains("async-boom-marker")
+            && !joined.contains("hidden-caught-marker"),
+        "raw error text leaked into messages: {messages:?}"
     );
     assert!(
         snapshot["summary"]["coverage"]["caught_exceptions"]
@@ -910,12 +921,167 @@ async fn c05_collector_faults_and_message_clear_report_gaps_without_breaking_use
     );
     let errors = read_entries(&read, "error");
     assert!(
-        errors.iter().any(|entry| entry["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("after-clear-marker")),
+        errors
+            .iter()
+            .any(|entry| entry["error_code"] == json!("E125")),
         "post-clear error missing: {errors:?}"
     );
+    assert!(
+        !errors
+            .iter()
+            .any(|entry| entry["error_code"] == json!("E126")
+                && entry["receive_seq"].as_u64()
+                    > errors
+                        .iter()
+                        .find(|entry| entry["error_code"] == json!("E125"))
+                        .and_then(|entry| entry["receive_seq"].as_u64())),
+        "pre-clear error reappeared after clear: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|entry| entry["message_redacted"] == json!(true)
+                && !entry["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("clear-marker")),
+        "raw clear markers leaked: {errors:?}"
+    );
     session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn c06_error_secrets_never_reach_queues_responses_or_logs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let target = start_target(dir.path(), "error-privacy")?;
+    let secret = "SEARCH-CANARY-7Q9X";
+    let secret_file = dir.path().join("error-secret.txt");
+    std::fs::write(&secret_file, secret)?;
+    let log_file = dir.path().join("server.log");
+    let log_text = log_file.display().to_string();
+    let mut session = McpSession::start_with_options(
+        &[
+            "--connect",
+            "manual",
+            "--log-file",
+            &log_text,
+            "--log-level",
+            "debug",
+        ],
+        &[],
+        None,
+    )
+    .await?;
+    let conn = connect(&mut session, &target).await?;
+    set_allow(&mut session, &conn).await?;
+    let (session_id, handle_id) =
+        start_capture(&mut session, &conn, &["events", "errors"], None).await?;
+
+    // Read the synthetic secret from the target file so the logged MCP request
+    // itself never carries the canary.
+    let setup = exec_lua(
+        &mut session,
+        &conn,
+        &format!(
+            "vim.g.err_secret = table.concat(vim.fn.readfile('{}'), '\\n'); return vim.g.err_secret == ''",
+            lua_quote(&secret_file.display().to_string())
+        ),
+    )
+    .await?;
+    assert_eq!(setup, json!(false));
+    let generated = exec_lua(
+        &mut session,
+        &conn,
+        &format!(
+            r#"
+            local s = vim.g.err_secret
+            vim.api.nvim_input('/' .. s .. '<CR>')
+            vim.wait(120, function() return false end, 10)
+            vim.api.nvim_input(':NoSuchCommand ' .. s .. '<CR>')
+            vim.wait(120, function() return false end, 10)
+            vim.schedule(function() error('ASYNC-' .. s) end)
+            vim.wait(200, function() return false end, 10)
+            return require('nvim-mcp.recorder').snapshot('{handle_id}')
+            "#
+        ),
+    )
+    .await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&generated)?, secret),
+        "target queue leaked error text: {generated}"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let snapshot = snapshot(&mut session, &conn, &handle_id).await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&snapshot)?, secret),
+        "late target queue leaked error text: {snapshot}"
+    );
+    let read = read_all(&mut session, &session_id).await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&read)?, secret),
+        "read response leaked error text: {read}"
+    );
+    let errors = read_entries(&read, "error");
+    assert!(!errors.is_empty(), "no error evidence captured: {read}");
+    assert!(
+        errors
+            .iter()
+            .any(|entry| entry["error_code"] == json!("E486")),
+        "failed search error code missing: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|entry| entry["message_redacted"] == json!(true)),
+        "error entries must be redacted: {errors:?}"
+    );
+    let wait = session
+        .call(
+            "debug_session",
+            json!({
+                "action": "wait",
+                "session_id": session_id,
+                "after": 0,
+                "until": ["error"],
+                "timeout_ms": 100
+            }),
+        )
+        .await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&wait)?, secret),
+        "wait response leaked error text: {wait}"
+    );
+    let status = session
+        .call(
+            "debug_session",
+            json!({"action": "status", "session_id": session_id}),
+        )
+        .await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&status)?, secret),
+        "status response leaked error text: {status}"
+    );
+    let draft = session
+        .call(
+            "debug_session",
+            json!({"action": "draft", "session_id": session_id}),
+        )
+        .await?;
+    assert!(
+        !contains_secret(&serde_json::to_string(&draft)?, secret),
+        "draft response leaked error text: {draft}"
+    );
+    assert_eq!(draft["data"]["auto_executable"], json!(false));
+    session.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if let Ok(log) = std::fs::read_to_string(&log_file) {
+        assert!(
+            !contains_secret(&log, secret),
+            "server log leaked error text"
+        );
+    }
     Ok(())
 }

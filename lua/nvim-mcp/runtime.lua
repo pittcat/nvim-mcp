@@ -110,48 +110,94 @@ local function add_path(st, path, as_root)
     return normalized, real
 end
 
+local function add_scoped_path(st, path, as_root, exact, roots)
+    if type(path) ~= "string" or path == "" then
+        return
+    end
+    local normalized = normalize_abs(path, st.cwd)
+    if not normalized then
+        return
+    end
+    if as_root then
+        roots[#roots + 1] = normalized
+    else
+        exact[normalized] = true
+    end
+    if vim.uv and vim.uv.fs_realpath then
+        local ok, resolved = pcall(vim.uv.fs_realpath, normalized)
+        if ok and type(resolved) == "string" and resolved ~= "" then
+            local real_norm = normalize_abs(resolved, st.cwd)
+            if real_norm and real_norm ~= normalized then
+                if as_root then
+                    roots[#roots + 1] = real_norm
+                else
+                    exact[real_norm] = true
+                end
+            end
+        end
+    end
+end
+
+local function filter_lists(target, keys_file, keys_root)
+    local files = {}
+    local roots = {}
+    if type(target) ~= "table" then
+        return files, roots
+    end
+    for _, key in ipairs(keys_file) do
+        if type(target[key]) == "table" then
+            files = target[key]
+            break
+        end
+    end
+    for _, key in ipairs(keys_root) do
+        if type(target[key]) == "table" then
+            roots = target[key]
+            break
+        end
+    end
+    if #files == 0 and #roots == 0 then
+        for _, value in ipairs(target) do
+            if type(value) == "string" then
+                files[#files + 1] = value
+            end
+        end
+    end
+    return files, roots
+end
+
 local function compile_filters(filters, cwd)
     local st = {
         cwd = cwd,
         exact = {},
         roots = {},
+        var_exact = {},
+        var_roots = {},
         path_cache = {},
     }
     local call_filters = filters
     if type(filters) == "table" and type(filters.calls) == "table" then
         call_filters = filters.calls
-    elseif type(filters) == "table" and type(filters.calls) == "table" then
-        call_filters = filters.calls
     end
-    local files = {}
-    local roots = {}
-    if type(call_filters) == "table" then
-        if type(call_filters.files) == "table" then
-            files = call_filters.files
-        elseif type(call_filters.include) == "table" then
-            files = call_filters.include
-        end
-        if type(call_filters.roots) == "table" then
-            roots = call_filters.roots
-        elseif type(call_filters.include_roots) == "table" then
-            roots = call_filters.include_roots
-        end
-    end
-    if #files == 0 and #roots == 0 then
-        -- Accept a bare array from `filters.calls = { "a.lua", "b.lua" }`.
-        if type(call_filters) == "table" then
-            for _, value in ipairs(call_filters) do
-                if type(value) == "string" then
-                    files[#files + 1] = value
-                end
-            end
-        end
-    end
+    local files, roots = filter_lists(call_filters, { "files", "include" }, { "roots", "include_roots" })
     for _, file in ipairs(files) do
-        add_path(st, file, false)
+        add_scoped_path(st, file, false, st.exact, st.roots)
     end
     for _, root in ipairs(roots) do
-        add_path(st, root, true)
+        add_scoped_path(st, root, true, st.exact, st.roots)
+    end
+    if type(filters) == "table" and type(filters.variables) == "table" then
+        local var_files, var_roots = filter_lists(
+            filters.variables,
+            { "files", "include" },
+            { "roots", "include_roots" }
+        )
+        for _, file in ipairs(var_files) do
+            add_scoped_path(st, file, false, st.var_exact, st.var_roots)
+        end
+        for _, root in ipairs(var_roots) do
+            add_scoped_path(st, root, true, st.var_exact, st.var_roots)
+        end
     end
     local exact_count = 0
     for _ in pairs(st.exact) do
@@ -169,11 +215,32 @@ local DENIED_NAME_PARTS = {
     "passwd",
     "secret",
     "token",
-    "api_key",
     "apikey",
     "credential",
-    "private_key",
+    "privatekey",
 }
+
+local function normalize_field_name(name)
+    if type(name) ~= "string" then
+        return ""
+    end
+    return (name:lower():gsub("[^%w]", ""))
+end
+
+local function variable_path_allowed(st, path)
+    if not path then
+        return false
+    end
+    if st.var_exact[path] then
+        return true
+    end
+    for _, root in ipairs(st.var_roots) do
+        if path == root or path:sub(1, #root + 1) == root .. "/" then
+            return true
+        end
+    end
+    return false
+end
 
 local function parse_variable_names(filters)
     local names = {}
@@ -195,9 +262,9 @@ local function parse_variable_names(filters)
 end
 
 local function is_denied_name(name)
-    local lower = type(name) == "string" and name:lower() or ""
+    local normalized = normalize_field_name(name)
     for _, part in ipairs(DENIED_NAME_PARTS) do
-        if lower:find(part, 1, true) then
+        if normalized:find(part, 1, true) then
             return true
         end
     end
@@ -271,6 +338,7 @@ local function safe_value(st, ctx, value, depth, path)
         end
         local entries = {}
         local entry_count = 0
+        local redacted_fields = 0
         local truncated = false
         local reason = nil
         local key = nil
@@ -280,31 +348,35 @@ local function safe_value(st, ctx, value, depth, path)
                 break
             end
             key = next_key
-            if entry_count >= st.max_table_entries then
-                truncated = true
-                reason = "entry_limit"
-                break
-            end
-            if ctx.count + 2 > st.max_values then
-                ctx.value_limit = true
-                truncated = true
-                reason = "value_limit"
-                break
-            end
-            if ctx.bytes >= st.max_bytes then
-                ctx.byte_limit = true
-                truncated = true
-                reason = "byte_limit"
-                break
-            end
-            local key_tree = safe_value(st, ctx, next_key, depth + 1, path .. ".k" .. tostring(entry_count))
-            local value_tree = safe_value(st, ctx, next_value, depth + 1, path .. ".v" .. tostring(entry_count))
-            entry_count = entry_count + 1
-            entries[#entries + 1] = { key = key_tree, value = value_tree }
-            if ctx.byte_limit or ctx.value_limit then
-                truncated = true
-                reason = reason or (ctx.byte_limit and "byte_limit" or "value_limit")
-                break
+            if not (type(next_key) == "string" and is_denied_name(next_key)) then
+                if entry_count >= st.max_table_entries then
+                    truncated = true
+                    reason = "entry_limit"
+                    break
+                end
+                if ctx.count + 2 > st.max_values then
+                    ctx.value_limit = true
+                    truncated = true
+                    reason = "value_limit"
+                    break
+                end
+                if ctx.bytes >= st.max_bytes then
+                    ctx.byte_limit = true
+                    truncated = true
+                    reason = "byte_limit"
+                    break
+                end
+                local key_tree = safe_value(st, ctx, next_key, depth + 1, path .. ".k" .. tostring(entry_count))
+                local value_tree = safe_value(st, ctx, next_value, depth + 1, path .. ".v" .. tostring(entry_count))
+                entry_count = entry_count + 1
+                entries[#entries + 1] = { key = key_tree, value = value_tree }
+                if ctx.byte_limit or ctx.value_limit then
+                    truncated = true
+                    reason = reason or (ctx.byte_limit and "byte_limit" or "value_limit")
+                    break
+                end
+            else
+                redacted_fields = redacted_fields + 1
             end
         end
         ctx.active[value] = nil
@@ -312,15 +384,20 @@ local function safe_value(st, ctx, value, depth, path)
             kind = "table",
             entries = entries,
             entry_count = entry_count,
+            redacted_fields = redacted_fields,
             truncated = truncated,
             reason = reason,
         }
     elseif kind == "function" then
         local info = debug.getinfo(value, "S")
         ctx.bytes = ctx.bytes + 24
+        local function_source = info and info.source or nil
+        if type(function_source) ~= "string" or function_source:sub(1, 1) ~= "@" then
+            function_source = "<chunk>"
+        end
         return {
             kind = "function",
-            source = info and info.source or nil,
+            source = function_source,
             linedefined = info and info.linedefined or -1,
             what = info and info.what or "Lua",
         }
@@ -391,10 +468,20 @@ local function process_line(st, line)
         if not frame_info then
             break
         end
+        local frame_source = frame_info.source or "?"
+        local frame_path, frame_dynamic = source_path(st, frame_source)
+        local frame_allowed = frame_path ~= nil
+            and (bp.aliases[frame_path] == true or variable_path_allowed(st, frame_path))
+        local restricted_reason = nil
+        if frame_path == nil then
+            restricted_reason = frame_dynamic and "dynamic_or_unknown_source" or "source_unresolved"
+        elseif not frame_allowed then
+            restricted_reason = "frame_outside_authorized_scope"
+        end
         local locals = {}
         local upvalues = {}
         local local_index = 1
-        while true do
+        while frame_allowed do
             local lname, lval = debug.getlocal(frame_level, local_index)
             if lname == nil then
                 break
@@ -417,7 +504,7 @@ local function process_line(st, line)
                 break
             end
         end
-        if frame_info.func then
+        if frame_allowed and frame_info.func then
             local upvalue_index = 1
             while true do
                 local uname, uval = debug.getupvalue(frame_info.func, upvalue_index)
@@ -443,17 +530,18 @@ local function process_line(st, line)
                 end
             end
         end
-        local frame_path = source_path(st, frame_info.source or "?")
+        local safe_source = frame_path and ("@" .. frame_path) or (frame_info.what == "C" and "=[C]" or "<chunk>")
         frames[#frames + 1] = {
             frame_id = hit_id .. ":frame:" .. tostring(frame_index),
             index = frame_index,
             name = frame_info.name or "unknown",
             namewhat = frame_info.namewhat or "",
             what = frame_info.what or "Lua",
-            source = frame_info.source or "?",
+            source = safe_source,
             file = frame_path or vim.NIL,
             linedefined = frame_info.linedefined or -1,
             currentline = frame_info.currentline and frame_info.currentline > 0 and frame_info.currentline or line,
+            restricted_reason = restricted_reason,
             scopes = {
                 locals = {
                     name = "locals",
@@ -946,6 +1034,8 @@ function M.start(handle_id, opts)
         cwd = cwd,
         exact = filters.exact,
         roots = filters.roots,
+        var_exact = filters.var_exact,
+        var_roots = filters.var_roots,
         exact_count = filters.exact_count,
         root_count = filters.root_count,
         path_cache = filters.path_cache,
@@ -1097,16 +1187,21 @@ function M.breakpoint_set(handle_id, opts)
         return { error = { code = "invalid_params", message = "file path is required" } }
     end
     local max_hits = math.max(1, math.min(5, tonumber(opts.max_hits) or 1))
-    local aliases = { [path] = true }
-    if vim.uv and vim.uv.fs_realpath then
-        local ok, resolved = pcall(vim.uv.fs_realpath, path)
-        if ok and type(resolved) == "string" and resolved ~= "" then
-            local real = normalize_abs(resolved, st.cwd)
-            if real then
-                aliases[real] = true
+    -- Aliases are precomputed and authorized by the server against the real
+    -- approved paths. The hook never expands directory prefixes or resolves
+    -- symlinks itself.
+    local aliases = {}
+    if type(opts.aliases) == "table" then
+        for _, alias in ipairs(opts.aliases) do
+            if type(alias) == "string" and alias ~= "" then
+                local normalized = normalize_abs(alias, st.cwd)
+                if normalized then
+                    aliases[normalized] = true
+                end
             end
         end
     end
+    aliases[path] = true
     -- Ensure the hook observes line events and flushes JIT traces once if the
     -- earlier mode did not include line hooks.
     if not st.mask:find("l", 1, true) then

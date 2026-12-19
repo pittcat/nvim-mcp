@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 
 use crate::server::core::NeovimMcpServer;
 
-use super::breakpoint::{authorized_variable_names, denied_variable_name};
+use std::path::Path;
+use std::sync::Arc;
+
+use super::breakpoint::{authorized_variable_names, denied_variable_name, file_authorized};
 use super::recording::{CaptureScope, RecordingSession, denied, session_by_id};
 use super::{envelope, tool_result};
 
@@ -62,6 +65,149 @@ fn parse_cursor(cursor: Option<&str>) -> Result<usize, McpError> {
     }
 }
 
+fn frame_file_authorized(session: &Arc<RecordingSession>, file: &str) -> bool {
+    let path = Path::new(file);
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    file_authorized(session, path, &canonical)
+}
+
+fn sanitize_value(value: &mut Value) {
+    let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "table" => {
+            let mut redacted = value
+                .get("redacted_fields")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let entry_count = {
+                let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) else {
+                    return;
+                };
+                entries.retain_mut(|entry| {
+                    let denied = entry
+                        .get("key")
+                        .and_then(|key| key.get("kind"))
+                        .and_then(Value::as_str)
+                        == Some("string")
+                        && entry
+                            .get("key")
+                            .and_then(|key| key.get("value"))
+                            .and_then(Value::as_str)
+                            .is_some_and(denied_variable_name);
+                    if denied {
+                        redacted += 1;
+                        return false;
+                    }
+                    if let Some(value) = entry.get_mut("value") {
+                        sanitize_value(value);
+                    }
+                    if let Some(key) = entry.get_mut("key") {
+                        sanitize_value(key);
+                    }
+                    true
+                });
+                entries.len()
+            };
+            if let Some(map) = value.as_object_mut() {
+                map.insert("entry_count".to_string(), json!(entry_count));
+                if redacted > 0 {
+                    map.insert("redacted_fields".to_string(), json!(redacted));
+                }
+            }
+        }
+        "function" => {
+            let source = value
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !source.starts_with('@')
+                && !source.starts_with("=[")
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("source".to_string(), json!("<chunk>"));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_hit(hit: &mut Value, session: &Arc<RecordingSession>) {
+    let allowed_names = authorized_variable_names(session);
+    let frame_count = {
+        let Some(frames) = hit.get_mut("frames").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for frame in frames.iter_mut() {
+            let file = frame
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let authorized = file
+                .as_deref()
+                .is_some_and(|file| frame_file_authorized(session, file));
+            if let Some(map) = frame.as_object_mut() {
+                let source = map
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !source.starts_with('@') && source != "=[C]" {
+                    map.insert("source".to_string(), json!("<chunk>"));
+                }
+                if !authorized && !map.contains_key("restricted_reason") {
+                    let reason = if file.is_none() {
+                        "dynamic_or_unknown_source"
+                    } else {
+                        "frame_outside_authorized_scope"
+                    };
+                    map.insert("restricted_reason".to_string(), json!(reason));
+                }
+            }
+            let Some(scopes) = frame.get_mut("scopes").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for scope in scopes.values_mut() {
+                let Some(items) = scope.get_mut("items").and_then(Value::as_array_mut) else {
+                    if let Some(map) = scope.as_object_mut() {
+                        map.insert("count".to_string(), json!(0));
+                    }
+                    continue;
+                };
+                if !authorized {
+                    items.clear();
+                } else {
+                    items.retain_mut(|item| {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        if name.is_empty()
+                            || denied_variable_name(name)
+                            || !allowed_names.iter().any(|allowed| allowed == name)
+                        {
+                            return false;
+                        }
+                        if let Some(value) = item.get_mut("value") {
+                            sanitize_value(value);
+                        }
+                        true
+                    });
+                }
+                let count = items.len();
+                if let Some(map) = scope.as_object_mut() {
+                    map.insert("count".to_string(), json!(count));
+                }
+            }
+        }
+        frames.len()
+    };
+    if let Some(map) = hit.as_object_mut() {
+        map.insert("frame_count".to_string(), json!(frame_count));
+    }
+}
+
 fn frame_summary(frame: &Value, hit_id: &str) -> Value {
     let scopes = frame.get("scopes").and_then(Value::as_object);
     let scope_refs: Vec<Value> = scopes
@@ -89,6 +235,7 @@ fn frame_summary(frame: &Value, hit_id: &str) -> Value {
         "file": frame.get("file"),
         "linedefined": frame.get("linedefined"),
         "line": frame.get("currentline"),
+        "restricted_reason": frame.get("restricted_reason"),
         "scopes": scope_refs,
     })
 }
@@ -107,7 +254,8 @@ pub async fn handle_debug_stack(
     }
     super::recording::prepare_stack_read(server, &session).await?;
     let offset = parse_cursor(request.cursor.as_deref())?;
-    let hit = session.fetch_hit(&request.hit_id).await?;
+    let mut hit = session.fetch_hit(&request.hit_id).await?;
+    sanitize_hit(&mut hit, &session);
     let frames = hit
         .get("frames")
         .and_then(Value::as_array)

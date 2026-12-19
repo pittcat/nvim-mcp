@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use crate::neovim::ui::UiRuntime;
 use crate::server::core::{NeovimMcpServer, SharedNeovimClient, identity_scope_for};
 
-use super::breakpoint::BreakpointStore;
+use super::breakpoint::{BreakpointStore, stored_source_changed};
 use super::live::{
     DedicatedClient, LiveDenied, existing_ui_size, identity_matches_original, plugin_call,
     plugin_call_shared, probe_identity_dedicated, resolve_target,
@@ -215,6 +215,10 @@ struct RecordingInner {
     timeline: Timeline,
     next_source_seq: u64,
     target_dropped: Value,
+    target_losses: Vec<Value>,
+    last_target_dropped_total: u64,
+    ui_frames: BTreeMap<String, Value>,
+    ui_frame_counter: u64,
     gaps: Vec<Value>,
     coverage: Option<Value>,
     queue: Option<Value>,
@@ -224,6 +228,24 @@ impl RecordingInner {
     fn clear_data(&mut self) {
         self.timeline.clear();
         self.gaps.clear();
+        self.target_losses.clear();
+        self.ui_frames.clear();
+        self.last_target_dropped_total = 0;
+    }
+
+    fn expire_read_window(&mut self, now: Instant) -> bool {
+        if self.state == CaptureState::Frozen
+            && self.read_deadline.is_some_and(|deadline| now >= deadline)
+        {
+            self.state = CaptureState::Closed;
+            self.reason = Some("read deadline reached".to_string());
+            self.cleared = true;
+            self.clear_data();
+            self.read_deadline = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn summary(&self) -> Value {
@@ -288,6 +310,65 @@ impl RecordingSession {
             .stack_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Drop every retained evidence cache on close/expiry. Only minimal closed
+    /// session metadata may survive for status and idempotent cleanup receipts.
+    pub(crate) fn clear_retained_caches(&self) {
+        *self
+            .stack_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.drafts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let runtime = self
+            .ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.cancel_waits();
+            runtime.close();
+        }
+    }
+
+    pub(crate) fn mark_hit_source_changed(&self, hit_id: &str) {
+        let mut store = self
+            .breakpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store.source_changed_hits.len() >= 256
+            && let Some(first) = store.source_changed_hits.iter().next().cloned()
+        {
+            store.source_changed_hits.remove(&first);
+        }
+        store.source_changed_hits.insert(hit_id.to_string());
+    }
+
+    pub(crate) fn hit_source_changed(&self, hit_id: &str) -> bool {
+        self.breakpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source_changed_hits
+            .contains(hit_id)
+    }
+
+    pub(crate) fn breakpoint_source_changed(&self, breakpoint_id: &str) -> bool {
+        let mut store = self
+            .breakpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stored) = store.entries.get(breakpoint_id) else {
+            return false;
+        };
+        if stored_source_changed(stored) {
+            store.entries.remove(breakpoint_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn source_baseline_check(&self, file: &std::path::Path) -> Option<bool> {
@@ -393,6 +474,72 @@ impl RecordingSession {
 }
 
 impl RecordingSession {
+    /// Copy the latest complete UI frame into a bounded, deduplicated snapshot
+    /// tied to a receive-sequence anchor. Later screen changes never mutate an
+    /// already stored copy.
+    fn capture_ui_frame(&self, inner: &mut RecordingInner, anchor: u64) -> Option<String> {
+        if !self.scopes.contains(&CaptureScope::Ui)
+            || inner.state == CaptureState::Closed
+            || inner.cleared
+        {
+            return None;
+        }
+        let runtime = self
+            .ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let frame = runtime.latest().ok()?;
+        let frame_id = frame.frame_id.clone();
+        let frame_seq = frame.seq;
+        for (id, stored) in &inner.ui_frames {
+            if stored.get("frame_id").and_then(Value::as_str) == Some(frame_id.as_str())
+                && stored.get("seq").and_then(Value::as_u64) == Some(frame_seq)
+            {
+                return Some(id.clone());
+            }
+        }
+        let mut lines = Vec::new();
+        let mut bytes = 0usize;
+        let mut lines_truncated = false;
+        for line in frame.lines.iter().take(200) {
+            let text: String = line.chars().take(512).collect();
+            bytes += text.len() + 8;
+            if bytes > 32 * 1024 {
+                lines_truncated = true;
+                break;
+            }
+            lines.push(Value::String(text));
+        }
+        if frame.lines.len() > lines.len() {
+            lines_truncated = true;
+        }
+        inner.ui_frame_counter += 1;
+        let id = format!("ui-{:06}", inner.ui_frame_counter);
+        let value = json!({
+            "ui_frame_id": id,
+            "frame_id": frame_id,
+            "seq": frame_seq,
+            "captured_after_receive_seq": anchor,
+            "width": frame.width,
+            "height": frame.height,
+            "mode": frame.mode,
+            "cursor": { "row": frame.cursor.row, "col": frame.cursor.col },
+            "lines": lines,
+            "lines_truncated": lines_truncated,
+            "source": "dedicated_capture_ui",
+            "trusted": true,
+        });
+        inner.ui_frames.insert(id.clone(), value);
+        while inner.ui_frames.len() > 32 {
+            let Some(first) = inner.ui_frames.keys().next().cloned() else {
+                break;
+            };
+            inner.ui_frames.remove(&first);
+        }
+        Some(id)
+    }
+
     fn describe_ui(&self, inner: &RecordingInner) -> Value {
         if !self.scopes.contains(&CaptureScope::Ui)
             || inner.state == CaptureState::Closed
@@ -472,13 +619,53 @@ impl RecordingSession {
             )
             .await;
             return match result {
-                Ok(value) => value.get("hit").cloned().ok_or_else(|| {
-                    denied(
-                        "invalid_hit",
-                        "the target did not return a frozen hit snapshot",
-                        json!({ "session_id": self.id, "hit_id": hit_id }),
-                    )
-                }),
+                Ok(value) => {
+                    let hit = value.get("hit").cloned().ok_or_else(|| {
+                        denied(
+                            "invalid_hit",
+                            "the target did not return a frozen hit snapshot",
+                            json!({ "session_id": self.id, "hit_id": hit_id }),
+                        )
+                    })?;
+                    let breakpoint_id = hit
+                        .get("breakpoint_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if self.hit_source_changed(hit_id) {
+                        return Err(denied(
+                            "source_changed",
+                            "the breakpoint source changed after binding; this hit snapshot was discarded",
+                            json!({
+                                "session_id": self.id,
+                                "hit_id": hit_id,
+                                "source_changed": true,
+                            }),
+                        ));
+                    }
+                    if let Some(breakpoint_id) = breakpoint_id
+                        && self.breakpoint_source_changed(&breakpoint_id)
+                    {
+                        self.clear_stack_cache();
+                        let _ = plugin_call(
+                            &self.dedicated,
+                            "capture_breakpoint_remove",
+                            vec![json!(self.handle_id), json!(breakpoint_id)],
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                        return Err(denied(
+                            "source_changed",
+                            "the breakpoint source changed after binding; this hit snapshot was discarded",
+                            json!({
+                                "session_id": self.id,
+                                "hit_id": hit_id,
+                                "breakpoint_id": breakpoint_id,
+                                "source_changed": true,
+                            }),
+                        ));
+                    }
+                    Ok(hit)
+                }
                 Err(error) => Err(denied(
                     error.code,
                     error.message,
@@ -504,6 +691,36 @@ impl RecordingSession {
             ));
         };
         if let Some(hit) = dump.get("hits").and_then(|hits| hits.get(hit_id)).cloned() {
+            if self.hit_source_changed(hit_id) {
+                return Err(denied(
+                    "source_changed",
+                    "the breakpoint source changed after binding; this frozen hit was discarded",
+                    json!({
+                        "session_id": self.id,
+                        "hit_id": hit_id,
+                        "source_changed": true,
+                    }),
+                ));
+            }
+            let breakpoint_id = hit
+                .get("breakpoint_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(breakpoint_id) = breakpoint_id
+                && self.breakpoint_source_changed(&breakpoint_id)
+            {
+                self.clear_stack_cache();
+                return Err(denied(
+                    "source_changed",
+                    "the breakpoint source changed after binding; this frozen hit was discarded",
+                    json!({
+                        "session_id": self.id,
+                        "hit_id": hit_id,
+                        "breakpoint_id": breakpoint_id,
+                        "source_changed": true,
+                    }),
+                ));
+            }
             return Ok(hit);
         }
         if dump
@@ -545,7 +762,33 @@ async fn freeze_stack_snapshots(session: &RecordingSession) {
         Duration::from_millis(800),
     )
     .await;
-    if let Ok(value) = result {
+    if let Ok(mut value) = result {
+        let mut changed = Vec::new();
+        if let Some(hits) = value.get_mut("hits").and_then(Value::as_object_mut) {
+            let ids: Vec<String> = hits.keys().cloned().collect();
+            for id in ids {
+                let breakpoint_id = hits
+                    .get(&id)
+                    .and_then(|hit| hit.get("breakpoint_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(breakpoint_id) = breakpoint_id
+                    && session.breakpoint_source_changed(&breakpoint_id)
+                {
+                    hits.remove(&id);
+                    changed.push(breakpoint_id);
+                }
+            }
+        }
+        for breakpoint_id in changed {
+            let _ = plugin_call(
+                &session.dedicated,
+                "capture_breakpoint_remove",
+                vec![json!(session.handle_id), json!(breakpoint_id)],
+                Duration::from_millis(500),
+            )
+            .await;
+        }
         *session
             .stack_store
             .lock()
@@ -979,6 +1222,22 @@ async fn start_session(
             json!({ "connection_id": resolved.connection_id }),
         ));
     }
+    let filter_guarantee = capabilities
+        .get("protocol")
+        .and_then(Value::as_u64)
+        .is_some_and(|protocol| protocol >= 3)
+        || capabilities.get("filtered_errors").and_then(Value::as_bool) == Some(true);
+    if !filter_guarantee {
+        let _ = dedicated.disconnect().await;
+        return Err(denied(
+            "plugin_incompatible",
+            "the target nvim-mcp plugin is too old to guarantee filtered error and frame evidence; update lua/nvim-mcp on the target before starting a capture",
+            json!({
+                "connection_id": resolved.connection_id,
+                "target_protocol": capabilities.get("protocol").cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
     for scope in &scopes {
         if !capability_enabled(&capabilities, *scope) {
             let _ = dedicated.disconnect().await;
@@ -1028,6 +1287,7 @@ async fn start_session(
             "scopes": scope_names,
             "filters": req.filters,
             "expires_at_ms": expires_at_ms,
+            "read_grace_ms": READ_GRACE_MS,
         })],
         Duration::from_secs(2),
     )
@@ -1329,7 +1589,7 @@ async fn start_session(
     }
 
     // Activate installed collectors. Any partial installation is rolled back.
-    match plugin_call(
+    let activation = match plugin_call(
         &dedicated,
         "capture_activate",
         vec![json!(handle_id)],
@@ -1337,7 +1597,7 @@ async fn start_session(
     )
     .await
     {
-        Ok(_) => {}
+        Ok(value) => value,
         Err(error) => {
             let _ = plugin_call(
                 &dedicated,
@@ -1357,6 +1617,105 @@ async fn start_session(
                 json!({ "connection_id": resolved.connection_id, "requested_scopes": scope_names }),
             ));
         }
+    };
+    let mut receipt_problems: Vec<String> = Vec::new();
+    if activation.get("active").and_then(Value::as_bool) != Some(true) {
+        receipt_problems.push("activation did not confirm active ownership".to_string());
+    }
+    let owner = activation.get("owner");
+    if owner
+        .and_then(|owner| owner.get("handle_id"))
+        .and_then(Value::as_str)
+        != Some(handle_id.as_str())
+    {
+        receipt_problems.push("owner handle did not match the reservation".to_string());
+    }
+    if owner
+        .and_then(|owner| owner.get("state"))
+        .and_then(Value::as_str)
+        != Some("active")
+    {
+        receipt_problems.push("target owner was not active after activation".to_string());
+    }
+    let collector = activation.get("collector");
+    if collector
+        .and_then(|collector| collector.get("started"))
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        receipt_problems.push("collector receipt did not confirm installation".to_string());
+    }
+    if collector
+        .and_then(|collector| collector.get("handle_id"))
+        .and_then(Value::as_str)
+        != Some(handle_id.as_str())
+    {
+        receipt_problems.push("collector receipt handle did not match".to_string());
+    }
+    let has_all_scopes = if let Some(returned) = collector
+        .and_then(|collector| collector.get("scopes"))
+        .and_then(Value::as_array)
+    {
+        let mut returned_names: Vec<String> = returned
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        returned_names.sort();
+        returned_names.dedup();
+        let mut requested = scope_names.clone();
+        requested.sort();
+        requested.dedup();
+        returned_names == requested
+    } else {
+        false
+    };
+    if !has_all_scopes {
+        receipt_problems.push("collector receipt scopes did not match the request".to_string());
+    }
+    if receipt_problems.is_empty() {
+        match plugin_call(
+            &dedicated,
+            "capture_pull",
+            vec![json!(handle_id), json!(0), json!(1), json!(false)],
+            Duration::from_millis(800),
+        )
+        .await
+        {
+            Ok(value) if value.get("state").and_then(Value::as_str) == Some("absent") => {
+                receipt_problems
+                    .push("target capture queue was absent after activation".to_string());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                receipt_problems.push(format!(
+                    "target capture queue could not be verified: {}",
+                    error.message
+                ));
+            }
+        }
+    }
+    if !receipt_problems.is_empty() {
+        let detail = receipt_problems.join("; ");
+        let _ = plugin_call(
+            &dedicated,
+            "revoke",
+            vec![json!(handle_id), json!(detail)],
+            Duration::from_millis(500),
+        )
+        .await;
+        cleanup_reservation(format!("collector receipt rejected: {detail}")).await;
+        return Err(denied(
+            "collector_invalid_receipt",
+            format!(
+                "capture activation did not confirm the requested collectors; the reservation was released: {detail}"
+            ),
+            json!({
+                "connection_id": resolved.connection_id,
+                "requested_scopes": scope_names,
+                "problems": receipt_problems,
+            }),
+        ));
     }
 
     // When UI observation is granted, attach a dedicated UI channel that
@@ -1477,6 +1836,10 @@ async fn start_session(
             timeline: Timeline::new(),
             next_source_seq: 0,
             target_dropped: json!({ "total": 0, "by_type": {} }),
+            target_losses: Vec::new(),
+            last_target_dropped_total: 0,
+            ui_frames: BTreeMap::new(),
+            ui_frame_counter: 0,
             gaps: Vec::new(),
             coverage: None,
             queue: None,
@@ -1622,6 +1985,106 @@ async fn pull_target_shared(
     Ok(())
 }
 
+fn sanitize_error_entry(entry: &mut Value) {
+    let Some(object) = entry.as_object() else {
+        *entry = json!({
+            "type": "error",
+            "source": "messages",
+            "message": "error details withheld (message text redacted)",
+            "message_redacted": true,
+        });
+        return;
+    };
+    let error_code = object
+        .get("error_code")
+        .and_then(Value::as_str)
+        .filter(|code| {
+            code.len() <= 16
+                && code.starts_with('E')
+                && code[1..].chars().all(|digit| digit.is_ascii_digit())
+        })
+        .map(str::to_string);
+    let error_class = object
+        .get("error_class")
+        .and_then(Value::as_str)
+        .filter(|class| {
+            class.len() <= 64
+                && class
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        })
+        .map(str::to_string);
+    let file = object
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|path| !path.contains('\n') && !path.contains('\r'))
+        .map(|path| path.chars().take(256).collect::<String>());
+    let line = object.get("line").and_then(Value::as_u64);
+    let source_seq = object.get("source_seq").cloned();
+    let source_clock_ms = object.get("source_clock_ms").cloned();
+    let stack_locations: Vec<Value> = object
+        .get("stack_locations")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let file = item
+                        .get("file")
+                        .and_then(Value::as_str)?
+                        .chars()
+                        .take(256)
+                        .collect::<String>();
+                    let line = item.get("line").and_then(Value::as_u64)?;
+                    Some(json!({ "file": file, "line": line }))
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let message = match &error_code {
+        Some(code) => format!("{code}: error details withheld (message text redacted)"),
+        None => "error details withheld (message text redacted)".to_string(),
+    };
+    let mut clean = json!({
+        "type": "error",
+        "source": "messages",
+        "message": message,
+        "message_redacted": true,
+    });
+    if let Some(map) = clean.as_object_mut() {
+        if let Some(code) = error_code {
+            map.insert("error_code".to_string(), json!(code));
+        }
+        if let Some(class) = error_class {
+            map.insert("error_class".to_string(), json!(class));
+        }
+        if let Some(file) = file {
+            map.insert("file".to_string(), json!(file));
+        }
+        if let Some(line) = line {
+            map.insert("line".to_string(), json!(line));
+        }
+        if let Some(source_seq) = source_seq {
+            map.insert("source_seq".to_string(), source_seq);
+        }
+        if let Some(source_clock_ms) = source_clock_ms {
+            map.insert("source_clock_ms".to_string(), source_clock_ms);
+        }
+        if !stack_locations.is_empty() {
+            map.insert("stack_locations".to_string(), Value::Array(stack_locations));
+        }
+        if object
+            .get("stack_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            map.insert("stack_truncated".to_string(), json!(true));
+        }
+    }
+    *entry = clean;
+}
+
 async fn apply_pull_result(
     session: &RecordingSession,
     inner: &mut RecordingInner,
@@ -1638,8 +2101,11 @@ async fn apply_pull_result(
             ));
         }
     };
+    let entries_anchor = inner.timeline.next_seq();
+    let frame_id = session.capture_ui_frame(inner, entries_anchor);
     let mut added = 0usize;
     let mut applied_upto = 0u64;
+    let mut changed_breakpoints: Vec<String> = Vec::new();
     if let Some(entries) = value.get("entries").and_then(Value::as_array) {
         for entry in entries {
             let mut entry = entry.clone();
@@ -1650,9 +2116,66 @@ async fn apply_pull_result(
                     inner.next_source_seq = source_seq;
                 }
             }
+            let entry_type = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if entry_type.starts_with("call_")
+                && entry
+                    .get("source_identity")
+                    .and_then(|identity| identity.get("included"))
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                continue;
+            }
+            if entry_type == "error" {
+                sanitize_error_entry(&mut entry);
+            }
+            if entry_type == "hit" {
+                let breakpoint_id = entry
+                    .get("breakpoint_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(breakpoint_id) = breakpoint_id
+                    && session.breakpoint_source_changed(&breakpoint_id)
+                {
+                    if let Some(hit_id) = entry.get("hit_id").and_then(Value::as_str) {
+                        session.mark_hit_source_changed(hit_id);
+                    }
+                    if let Some(map) = entry.as_object_mut() {
+                        map.insert("source_changed".to_string(), json!(true));
+                        map.insert("valid".to_string(), json!(false));
+                        let mut reasons = map
+                            .get("reasons")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        reasons.push(json!("source_changed"));
+                        map.insert("reasons".to_string(), Value::Array(reasons));
+                    }
+                    changed_breakpoints.push(breakpoint_id);
+                }
+            }
+            if let Some(frame_id) = &frame_id
+                && let Some(map) = entry.as_object_mut()
+                && !map.contains_key("ui_frame_id")
+            {
+                map.insert("ui_frame_id".to_string(), json!(frame_id));
+            }
             inner.timeline.push(entry);
             added += 1;
         }
+    }
+    for breakpoint_id in changed_breakpoints {
+        let _ = plugin_call(
+            &session.dedicated,
+            "capture_breakpoint_remove",
+            vec![json!(session.handle_id), json!(breakpoint_id)],
+            Duration::from_millis(500),
+        )
+        .await;
     }
     if let Some(next_seq) = value.get("next_seq").and_then(Value::as_u64)
         && next_seq > inner.next_source_seq
@@ -1660,6 +2183,35 @@ async fn apply_pull_result(
         inner.next_source_seq = next_seq;
     }
     if let Some(dropped) = value.get("dropped") {
+        let new_total = dropped.get("total").and_then(Value::as_u64).unwrap_or(0);
+        if new_total > inner.last_target_dropped_total {
+            let delta = new_total - inner.last_target_dropped_total;
+            let loss = json!({
+                "kind": "target_queue_overflow",
+                "channel": "capture_queue",
+                "reason": "target_queue_overflow",
+                "dropped": delta,
+                "dropped_total": new_total,
+                "source_from_seq": dropped.get("from_seq").cloned().unwrap_or(Value::Null),
+                "source_to_seq": dropped.get("to_seq").cloned().unwrap_or(Value::Null),
+                "after_receive_seq": entries_anchor,
+            });
+            if inner.target_losses.len() >= 32 {
+                inner.target_losses.remove(0);
+            }
+            inner.target_losses.push(loss.clone());
+            let loss_gap_count = inner
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.get("reason").and_then(Value::as_str) == Some("target_queue_overflow")
+                })
+                .count();
+            if loss_gap_count < 8 {
+                inner.gaps.push(loss);
+            }
+        }
+        inner.last_target_dropped_total = new_total;
         inner.target_dropped = dropped.clone();
     }
     if let Some(gaps) = value.get("gaps") {
@@ -1670,6 +2222,26 @@ async fn apply_pull_result(
     }
     if let Some(queue) = value.get("queue") {
         inner.queue = Some(queue.clone());
+    }
+    if value.get("state").and_then(Value::as_str) == Some("absent")
+        && inner.state == CaptureState::Recording
+        && !inner.release_attempted
+    {
+        let gap = json!({
+            "channel": "capture_pull",
+            "reason": "queue_missing",
+            "detail": "target capture queue disappeared while the session was recording",
+        });
+        if inner.gaps.len() < 128 {
+            inner.gaps.push(gap.clone());
+        }
+        inner.timeline.push(json!({
+            "type": "coverage_gap",
+            "channel": "capture_pull",
+            "reason": "queue_missing",
+            "detail": "target capture queue disappeared while the session was recording",
+        }));
+        added += 1;
     }
     if added > 0 {
         session.notify();
@@ -1822,6 +2394,7 @@ async fn refresh_session(
         inner.reason = Some(reason.clone());
         inner.cleared = true;
         inner.clear_data();
+        session.clear_retained_caches();
         if !inner.release_attempted {
             inner.release_attempted = true;
             inner.cleanup = Some(release_target(session, &reason).await);
@@ -2017,12 +2590,8 @@ async fn refresh_session(
         }
         CaptureState::Frozen => {
             check_frozen_revocation(server, session, inner).await?;
-            if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
-                inner.state = CaptureState::Closed;
-                inner.reason = Some("read deadline reached".to_string());
-                inner.cleared = true;
-                inner.clear_data();
-                inner.read_deadline = None;
+            if inner.expire_read_window(now) {
+                session.clear_retained_caches();
             }
             Ok(())
         }
@@ -2041,6 +2610,7 @@ async fn monitor_loop(server: NeovimMcpServer, weak: Weak<RecordingSession>) {
         let terminal = monitor_tick(&server, &session, &mut inner, tick).await;
         drop(inner);
         if terminal {
+            session.clear_retained_caches();
             break;
         }
         tick = tick.wrapping_add(1);
@@ -2158,7 +2728,7 @@ async fn monitor_tick(
                                 inner.cleanup =
                                     Some(release_target(session, "capture stopped locally").await);
                             }
-                            return true;
+                            return false;
                         }
                         if state == "absent" || state == "released" {
                             session.mark_invalidated(
@@ -2248,7 +2818,7 @@ async fn monitor_tick(
                                         release_target(session, "capture heartbeat ended").await,
                                     );
                                 }
-                                return true;
+                                return false;
                             }
                             session.mark_invalidated(
                                 format!("capture heartbeat lost ownership: {state}"),
@@ -2303,7 +2873,7 @@ async fn monitor_tick(
                     inner.release_attempted = true;
                     inner.cleanup = Some(release_target(session, "capture deadline reached").await);
                 }
-                return true;
+                return false;
             }
             false
         }
@@ -2314,13 +2884,8 @@ async fn monitor_tick(
                     return true;
                 }
             }
-            if inner.read_deadline.is_some_and(|deadline| now >= deadline) {
-                inner.state = CaptureState::Closed;
-                inner.reason = Some("read deadline reached".to_string());
-                inner.cleared = true;
-                inner.clear_data();
-                inner.read_deadline = None;
-                session.clear_stack_cache();
+            if inner.expire_read_window(now) {
+                session.clear_retained_caches();
                 return true;
             }
             false
@@ -2512,12 +3077,7 @@ async fn clear_session(
     let cleanup = inner.cleanup.clone();
     let state = inner.state.as_str();
     drop(inner);
-    session.clear_stack_cache();
-    session
-        .drafts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    session.clear_retained_caches();
     tool_result(envelope(
         json!({
             "session_id": session.id,
@@ -2613,13 +3173,21 @@ async fn mark_session(
     } else {
         label
     };
-    let stored = inner.timeline.push(json!({
+    let expected_seq = inner.timeline.next_seq() + 1;
+    let marker_frame = session.capture_ui_frame(&mut inner, expected_seq);
+    let mut marker = json!({
         "type": "marker",
         "origin": "agent",
         "source": "server",
         "label": label,
         "source_clock_ms": wall_clock_ms(),
-    }));
+    });
+    if let Some(frame_id) = marker_frame
+        && let Some(map) = marker.as_object_mut()
+    {
+        map.insert("ui_frame_id".to_string(), json!(frame_id));
+    }
+    let stored = inner.timeline.push(marker);
     let cursor = stored
         .get("receive_seq")
         .and_then(Value::as_u64)
@@ -2767,10 +3335,9 @@ async fn draft_session(
             json!({ "session_id": session.id, "from_seq": from_seq, "to_seq": to_seq }),
         ));
     }
-    let (events, ui, extra_gaps, target) = {
+    let (events, ui_frames, extra_gaps, target) = {
         let inner = session.inner.lock().await;
         let events = inner.timeline.entries().to_vec();
-        let ui = session.describe_ui(&inner);
         let summary = inner.summary();
         let mut extra_gaps = Vec::new();
         let evicted_total = summary["evicted"]["total"].as_u64().unwrap_or(0);
@@ -2796,20 +3363,115 @@ async fn draft_session(
                 "from_seq": from_seq,
             }));
         }
+        // Target-side overflow positions are expressed against the receive
+        // anchor observed when Rust detected the loss. They block a draft only
+        // when the requested range overlaps that position.
+        for loss in &inner.target_losses {
+            let anchor = loss
+                .get("after_receive_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let overlaps = from_seq <= anchor && req.to_seq.is_none_or(|end| end > anchor);
+            if overlaps {
+                let mut gap = loss.clone();
+                if let Some(map) = gap.as_object_mut() {
+                    map.insert("kind".to_string(), json!("target_queue_overflow"));
+                    map.insert(
+                        "reason".to_string(),
+                        json!("target-side queue dropped events at this receive position; the requested replay range is incomplete"),
+                    );
+                }
+                extra_gaps.push(gap);
+            }
+        }
+        let mut selected_ids: Vec<String> = Vec::new();
+        let mut selected_frames: Vec<Value> = Vec::new();
+        let mut referenced_missing = false;
+        let mut range_has_events = false;
+        for entry in &events {
+            let seq = entry
+                .get("receive_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if seq < from_seq || req.to_seq.is_some_and(|end| seq > end) {
+                continue;
+            }
+            range_has_events = true;
+            if let Some(frame_id) = entry.get("ui_frame_id").and_then(Value::as_str) {
+                if selected_ids.iter().any(|id| id == frame_id) {
+                    continue;
+                }
+                if let Some(frame) = inner.ui_frames.get(frame_id) {
+                    selected_ids.push(frame_id.to_string());
+                    selected_frames.push(frame.clone());
+                } else {
+                    referenced_missing = true;
+                }
+            }
+        }
+        // UI-only evidence without events uses frames anchored at a concrete
+        // receive sequence. A frame observed after an explicit range end is
+        // never borrowed for that range.
+        for (frame_id, frame) in &inner.ui_frames {
+            if selected_ids.iter().any(|id| id == frame_id) {
+                continue;
+            }
+            let anchor = frame
+                .get("captured_after_receive_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let in_range = match req.to_seq {
+                Some(end) => anchor >= from_seq && anchor < end,
+                None => anchor >= from_seq,
+            };
+            if in_range {
+                selected_ids.push(frame_id.clone());
+                selected_frames.push(frame.clone());
+            }
+        }
+        selected_frames.sort_by_key(|frame| {
+            (
+                frame
+                    .get("captured_after_receive_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                frame
+                    .get("ui_frame_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        });
+        selected_frames.truncate(8);
+        if referenced_missing {
+            extra_gaps.push(json!({
+                "kind": "ui_frame_evicted",
+                "reason": "a UI frame referenced by a selected event was evicted or is unavailable",
+            }));
+        }
+        if session.scopes.contains(&CaptureScope::Ui)
+            && selected_frames.is_empty()
+            && range_has_events
+        {
+            extra_gaps.push(json!({
+                "kind": "ui_frame_missing",
+                "reason": "no trusted complete UI frame was captured within the requested range",
+            }));
+        }
         let target = json!({
             "connection_id": session.connection.connection_id,
             "generation": session.connection.generation,
             "address": session.target,
             "identity": session.identity,
         });
-        (events, ui, extra_gaps, target)
+        (events, selected_frames, extra_gaps, target)
     };
     let built = build_replay_draft(
         &session.id,
         &target,
         session.filters.as_ref(),
         &events,
-        (!ui.is_null()).then_some(&ui),
+        &ui_frames,
         (from_seq, req.to_seq),
         extra_gaps,
     );
@@ -2850,6 +3512,7 @@ async fn draft_session(
             "required_confirmations": stored.required_confirmations,
             "auto_executable": stored.auto_executable,
             "candidate_assertions": built.candidate_assertions,
+            "ui_evidence": built.ui_evidence,
             "capture_config_digest": built.capture_config_digest,
             "from_seq": stored.from_seq,
             "to_seq": stored.to_seq,
@@ -2952,4 +3615,68 @@ async fn read_session(
         warnings,
         Some(page_info),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_read_deadline_clears_all_cached_evidence_without_requests() {
+        let mut inner = RecordingInner {
+            state: CaptureState::Frozen,
+            read_deadline: Some(Instant::now() - Duration::from_millis(1)),
+            cleanup: None,
+            reason: Some("stopped".to_string()),
+            cleared: false,
+            release_attempted: true,
+            timeline: Timeline::new(),
+            next_source_seq: 7,
+            target_dropped: json!({"total": 3, "by_type": {"marker": 3}}),
+            target_losses: vec![json!({"kind": "target_queue_overflow"})],
+            last_target_dropped_total: 3,
+            ui_frames: BTreeMap::from([(
+                "ui-000001".to_string(),
+                json!({"ui_frame_id": "ui-000001", "lines": ["REGRESSION:x"]}),
+            )]),
+            ui_frame_counter: 1,
+            gaps: vec![json!({"channel": "capture_queue", "reason": "target_queue_overflow"})],
+            coverage: None,
+            queue: None,
+        };
+        inner.timeline.push(json!({"type": "marker", "label": "x"}));
+        assert!(!inner.ui_frames.is_empty());
+        assert!(inner.expire_read_window(Instant::now()));
+        assert_eq!(inner.state, CaptureState::Closed);
+        assert!(inner.cleared);
+        assert!(inner.timeline.entries().is_empty());
+        assert!(inner.gaps.is_empty());
+        assert!(inner.target_losses.is_empty());
+        assert!(inner.ui_frames.is_empty());
+        assert!(inner.read_deadline.is_none());
+        assert_eq!(inner.reason.as_deref(), Some("read deadline reached"));
+
+        let mut alive = RecordingInner {
+            state: CaptureState::Frozen,
+            read_deadline: Some(Instant::now() + Duration::from_secs(60)),
+            cleanup: None,
+            reason: None,
+            cleared: false,
+            release_attempted: true,
+            timeline: Timeline::new(),
+            next_source_seq: 0,
+            target_dropped: json!({"total": 0}),
+            target_losses: Vec::new(),
+            last_target_dropped_total: 0,
+            ui_frames: BTreeMap::new(),
+            ui_frame_counter: 0,
+            gaps: Vec::new(),
+            coverage: None,
+            queue: None,
+        };
+        alive.timeline.push(json!({"type": "marker"}));
+        assert!(!alive.expire_read_window(Instant::now()));
+        assert_eq!(alive.state, CaptureState::Frozen);
+        assert_eq!(alive.timeline.entries().len(), 1);
+    }
 }

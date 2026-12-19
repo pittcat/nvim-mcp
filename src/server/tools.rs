@@ -1455,6 +1455,16 @@ mod tests {
             "invalid_ref",
             "jit.flush",
             "plugin_incompatible",
+            "collector_install_failed",
+            "collector_invalid_receipt",
+            "target_queue_overflow",
+            "ui_evidence",
+            "authorization_expired",
+            "session_closed",
+            "draft_not_found",
+            "draft_invalidated",
+            "path_outside_scope",
+            "restricted_reason",
         ]
         .into_iter()
         .collect();

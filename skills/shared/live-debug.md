@@ -2,7 +2,7 @@
 
 Use `debug_session` for a fault that already happened or flashes past before
 static probes, `debug_trace` or `debug_snapshot` can answer. It records a
-bounded copy of filtered events, error messages, approved normal-mode shortcut
+bounded copy of filtered events, redacted error metadata, approved normal-mode shortcut
 actions and, when explicitly granted, UI frames from one working Neovim
 instance. It does not pause the editor, replace a sandbox, execute arbitrary
 code or add a callback attribution mechanism.
@@ -17,6 +17,11 @@ code or add a callback attribution mechanism.
 2. Check the advertised `debug_session` schema and target `capabilities`. A
    scope listed as unsupported (`calls`, `variables`, or a missing P1
    capability) must not be requested or promised as an available workflow.
+   Capture requires capture protocol 3 (or explicit filtered-error capability);
+   an older protocol-2 plugin is rejected with `plugin_incompatible` before a
+   reservation, so ask the user to update `lua/nvim-mcp` on the target instead
+   of downgrading the filtering boundary. The original standalone `debug_ui`
+   grant remains a separate tool and does not replace capture consent.
 3. Choose the smallest scopes that answer the question:
    - `events` and `errors` are the default for "it flashed and disappeared";
    - `keys` records only allowlisted normal-mode shortcut action identifiers,
@@ -59,7 +64,9 @@ Refusals are distinct and leave no half-created owner: denial/cancel reports
 timeout; missing/old plugin reports `plugin_missing` or
 `plugin_incompatible`; ambiguous targets fail before reservation; unsupported
 scope reports `unsupported_capability`; a failed collector reports
-`collector_install_failed` and rolls back. Stop after a refusal. Ask for an
+`collector_install_failed` or `collector_invalid_receipt` (missing, partial,
+nil or thrown collector start) and rolls back owned listeners. Stop after a
+refusal. Ask for an
 explicit new authorization only when the user requests a retry; never switch
 to `exec_lua`, `debug_ui` input or another tool as a silent substitute.
 
@@ -89,8 +96,15 @@ cross-channel ordering is by receive sequence, not proof of causation. Use
 filter and query upper bound; appending events does not move an earlier page.
 If a cursor would skip evicted data, the response is `evicted` with the
 available range, so restart from that range and report the loss. A gap entry
-(`coverage_gap`, collector error, message reset or truncation) is evidence of
-missing coverage, not silence. Never present a truncated summary as complete.
+(`coverage_gap`, collector error, message reset, target queue overflow or
+truncation) is evidence of missing coverage, not silence. Error evidence keeps
+only the error code/class, safe file/line locations and counts; the original
+message body (search terms, command text, exception text) is redacted before
+it enters the target queue and is never available in reads, waits, status,
+drafts or logs. A target queue overflow is recorded as a
+`target_queue_overflow` gap with a receive-sequence anchor; do not compare its
+target source sequence directly with Rust receive sequences. Never present a
+truncated summary as complete.
 
 ```json
 {
@@ -101,8 +115,13 @@ missing coverage, not silence. Never present a truncated summary as complete.
 ```
 
 UI scope publishes the latest complete frame through `status` while the
-session is active; capture the frame identity, dimensions, mode, cursor and
-lines before stopping if screen evidence matters. For repeated UI assertions
+session is active. During capture the server also keeps bounded copies of
+trusted complete frames tied to receive-sequence anchors and event ids; a
+draft over an explicit `from_seq`/`to_seq` range uses only frames captured for
+that range (never a later screen), and the frozen copies remain readable
+during the authorized read window after a normal stop. Capture the frame
+identity, dimensions, mode, cursor and lines before clearing if screen
+evidence matters. For repeated UI assertions
 or any input, use an isolated `debug_sandbox` experiment or an explicitly
 approved `debug_ui` grant instead. A transient window's WinNew/WinClosed
 events carry its window id; the absence of a callback in those records means
@@ -184,12 +203,18 @@ guessed line.
 
 `variables` enables `debug_breakpoint` line hits that copy bounded raw
 locals/upvalues and immediately continue execution; the working editor is
-never paused. Read frozen frames with `debug_stack` by `hit_id`, `frame_id`
-and `ref`; references are bound to the hit and cross-frame or unauthorized
-requests fail without data. Variable names use an explicit allowlist and
-sensitive names are denied; no expression evaluation or metamethod invocation
-is performed. `max_hits` auto-completes the breakpoint, stale sources are
-removed with `source_changed`, and old hits return `hit_evicted`. On older
+never paused. Authorized files and roots are resolved to canonical real paths:
+a symlink inside a root that points outside, a directory link that escapes,
+or an unresolvable path is rejected with `path_outside_scope`. Reads are
+limited per frame to authorized files and names; frames outside the approved
+scope expose only safe location metadata and no locals or upvalues. Nested
+sensitive field names are removed at every depth. Read frozen frames with
+`debug_stack` by `hit_id`, `frame_id` and `ref`; references are bound to the
+hit and cross-frame or unauthorized requests fail without data. No expression
+evaluation or metamethod invocation is performed. `max_hits` auto-completes
+the breakpoint, stale sources are removed with `source_changed` (including
+when the file is modified and reloaded before any `list` call), and old hits
+return `hit_evicted`. On older
 server/plugin pairs report the missing capability and use static probes,
 `debug_trace` or `debug_snapshot`; do not fabricate attribution or inject
 hooks through `exec_lua`. For the complete runtime contract see
@@ -206,20 +231,27 @@ UI-frame source and receive sequence, `candidate_assertions` names assertions
 derived from captured trusted fixture markers, and `gaps` lists anything that
 cannot be converted safely.
 
-Any gap — evicted or out-of-range records, insert/command/terminal/paste input,
-synthetic keys, unmatched or recursive shortcut mappings, untrusted error-log
-text, or non-replayable call evidence — must be shown to the user and makes
+Any gap — evicted or out-of-range records, target-queue overflow, missing or
+evicted UI frames, insert/command/terminal/paste input, synthetic keys,
+unmatched or recursive shortcut mappings, untrusted error-log text, or
+non-replayable call evidence — must be shown to the user and makes
 `auto_executable` false. Error-log text is never executed as a command or
 script. A draft with gaps is refused by `debug_reproduce_issue` with
-`draft_gaps_blocked` before any step runs.
+`draft_gaps_blocked` before any step runs. Drafts record `ui_evidence` and bind
+`step_events`, assertions and `draft_hash` to the selected receive range.
 
 To execute a gap-free draft in an isolated experiment created with
 `debug_sandbox`, pass the draft's exact `steps` and a `draft` confirmation
 object containing `session_id`, `draft_hash`, `config_digest` (the experiment
 plan's current `trust_digest`) and `confirm: true`. Missing confirmation returns
 `confirmation_required`; a changed plan digest returns `configuration_changed`;
-changed, tampered, expired or cleared draft steps return `draft_changed` or
-`draft_not_found`. These checks happen before execution. A replay timeout stops
+changed, tampered, expired or cleared draft steps return `draft_changed`,
+`draft_not_found`, `authorization_expired` or `session_closed`. The capture
+session is re-checked at validation and again at execution admission after all
+asynchronous preparation, so an expired read window, revocation, cleared
+session or replaced generation cannot start the first step; close and clear
+are ordered before or after that admission, never silently after it. A replay
+timeout stops
 at the failed step, reports its index and status, and does not run later steps;
 destroy the experiment and report cleanup. Compare an original failing version,
 a candidate fixed version and a reverted version on the same scenario rather

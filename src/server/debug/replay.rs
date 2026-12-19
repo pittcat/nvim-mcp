@@ -4890,6 +4890,7 @@ pub struct BuiltDraft {
     pub stored: StoredDraft,
     pub step_events: Vec<Value>,
     pub candidate_assertions: Vec<Value>,
+    pub ui_evidence: Vec<Value>,
     pub capture_config_digest: String,
 }
 
@@ -4939,7 +4940,7 @@ pub fn build_replay_draft(
     target: &Value,
     filters: Option<&Value>,
     events: &[Value],
-    ui: Option<&Value>,
+    ui_frames: &[Value],
     range: (u64, Option<u64>),
     extra_gaps: Vec<Value>,
 ) -> BuiltDraft {
@@ -4948,6 +4949,17 @@ pub fn build_replay_draft(
     let mut step_events: Vec<Value> = Vec::new();
     let mut gaps: Vec<Value> = extra_gaps;
     let mut candidate_assertions: Vec<Value> = Vec::new();
+    let ui_evidence: Vec<Value> = ui_frames
+        .iter()
+        .map(|frame| {
+            json!({
+                "ui_frame_id": frame.get("ui_frame_id").cloned().unwrap_or(Value::Null),
+                "frame_id": frame.get("frame_id").cloned().unwrap_or(Value::Null),
+                "seq": frame.get("seq").cloned().unwrap_or(Value::Null),
+                "captured_after_receive_seq": frame.get("captured_after_receive_seq").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     let mut ordered: Vec<&Value> = events
         .iter()
         .filter(|event| {
@@ -5047,9 +5059,16 @@ pub fn build_replay_draft(
         }
     }
     // Trusted fixture UI markers become conditional waits + candidate
-    // assertions after the wait; no fixed sleeps are generated.
-    if let Some(lines) = ui.and_then(|ui| ui.get("lines")).and_then(Value::as_array) {
-        let mut seen_markers = Vec::new();
+    // assertions after the wait; no fixed sleeps are generated. Only bounded
+    // frames selected for the requested range participate here.
+    let mut seen_markers = Vec::new();
+    for frame in ui_frames {
+        let Some(lines) = frame.get("lines").and_then(Value::as_array) else {
+            continue;
+        };
+        let frame_evidence_id = frame.get("ui_frame_id").cloned().unwrap_or(Value::Null);
+        let frame_id = frame.get("frame_id").cloned().unwrap_or(Value::Null);
+        let frame_seq = frame.get("seq").cloned().unwrap_or(Value::Null);
         for line in lines {
             let Some(text) = line.as_str() else {
                 continue;
@@ -5067,57 +5086,65 @@ pub fn build_replay_draft(
                         )
                 })
                 .to_string();
-            if !seen_markers.iter().any(|seen| seen == &marker) && seen_markers.len() < 4 {
-                seen_markers.push(marker.clone());
-                match normalize_step(json!({
-                    "type": "screen_wait",
-                    "condition": "text_present",
-                    "text": marker,
-                    "timeout_ms": 2000,
-                })) {
-                    Ok(wait_step) => {
-                        let wait_index = steps.len();
-                        steps.push(wait_step);
-                        step_events.push(json!({
-                            "step_index": wait_index,
-                            "source": "ui_frame",
-                            "frame_id": ui.and_then(|ui| ui.get("frame_id")).cloned().unwrap_or(Value::Null),
-                            "ui_seq": ui.and_then(|ui| ui.get("seq")).cloned().unwrap_or(Value::Null),
-                            "event_ids": [],
-                            "marker": marker,
-                        }));
-                        match normalize_step(json!({
-                            "type": "screen_assert",
-                            "frame_id": format!("step:{wait_index}"),
-                            "text": marker,
-                        })) {
-                            Ok(assert_step) => {
-                                let assert_index = steps.len();
-                                candidate_assertions.push(json!({
-                                    "step_index": assert_index,
-                                    "type": "screen_assert",
-                                    "text": marker,
-                                    "reason": "trusted captured UI marker remained visible after the conditional wait",
-                                }));
-                                steps.push(assert_step);
-                                step_events.push(json!({
-                                    "step_index": assert_index,
-                                    "source": "ui_frame",
-                                    "event_ids": [],
-                                    "marker": marker,
-                                }));
-                            }
-                            Err(error) => gaps.push(json!({
-                                "kind": "invalid_assertion",
-                                "reason": error,
-                            })),
+            if seen_markers.iter().any(|seen| seen == &marker) || seen_markers.len() >= 4 {
+                continue;
+            }
+            seen_markers.push(marker.clone());
+            match normalize_step(json!({
+                "type": "screen_wait",
+                "condition": "text_present",
+                "text": marker,
+                "timeout_ms": 2000,
+            })) {
+                Ok(wait_step) => {
+                    let wait_index = steps.len();
+                    steps.push(wait_step);
+                    step_events.push(json!({
+                        "step_index": wait_index,
+                        "source": "ui_frame",
+                        "ui_frame_id": frame_evidence_id,
+                        "frame_id": frame_id,
+                        "ui_seq": frame_seq,
+                        "event_ids": [],
+                        "marker": marker,
+                    }));
+                    match normalize_step(json!({
+                        "type": "screen_assert",
+                        "frame_id": format!("step:{wait_index}"),
+                        "text": marker,
+                    })) {
+                        Ok(assert_step) => {
+                            let assert_index = steps.len();
+                            candidate_assertions.push(json!({
+                                "step_index": assert_index,
+                                "type": "screen_assert",
+                                "text": marker,
+                                "ui_frame_id": frame_evidence_id,
+                                "frame_id": frame_id,
+                                "ui_seq": frame_seq,
+                                "reason": "trusted captured UI marker remained visible after the conditional wait",
+                            }));
+                            steps.push(assert_step);
+                            step_events.push(json!({
+                                "step_index": assert_index,
+                                "source": "ui_frame",
+                                "ui_frame_id": frame_evidence_id,
+                                "frame_id": frame_id,
+                                "ui_seq": frame_seq,
+                                "event_ids": [],
+                                "marker": marker,
+                            }));
                         }
+                        Err(error) => gaps.push(json!({
+                            "kind": "invalid_assertion",
+                            "reason": error,
+                        })),
                     }
-                    Err(error) => gaps.push(json!({
-                        "kind": "invalid_step",
-                        "reason": error,
-                    })),
                 }
+                Err(error) => gaps.push(json!({
+                    "kind": "invalid_step",
+                    "reason": error,
+                })),
             }
         }
     }
@@ -5156,6 +5183,7 @@ pub fn build_replay_draft(
         "step_events": step_events,
         "gaps": gaps,
         "candidate_assertions": candidate_assertions,
+        "ui_evidence": ui_evidence,
         "required_confirmations": required_confirmations,
         "auto_executable": auto_executable,
         "capture_config_digest": capture_config_digest,
@@ -5176,6 +5204,7 @@ pub fn build_replay_draft(
         stored,
         step_events,
         candidate_assertions,
+        ui_evidence,
         capture_config_digest,
     }
 }

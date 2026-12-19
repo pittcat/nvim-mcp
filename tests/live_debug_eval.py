@@ -332,6 +332,11 @@ def check_artifacts() -> None:
         "draft_gaps_blocked",
         "hook_replaced",
         "jit.flush",
+        "collector_invalid_receipt",
+        "protocol 3",
+        "target_queue_overflow",
+        "ui_evidence",
+        "redacted",
     ):
         require(needle.lower() in shared.lower(), f"live-debug.md lacks {needle}")
     require(LUA_RUNTIME_DEBUG.is_file(), "skills/shared/lua-runtime-debug.md is missing")
@@ -351,6 +356,10 @@ def check_artifacts() -> None:
         "confirmation_required",
         "plugin_incompatible",
         "older server",
+        "canonical",
+        "restricted_reason",
+        "source_changed",
+        "protocol 2",
     ):
         require(needle.lower() in runtime.lower(), f"lua-runtime-debug.md lacks {needle}")
     nvim_debug = NVIM_DEBUG.read_text(encoding="utf-8")

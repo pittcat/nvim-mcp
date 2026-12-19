@@ -13,6 +13,7 @@ Neovim 里的 `nvim-mcp` 插件主要负责两件事：
 
 - `lua/nvim-mcp/init.lua` 负责在 Neovim 里执行 `setup()`
 - `nvim-mcp` 二进制负责作为 MCP server 连接这些 Neovim 实例
+- 实时捕获使用目标端采集协议 3：默认错误证据只保留错误码、位置和计数并脱敏正文，变量快照按真实路径和字段逐帧过滤，UI 断言绑定到有限帧副本；服务端会拒绝协议 2 的旧插件（`plugin_incompatible`），请同步更新目标端 `lua/nvim-mcp`
 
 最常见的组合是：
 

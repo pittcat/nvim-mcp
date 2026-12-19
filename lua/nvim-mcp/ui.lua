@@ -14,6 +14,7 @@ M._capture_owner = nil
 M._capture_history = {}
 M._last_capture_handle = nil
 local CAPTURE_LEASE_MS = 10000
+local CAPTURE_READ_GRACE_MS = 60000
 
 local function now_ms()
     if vim.uv and vim.uv.gettimeofday then
@@ -92,6 +93,10 @@ cancel_capture_timer = function(owner)
             owner.lease_timer:close()
         end)
         owner.lease_timer = nil
+    end
+    if owner.retention_timer then
+        pcall(vim.fn.timer_stop, owner.retention_timer)
+        owner.retention_timer = nil
     end
 end
 
@@ -572,8 +577,11 @@ function M.capture_capabilities()
     local calls = type(recorder) == "table" and recorder.calls == true
     local variables = type(recorder) == "table" and recorder.variables == true
     return {
-        protocol = 2,
+        protocol = 3,
         session = true,
+        filtered_errors = true,
+        frame_evidence = true,
+        source_binding = true,
         -- Session ownership is implemented at this protocol level; actual
         -- event/error collection is added by the recorder module.
         events = events or type(recorder) ~= "table",
@@ -588,6 +596,8 @@ function M.capture_capabilities()
         limitations = {
             "only events and errors are collected by default",
             "input text outside approved mappings is dropped",
+            "error evidence keeps error codes, safe locations and counts while message text is redacted",
+            "UI assertions use bounded frame copies tied to receive sequences",
             "interactive pause is not available in a working instance",
             calls
                     and "Lua call tracing flushes compiled JIT traces and reports unpaired tail or exception frames as incomplete"
@@ -690,7 +700,17 @@ function M.capture_activate(handle_id)
             },
         }
     end
-    local installed = call_recorder("start", {
+    local ok_module, recorder = pcall(require, "nvim-mcp.recorder")
+    if not ok_module or type(recorder) ~= "table" or type(recorder.start) ~= "function" then
+        release_capture_owner(owner, "failed", "collector module missing")
+        return {
+            error = {
+                code = "collector_module_missing",
+                message = "the nvim-mcp capture recorder module is unavailable",
+            },
+        }
+    end
+    local ok_start, installed = pcall(recorder.start, {
         handle_id = handle_id,
         session_id = owner.session_id,
         scopes = owner.scopes,
@@ -698,9 +718,76 @@ function M.capture_activate(handle_id)
         duration_ms = math.max(1, owner.expires_at_ms - now_ms()),
         expires_at_ms = owner.expires_at_ms,
     })
-    if type(installed) == "table" and installed.error then
+    if not ok_start then
+        release_capture_owner(owner, "failed", "collector start raised an error")
+        return {
+            error = {
+                code = "collector_install_failed",
+                message = "the capture collector raised an error while starting",
+            },
+        }
+    end
+    if type(installed) ~= "table" then
+        release_capture_owner(owner, "failed", "collector returned no receipt")
+        return {
+            error = {
+                code = "collector_invalid_receipt",
+                message = "the capture collector returned no installation receipt",
+            },
+        }
+    end
+    if installed.error then
         release_capture_owner(owner, "failed", installed.error.message or "collector start failed")
         return installed
+    end
+    local requested = {}
+    for _, scope in ipairs(owner.scopes or {}) do
+        requested[scope] = true
+    end
+    local returned = {}
+    local returned_count = 0
+    if type(installed.scopes) == "table" then
+        for _, scope in ipairs(installed.scopes) do
+            if type(scope) == "string" and not returned[scope] then
+                returned[scope] = true
+                returned_count = returned_count + 1
+            end
+        end
+    end
+    local requested_count = 0
+    for _ in pairs(requested) do
+        requested_count = requested_count + 1
+    end
+    local receipt_ok = installed.started == true
+        and installed.handle_id == handle_id
+        and returned_count == requested_count
+    if receipt_ok then
+        for scope, _ in pairs(requested) do
+            if not returned[scope] then
+                receipt_ok = false
+                break
+            end
+        end
+    end
+    if receipt_ok and requested.keys and installed.keys ~= true then
+        receipt_ok = false
+    end
+    if receipt_ok and type(installed.coverage) ~= "table" then
+        receipt_ok = false
+    elseif receipt_ok and requested.calls and installed.coverage.calls == nil then
+        receipt_ok = false
+    elseif receipt_ok and requested.variables and installed.coverage.variables == nil then
+        receipt_ok = false
+    end
+    if not receipt_ok then
+        release_capture_owner(owner, "failed", "collector receipt did not confirm the requested scopes")
+        return {
+            error = {
+                code = "collector_invalid_receipt",
+                message = "the capture collector receipt is missing fields or scopes",
+                collector = installed,
+            },
+        }
     end
     owner.state = "active"
     owner.lease_until_ms = now_ms() + CAPTURE_LEASE_MS
@@ -800,11 +887,26 @@ function M.capture_local_stop(handle_id)
     if owner.state == "stopped" then
         return { stopped = true, already_stopped = true, owner = capture_summary(owner) }
     end
+    local now = now_ms()
     owner.state = "stopped"
-    owner.stopped_at_ms = now_ms()
+    owner.stopped_at_ms = now
     owner.reason = "stopped by local user"
     cancel_capture_timer(owner)
     call_recorder("stop", owner.handle_id, "stopped by local user")
+    -- The frozen copy stays readable for the smaller of the remaining
+    -- authorization window and 60 seconds. Without a connected MCP client,
+    -- this local timer is the only thing that destroys the target queue.
+    local remaining =
+        math.min(CAPTURE_READ_GRACE_MS, math.max(0, tonumber(owner.expires_at_ms or now) + CAPTURE_READ_GRACE_MS - now))
+    owner.retention_timer = vim.fn.timer_start(math.max(1, remaining), function()
+        vim.schedule(function()
+            if M._capture_owner == owner and owner.state == "stopped" then
+                release_capture_owner(owner, "released", "local stop retention ended")
+            else
+                call_recorder("release", owner.handle_id, "local stop retention ended")
+            end
+        end)
+    end)
     return { stopped = true, already_stopped = false, owner = capture_summary(owner) }
 end
 

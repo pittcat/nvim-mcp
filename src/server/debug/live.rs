@@ -526,6 +526,8 @@ fn plugin_response(value: Value) -> Result<Value, LiveDenied> {
             "plugin_method_missing" => "plugin_incompatible",
             "busy" => "busy",
             "collector_install_failed" => "collector_install_failed",
+            "collector_invalid_receipt" => "collector_invalid_receipt",
+            "collector_module_missing" => "collector_module_missing",
             "not_reserved" => "not_reserved",
             "authorization_revoked" => "authorization_revoked",
             "invalid_params" => "invalid_params",

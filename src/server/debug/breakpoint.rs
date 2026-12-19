@@ -6,7 +6,7 @@
 //! counters; the target hook freezes a bounded raw copy at each hit and then
 //! continues immediately without blocking the editor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -43,6 +43,7 @@ pub(crate) struct StoredBreakpoint {
 pub(crate) struct BreakpointStore {
     pub counter: u64,
     pub entries: BTreeMap<String, StoredBreakpoint>,
+    pub source_changed_hits: BTreeSet<String>,
 }
 
 impl BreakpointStore {
@@ -133,23 +134,30 @@ pub(crate) fn variables_filters_configured(filters: Option<&Value>) -> bool {
 }
 
 pub(crate) fn authorized_variable_names(session: &RecordingSession) -> Vec<String> {
-    parse_filter_paths(session.filters.as_ref()).2
+    parse_filter_paths(session.filters.as_ref())
+        .2
+        .into_iter()
+        .filter(|name| !denied_variable_name(name))
+        .collect()
 }
 
 pub(crate) fn denied_variable_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
     [
         "password",
         "passwd",
         "secret",
         "token",
-        "api_key",
         "apikey",
         "credential",
-        "private_key",
+        "privatekey",
     ]
     .iter()
-    .any(|part| lower.contains(part))
+    .any(|part| normalized.contains(part))
 }
 
 fn normalize_path(raw: &str, cwd: Option<&str>) -> Option<PathBuf> {
@@ -178,15 +186,23 @@ fn normalize_path(raw: &str, cwd: Option<&str>) -> Option<PathBuf> {
     }
 }
 
-fn file_authorized(session: &Arc<RecordingSession>, normalized: &Path, canonical: &Path) -> bool {
+pub(crate) fn file_authorized(
+    session: &Arc<RecordingSession>,
+    normalized: &Path,
+    canonical: &Path,
+) -> bool {
+    // Authorization compares resolved real paths component by component.
+    // A path that cannot be canonicalized is never authorized by lexical prefix.
     let (files, roots, _) = parse_filter_paths(session.filters.as_ref());
     let cwd = session.identity.cwd.as_deref();
     for raw in files {
         let Some(path) = normalize_path(&raw, cwd) else {
             continue;
         };
-        let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if resolved == canonical || path == normalized {
+        let Ok(resolved) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if resolved == canonical {
             return true;
         }
     }
@@ -194,12 +210,14 @@ fn file_authorized(session: &Arc<RecordingSession>, normalized: &Path, canonical
         let Some(root) = normalize_path(&raw, cwd) else {
             continue;
         };
-        for candidate in [root.clone(), std::fs::canonicalize(&root).unwrap_or(root)] {
-            if normalized.starts_with(&candidate) || canonical.starts_with(&candidate) {
-                return true;
-            }
+        let Ok(resolved_root) = std::fs::canonicalize(&root) else {
+            continue;
+        };
+        if canonical == resolved_root || canonical.starts_with(&resolved_root) {
+            return true;
         }
     }
+    let _ = normalized;
     false
 }
 
@@ -232,6 +250,17 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// Whether the file on disk still matches the content baseline captured when
+/// the breakpoint was created.
+pub(crate) fn stored_source_changed(stored: &StoredBreakpoint) -> bool {
+    match file_fingerprint(Path::new(&stored.canonical_file)) {
+        Ok((digest, size, mtime_ms, _)) => {
+            digest != stored.digest || size != stored.size || mtime_ms != stored.mtime_ms
+        }
+        Err(_) => true,
+    }
 }
 
 fn file_fingerprint(path: &Path) -> Result<(Option<String>, u64, Option<u64>, u64), String> {
@@ -369,7 +398,19 @@ async fn set_breakpoint(
             json!({ "session_id": session.id, "file": file_raw }),
         )
     })?;
-    let canonical = std::fs::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone());
+    let canonical = match std::fs::canonicalize(&normalized) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            return Err(denied(
+                "path_outside_scope",
+                format!("the breakpoint file could not be resolved: {error}"),
+                json!({
+                    "session_id": session.id,
+                    "file": normalized.display().to_string(),
+                }),
+            ));
+        }
+    };
     if !file_authorized(session, &normalized, &canonical) {
         return Err(denied(
             "path_outside_scope",
@@ -447,9 +488,15 @@ async fn set_breakpoint(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.next_id()
     };
+    let mut aliases = vec![normalized.display().to_string()];
+    let canonical_string = canonical.display().to_string();
+    if canonical_string != aliases[0] {
+        aliases.push(canonical_string.clone());
+    }
     let options = json!({
         "breakpoint_id": breakpoint_id,
         "file": normalized.display().to_string(),
+        "aliases": aliases,
         "line": line,
         "names": fields,
         "max_hits": max_hits,
@@ -567,13 +614,7 @@ async fn list_breakpoints(
             .and_then(Value::as_str)
             .unwrap_or("pending")
             .to_string();
-        let current = file_fingerprint(Path::new(&stored.canonical_file));
-        let source_changed = match current {
-            Ok((digest, size, mtime_ms, _)) => {
-                digest != stored.digest || size != stored.size || mtime_ms != stored.mtime_ms
-            }
-            Err(_) => true,
-        };
+        let source_changed = stored_source_changed(stored);
         let mut hit_count = runtime_bp
             .get("hit_count")
             .and_then(Value::as_u64)

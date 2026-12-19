@@ -217,11 +217,21 @@ async fn start_capture(
     scopes: &[&str],
     filters: Option<Value>,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
+    start_capture_ms(session, connection_id, scopes, filters, 60000).await
+}
+
+async fn start_capture_ms(
+    session: &mut McpSession,
+    connection_id: &str,
+    scopes: &[&str],
+    filters: Option<Value>,
+    duration_ms: u64,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
     let mut arguments = json!({
         "action": "start",
         "connection_id": connection_id,
         "capture": scopes,
-        "duration_ms": 60000,
+        "duration_ms": duration_ms,
     });
     if let Some(filters) = filters {
         arguments["filters"] = filters;
@@ -244,6 +254,15 @@ struct DraftFixture {
 
 impl DraftFixture {
     async fn new(dir: &Path, source: &str, width: i64) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_duration(dir, source, width, 60000).await
+    }
+
+    async fn new_with_duration(
+        dir: &Path,
+        source: &str,
+        width: i64,
+        duration_ms: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut target = start_pty_target(dir, "draft-target")?;
         let mut session = McpSession::start().await?;
         let connection_id = connect_socket(&mut session, &target.socket).await?;
@@ -257,13 +276,14 @@ impl DraftFixture {
             &format!("vim.g.regression_width = {width}; dofile('{path_text}'); return true"),
         )
         .await?;
-        let (session_id, _handle_id) = start_capture(
+        let (session_id, _handle_id) = start_capture_ms(
             &mut session,
             &connection_id,
             &["events", "errors", "keys", "ui"],
             Some(json!({
                 "keymap_allowlist": [{"lhs": "<C-x>", "action": "open-regression"}],
             })),
+            duration_ms,
         )
         .await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1185,5 +1205,409 @@ async fn v05_legacy_replay_contract_unchanged() -> Result<(), Box<dyn std::error
     destroy_experiment(&mut session, &experiment).await?;
     session.close().await;
     drop(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn v06_expired_and_cleared_drafts_are_rejected_before_any_step()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = repo_regression_source()?;
+
+    // Clear closes the session and its drafts without waiting for a deadline.
+    {
+        let mut cleared = DraftFixture::new(dir.path(), &source, 0).await?;
+        let steps = cleared.draft["data"]["steps"].as_array().unwrap().clone();
+        let experiment = create_experiment(
+            &mut cleared.session,
+            dir.path(),
+            "cleared-exp",
+            "fixed",
+            0,
+            &source,
+        )
+        .await?;
+        cleared
+            .session
+            .call(
+                "debug_session",
+                json!({"action": "clear", "session_id": cleared.session_id}),
+            )
+            .await?;
+        let refused = run_draft(
+            &mut cleared.session,
+            &experiment,
+            &steps,
+            &cleared.session_id,
+            &cleared.draft_hash,
+            &experiment.trust_digest,
+            Some(true),
+        )
+        .await
+        .expect_err("cleared draft must be rejected");
+        assert!(
+            refused.contains("session_closed")
+                || refused.contains("authorization_expired")
+                || refused.contains("draft_changed")
+                || refused.contains("draft_not_found"),
+            "unexpected cleared draft error: {refused}"
+        );
+        destroy_experiment(&mut cleared.session, &experiment).await?;
+        cleared.session.close().await;
+    }
+
+    // Expired read window: the same confirmed steps and config digest must be
+    // rejected both before and after another read attempt, with zero steps run.
+    {
+        let mut expired = DraftFixture::new_with_duration(dir.path(), &source, 0, 5000).await?;
+        let steps = expired.draft["data"]["steps"].as_array().unwrap().clone();
+        let experiment = create_experiment(
+            &mut expired.session,
+            dir.path(),
+            "expired-exp",
+            "fixed",
+            0,
+            &source,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(61_500)).await;
+        let first = run_draft(
+            &mut expired.session,
+            &experiment,
+            &steps,
+            &expired.session_id,
+            &expired.draft_hash,
+            &experiment.trust_digest,
+            Some(true),
+        )
+        .await
+        .expect_err("expired draft must be rejected without a prior read");
+        assert!(
+            first.contains("authorization_expired") || first.contains("draft_not_found"),
+            "unexpected expired draft error: {first}"
+        );
+        assert!(!first.contains("\"run\""));
+        let read = expired
+            .session
+            .call_raw(
+                "debug_session",
+                json!({"action": "read", "session_id": expired.session_id}),
+            )
+            .await
+            .expect_err("expired session read must fail");
+        assert!(
+            read.contains("authorization_expired") || read.contains("session_closed"),
+            "unexpected expired read error: {read}"
+        );
+        let second = run_draft(
+            &mut expired.session,
+            &experiment,
+            &steps,
+            &expired.session_id,
+            &expired.draft_hash,
+            &experiment.trust_digest,
+            Some(true),
+        )
+        .await
+        .expect_err("expired draft must stay rejected after a read");
+        assert!(
+            second.contains("authorization_expired")
+                || second.contains("draft_not_found")
+                || second.contains("session_closed"),
+            "unexpected second expired error: {second}"
+        );
+        destroy_experiment(&mut expired.session, &experiment).await?;
+        expired.session.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v07_frame_evidence_is_pinned_to_range_and_target_loss_blocks_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = repo_regression_source()?;
+
+    // Part A: the same marker range must keep the first captured frame even
+    // after the screen changes and after the session stops.
+    let frame_dir = dir.path().join("frame-target");
+    std::fs::create_dir_all(&frame_dir)?;
+    let frame_target = start_target(&frame_dir, "frame")?;
+    let mut session = McpSession::start().await?;
+    let conn = connect_socket(&mut session, &frame_target.socket).await?;
+    allow_auto_decision(&mut session, &conn).await?;
+    let (frame_session, _) = start_capture(&mut session, &conn, &["events", "ui"], None).await?;
+    exec_lua(
+        &mut session,
+        &conn,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'REGRESSION:first'}); vim.cmd('redraw!'); return true",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mark = session
+        .call(
+            "debug_session",
+            json!({"action": "mark", "session_id": frame_session, "label": "first"}),
+        )
+        .await?;
+    let seq = mark["data"]["cursor"].as_u64().expect("marker cursor");
+    let read = session
+        .call(
+            "debug_session",
+            json!({"action": "read", "session_id": frame_session, "limit": 100}),
+        )
+        .await?;
+    let marker_seq = read["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == json!("marker") && event["label"] == json!("first"))
+        .map(|event| event["receive_seq"].as_u64().unwrap())
+        .unwrap_or(seq);
+    let bounded_request = json!({
+        "action": "draft",
+        "session_id": frame_session,
+        "from_seq": marker_seq,
+        "to_seq": marker_seq,
+    });
+    let first_draft = session
+        .call("debug_session", bounded_request.clone())
+        .await?;
+    let first_assertions = first_draft["data"]["candidate_assertions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        first_assertions
+            .iter()
+            .any(|assertion| assertion["text"] == json!("REGRESSION:first")),
+        "first range draft missing first marker: {first_draft}"
+    );
+    assert!(
+        !first_assertions
+            .iter()
+            .any(|assertion| assertion["text"] == json!("REGRESSION:second")),
+        "{first_draft}"
+    );
+    assert!(
+        first_draft["data"]["ui_evidence"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "draft lacks ui evidence: {first_draft}"
+    );
+    exec_lua(
+        &mut session,
+        &conn,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'REGRESSION:second'}); vim.cmd('redraw!'); return true",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let second_draft = session
+        .call("debug_session", bounded_request.clone())
+        .await?;
+    let second_assertions = second_draft["data"]["candidate_assertions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        second_assertions
+            .iter()
+            .any(|assertion| assertion["text"] == json!("REGRESSION:first"))
+            && !second_assertions
+                .iter()
+                .any(|assertion| assertion["text"] == json!("REGRESSION:second")),
+        "later screen borrowed into earlier range: {second_draft}"
+    );
+    session
+        .call(
+            "debug_session",
+            json!({"action": "stop", "session_id": frame_session}),
+        )
+        .await?;
+    let stopped_draft = session
+        .call("debug_session", bounded_request.clone())
+        .await?;
+    assert!(
+        stopped_draft["data"]["candidate_assertions"]
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|assertion| assertion["text"] == json!("REGRESSION:first"))),
+        "frozen draft lost pinned frame: {stopped_draft}"
+    );
+    session
+        .call(
+            "debug_session",
+            json!({"action": "clear", "session_id": frame_session}),
+        )
+        .await?;
+    let cleared = session
+        .call_raw(
+            "debug_session",
+            json!({"action": "draft", "session_id": frame_session}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cleared.contains("session_closed") || cleared.contains("authorization_expired"),
+        "{cleared}"
+    );
+    session.close().await;
+
+    // Part B: target queue loss appears as an explicit gap tied to a receive
+    // anchor, blocks automatic execution, and an explicit range after the loss
+    // is not blocked. Repeated overflow also records Rust-side eviction.
+    let overflow_dir = dir.path().join("overflow-target");
+    std::fs::create_dir_all(&overflow_dir)?;
+    let overflow_target = start_target(&overflow_dir, "overflow")?;
+    let mut overflow = McpSession::start().await?;
+    let overflow_conn = connect_socket(&mut overflow, &overflow_target.socket).await?;
+    allow_auto_decision(&mut overflow, &overflow_conn).await?;
+    let (overflow_session, _) =
+        start_capture(&mut overflow, &overflow_conn, &["events", "ui"], None).await?;
+    exec_lua(
+        &mut overflow,
+        &overflow_conn,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'REGRESSION:visible'}); vim.cmd('redraw!'); return true",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let original = overflow
+        .call(
+            "debug_session",
+            json!({"action": "draft", "session_id": overflow_session}),
+        )
+        .await?;
+    assert_eq!(
+        original["data"]["auto_executable"],
+        json!(true),
+        "{original}"
+    );
+    assert!(
+        original["data"]["steps"]
+            .as_array()
+            .is_some_and(|steps| steps
+                .iter()
+                .any(|step| step["type"] == json!("screen_wait"))),
+        "{original}"
+    );
+    exec_lua(
+        &mut overflow,
+        &overflow_conn,
+        "local ui = require('nvim-mcp.ui'); for _ = 1, 800 do ui.capture_mark('x') end; return true",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let read = overflow
+        .call(
+            "debug_session",
+            json!({"action": "read", "session_id": overflow_session, "limit": 10}),
+        )
+        .await?;
+    let summary = read["data"]["summary"].clone();
+    assert!(
+        summary["target_dropped"]["total"].as_u64().unwrap_or(0) > 0,
+        "target overflow not reported: {summary}"
+    );
+    assert_eq!(summary["evicted"]["total"], json!(0), "{summary}");
+    let gapped = overflow
+        .call(
+            "debug_session",
+            json!({"action": "draft", "session_id": overflow_session}),
+        )
+        .await?;
+    assert_eq!(gapped["data"]["auto_executable"], json!(false), "{gapped}");
+    let gaps = gapped["data"]["gaps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let loss_gap = gaps
+        .iter()
+        .find(|gap| gap["kind"] == json!("target_queue_overflow"))
+        .cloned()
+        .unwrap_or_else(|| panic!("target loss gap missing: {gapped}"));
+    let anchor = loss_gap["after_receive_seq"]
+        .as_u64()
+        .expect("loss anchor receive seq");
+    let after_loss = overflow
+        .call(
+            "debug_session",
+            json!({
+                "action": "draft",
+                "session_id": overflow_session,
+                "from_seq": anchor + 2,
+                "to_seq": anchor + 2,
+            }),
+        )
+        .await?;
+    assert!(
+        !after_loss["data"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap["kind"] == json!("target_queue_overflow")),
+        "unrelated loss blocked later range: {after_loss}"
+    );
+    let rejection = overflow_dir.join("exp");
+    std::fs::create_dir_all(&rejection)?;
+    let experiment =
+        create_experiment(&mut overflow, &rejection, "gapped-exp", "fixed", 0, &source).await?;
+    let refused = run_draft(
+        &mut overflow,
+        &experiment,
+        gapped["data"]["steps"].as_array().unwrap(),
+        overflow_session.as_str(),
+        gapped["data"]["draft_hash"].as_str().unwrap(),
+        &experiment.trust_digest,
+        Some(true),
+    )
+    .await
+    .expect_err("target-loss draft must be blocked");
+    assert!(refused.contains("draft_gaps_blocked"), "{refused}");
+    destroy_experiment(&mut overflow, &experiment).await?;
+
+    for _ in 0..3 {
+        exec_lua(
+            &mut overflow,
+            &overflow_conn,
+            "local ui = require('nvim-mcp.ui'); for _ = 1, 800 do ui.capture_mark('y') end; return true",
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+    let both = overflow
+        .call(
+            "debug_session",
+            json!({"action": "status", "session_id": overflow_session}),
+        )
+        .await?;
+    assert!(
+        both["data"]["captured"]["evicted"]["total"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+            && both["data"]["captured"]["target_dropped"]["total"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+        "both-side loss not recorded: {both}"
+    );
+    let both_draft = overflow
+        .call(
+            "debug_session",
+            json!({"action": "draft", "session_id": overflow_session}),
+        )
+        .await?;
+    assert_eq!(
+        both_draft["data"]["auto_executable"],
+        json!(false),
+        "{both_draft}"
+    );
+    let both_gaps = serde_json::to_string(&both_draft["data"]["gaps"])?;
+    assert!(
+        both_gaps.contains("evicted") && both_gaps.contains("target_queue_overflow"),
+        "both-side loss gaps missing: {both_gaps}"
+    );
+    overflow.close().await;
     Ok(())
 }

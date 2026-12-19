@@ -75,17 +75,19 @@ rules in `references/mini-test.md`.
 
 ## 5. Live capture drafts as regression input
 
-A transient UI or shortcut fault can become a regression input through the
+Error capture is redacted before it leaves the target: keep error codes, safe
+locations and counts instead of raw message text. A transient UI or shortcut
+fault can become a regression input through the
 reviewable draft flow. Start `debug_session` with the smallest scopes that
 observe the fault (for example `events`, `keys`, `ui` and optional `errors`),
 reproduce the user action, and call `action: "draft"` over the bounded range.
 Review `steps`, `step_events` and `candidate_assertions`; never treat the draft
-as already executed. Any gap — evicted or truncated records, paste/terminal or
-insert-mode input, synthetic keys, unmatched or recursive mappings, error-log
-text or non-replayable call evidence — is evidence that the draft cannot auto
-replay. `debug_reproduce_issue` refuses a draft with gaps using
-`draft_gaps_blocked` before running a step; do not silently weaken assertions,
-strip gaps, or execute log text as a command.
+as already executed. Any gap — evicted, truncated or target-queue-overflow records, missing or
+evicted UI frames, paste/terminal or insert-mode input, synthetic keys,
+unmatched or recursive mappings, error-log text or non-replayable call
+evidence — is evidence that the draft cannot auto replay. `debug_reproduce_issue`
+refuses a draft with gaps using `draft_gaps_blocked` before running a step; do
+not silently weaken assertions, strip gaps, or execute log text as a command.
 
 Execute a gap-free draft only in an isolated experiment after confirming the
 plan trust digest. Pass the draft steps unchanged plus a `draft` object with
@@ -93,7 +95,9 @@ plan trust digest. Pass the draft steps unchanged plus a `draft` object with
 current `trust_digest`) and `confirm: true`. Missing confirmation returns
 `confirmation_required`; changed configuration returns
 `configuration_changed`; changed, tampered, expired or cleared draft steps
-return `draft_changed` or `draft_not_found` before execution. A replay timeout
+return `draft_changed`, `draft_not_found`, `authorization_expired` or
+`session_closed` before execution; authorization is rechecked at validation
+and at execution admission. A replay timeout
 stops at the failed step and reports its index/status without running later
 steps. For a fix proof, run the same draft against the original failing
 version, the candidate fixed version and a reverted version, plus a normal

@@ -121,7 +121,12 @@ fields, never set the test automation decision variable in a user instance,
 and never use `exec_lua`, `nvim_input` or a UI grant to answer the prompt.
 A denial, timeout, missing or old plugin, ambiguous target, busy capture owner
 or unsupported scope leaves no half-created session; stop and report the
-distinct error. One capture owner exists per instance, and a `session_id` is
+distinct error. The confirmation covers the requested files, roots, variable
+fields, shortcut allowlist, visible-screen text risk and deadlines; grant
+nothing beyond that list. Capture protocol 3 (or explicit filtered-error
+capability) is required: a protocol-2 plugin is `plugin_incompatible` and must
+be updated rather than treated as equivalent. One capture owner exists per
+instance, and a `session_id` is
 private to the MCP session that created it. The user can inspect, stop or
 revoke capture locally with `:NvimMcpDebugStatus`, `:NvimMcpDebugStop` and
 `:NvimMcpDebugRevoke`; a local marker command inserts evidence with local

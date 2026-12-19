@@ -42,12 +42,54 @@ local function truncate_text(text, limit)
     return text:sub(1, math.max(1, limit - 16)) .. "...[truncated]"
 end
 
-local function sanitize_line(line)
-    line = tostring(line or "")
-    line = line:gsub("%c", " ")
-    line = line:gsub("Not an editor command:.*", "Not an editor command: <redacted>")
-    line = line:gsub("E%d+:%s*Not an editor command:.*", "E%d+: Not an editor command: <redacted>")
-    return truncate_text(line, ERROR_LINE_LIMIT)
+local MAX_MESSAGE_FINGERPRINTS = 2048
+local MAX_STACK_LOCATIONS = 8
+
+-- Only bounded, non-reversible fingerprints of message lines are retained for
+-- incremental comparison. Raw message text (which can contain search terms or
+-- user input) is never stored in the session, gap details or emitted events.
+local function fingerprint_line(line)
+    local h1 = 2166136261
+    local h2 = 5381
+    for index = 1, #line do
+        local byte = line:byte(index)
+        h1 = (h1 * 33 + byte) % 4294967291
+        h2 = (h2 * 131 + byte) % 4294967291
+    end
+    return { h1 = h1, h2 = h2, len = #line }
+end
+
+local function fingerprint_list(lines)
+    local start = math.max(1, #lines - MAX_MESSAGE_FINGERPRINTS + 1)
+    local fingerprints = {}
+    for index = start, #lines do
+        fingerprints[#fingerprints + 1] = fingerprint_line(lines[index])
+    end
+    return {
+        count = #lines,
+        base = start - 1,
+        items = fingerprints,
+    }
+end
+
+local function same_prefix(prev, lines)
+    if type(prev) ~= "table" or type(prev.items) ~= "table" then
+        return false
+    end
+    if #lines < prev.count then
+        return false
+    end
+    for offset, expected in ipairs(prev.items) do
+        local raw = lines[prev.base + offset]
+        if raw == nil then
+            return false
+        end
+        local actual = fingerprint_line(raw)
+        if actual.h1 ~= expected.h1 or actual.h2 ~= expected.h2 or actual.len ~= expected.len then
+            return false
+        end
+    end
+    return true
 end
 
 local function is_error_line(line)
@@ -65,6 +107,23 @@ local function is_stack_line(line)
         or line:match("^%s+in function") ~= nil
         or line:match("^%s*%[C%]:") ~= nil
         or line:match("^%s+[%w_%./%-]+%.lua:%d+:") ~= nil
+end
+
+local function error_class(line)
+    if line:match("^Error executing") ~= nil then
+        return "runtime_error"
+    elseif line:match("^Error detected") ~= nil then
+        return "editor_error"
+    elseif line:match("^Error in ") ~= nil then
+        return "callback_error"
+    elseif line:match("^vim%.[%w_]+ callback:") ~= nil then
+        return "vim_callback_error"
+    elseif line:match("^lua:%d+:") ~= nil then
+        return "lua_error"
+    elseif line:match("E%d+:") ~= nil then
+        return "editor_error"
+    end
+    return "error"
 end
 
 local function snapshot_dropped(session)
@@ -176,9 +235,9 @@ local function guard(session, channel, fn)
                 return
             end
         end
-        local ok, err = pcall(fn, ...)
+        local ok = pcall(fn, ...)
         if not ok then
-            record_gap(session, channel, "collector_error", tostring(err))
+            record_gap(session, channel, "collector_error", "collector callback raised an error")
         end
     end
 end
@@ -339,53 +398,45 @@ local function read_messages()
     return lines
 end
 
-local function same_prefix(prev, cur)
-    if #prev > #cur then
-        return false
-    end
-    for index = 1, #prev do
-        if prev[index] ~= cur[index] then
-            return false
-        end
-    end
-    return true
-end
-
 local function poll_messages(session)
-    local lines, error_message = read_messages()
+    local lines = read_messages()
     if not lines then
-        record_gap(session, "errors_poll", "collector_error", error_message or "message history unreadable")
+        record_gap(session, "errors_poll", "collector_error", "message history could not be read")
         return
     end
-    local prev = session.messages_prev or {}
-    local new_lines
+    local prev = session.messages_prev
+    local new_start = 1
     if same_prefix(prev, lines) then
-        new_lines = {}
-        for index = #prev + 1, #lines do
-            new_lines[#new_lines + 1] = lines[index]
-        end
+        new_start = prev.count + 1
     else
         -- History was cleared or replaced; the gap is explicit so absence of
-        -- old errors must not be read as "no failures".
+        -- old errors must not be read as "no failures". Previous count is kept
+        -- as a count only; no historical text is retained.
+        local previous = type(prev) == "table" and prev.count or 0
         record_gap(
             session,
             "errors_poll",
             "message_history_reset",
-            string.format("previous=%d current=%d", #prev, #lines)
+            string.format("previous=%d current=%d", previous, #lines)
         )
-        new_lines = lines
+        new_start = 1
     end
-    session.messages_prev = lines
+    session.messages_prev = fingerprint_list(lines)
     local last_error = nil
-    for _, raw_line in ipairs(new_lines) do
-        local line = sanitize_line(raw_line)
+    for index = new_start, #lines do
+        local raw_line = lines[index]
+        local line = tostring(raw_line or "")
         if is_error_line(line) then
+            local code = line:match("(E%d+):") or line:match("(E%d+)")
+            local class = error_class(line)
             local entry = {
                 type = "error",
                 source = "messages",
-                message = line,
+                error_class = class,
+                message_redacted = true,
+                message = code and (code .. ": error details withheld (message text redacted)")
+                    or "error details withheld (message text redacted)",
             }
-            local code = line:match("(E%d+):")
             if code then
                 entry.error_code = code
             end
@@ -397,17 +448,25 @@ local function poll_messages(session)
             push_entry(session, entry)
             last_error = entry
         elseif last_error and is_stack_line(line) then
-            last_error.stack =
-                truncate_text((last_error.stack and (last_error.stack .. "\n") or "") .. line, MAX_FIELD_BYTES)
-            last_error.stack_truncated = #last_error.stack >= MAX_FIELD_BYTES - 16
+            local file, lno = line:match("([%w_%./%-]+%.lua):(%d+):")
+            local locations = last_error.stack_locations
+            if not locations then
+                locations = {}
+                last_error.stack_locations = locations
+            end
+            if file and #locations < MAX_STACK_LOCATIONS then
+                locations[#locations + 1] = { file = truncate_text(file, 256), line = tonumber(lno) }
+            elseif #locations >= MAX_STACK_LOCATIONS then
+                last_error.stack_truncated = true
+            end
         end
     end
 end
 
 local function install_errors(session)
     local baseline = read_messages()
-    session.messages_prev = baseline or {}
-    session.messages_baseline = #session.messages_prev
+    session.messages_prev = baseline and fingerprint_list(baseline) or fingerprint_list({})
+    session.messages_baseline = baseline and #baseline or 0
     session.timer = vim.uv.new_timer()
     session.timer:start(
         MESSAGE_POLL_MS,
@@ -542,7 +601,7 @@ function M.start(opts)
                 },
             }
         end
-        local result = rt.start(handle_id, {
+        local ok_start, result = pcall(rt.start, handle_id, {
             filters = session.filters,
             cwd = vim.fn.getcwd(),
             calls = has_scope(session, "calls"),
@@ -558,26 +617,75 @@ function M.start(opts)
                 end
             end,
         })
-        if type(result) == "table" and result.error then
+        if not ok_start then
             detach_collectors(session)
             sessions[handle_id] = nil
-            return { error = result.error }
+            return {
+                error = {
+                    code = "collector_install_failed",
+                    message = "Lua runtime collector failed to start",
+                },
+            }
+        end
+        if type(result) ~= "table" or result.error then
+            detach_collectors(session)
+            sessions[handle_id] = nil
+            return {
+                error = (type(result) == "table" and result.error) or {
+                    code = "collector_install_failed",
+                    message = "Lua runtime collector returned no receipt",
+                },
+            }
         end
         session.runtime_mod = rt
         session.runtime_active = true
         session.runtime_start = result
         runtime_started = result
     end
-    if has_scope(session, "events") then
-        install_events(session)
+    local ok_install = pcall(function()
+        if has_scope(session, "events") then
+            install_events(session)
+        end
+    end)
+    if not ok_install then
+        detach_collectors(session)
+        sessions[handle_id] = nil
+        return {
+            error = {
+                code = "collector_install_failed",
+                message = "event collector failed to start",
+            },
+        }
     end
     local keys_available = false
     if has_scope(session, "keys") then
-        keys_available = install_keys(session)
+        local ok_keys, installed = pcall(install_keys, session)
+        keys_available = ok_keys and installed == true
+        if not keys_available then
+            detach_collectors(session)
+            sessions[handle_id] = nil
+            return {
+                error = {
+                    code = "unsupported_capability",
+                    message = "approved key capture is unavailable in this target",
+                },
+            }
+        end
     end
     if has_scope(session, "errors") then
-        install_errors(session)
+        local ok_errors = pcall(install_errors, session)
+        if not ok_errors then
+            detach_collectors(session)
+            sessions[handle_id] = nil
+            return {
+                error = {
+                    code = "collector_install_failed",
+                    message = "error collector failed to start",
+                },
+            }
+        end
     end
+    session.state = "active"
     local coverage = {
         caught_exceptions = "caught Lua exceptions without a message are not observable in message history",
         ui = "UI frames are retained by the MCP server frame history and are not queued as target events",
@@ -647,6 +755,7 @@ function M.release(handle_id, reason)
     session.entries = nil
     session.entry_sizes = nil
     session.messages_prev = nil
+    session.messages_baseline = nil
     return { released = true, handle_id = handle_id, reason = reason }
 end
 

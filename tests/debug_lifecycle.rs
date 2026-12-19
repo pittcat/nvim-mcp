@@ -669,3 +669,81 @@ async fn l04_delayed_cleanup_is_pending_and_late_receipt_does_not_change_new_ses
     driver.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn l05_local_stop_after_lost_mcp_destroys_target_queue_by_read_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let target = start_target(dir.path(), "lost-local-stop")?;
+    let mut observer = McpSession::start().await?;
+    let observer_conn = connect(&mut observer, &target).await?;
+    setup_user_baseline(&mut observer, &observer_conn).await?;
+    let mut main = McpSession::start().await?;
+    let conn = connect(&mut main, &target).await?;
+    set_allow(&mut main, &conn).await?;
+    let (_session_id, handle) = start_capture(&mut main, &conn, &["events", "errors"]).await?;
+    let before = resource_probe(&mut observer, &observer_conn, &handle).await?;
+    assert_eq!(before["recorder_state"], json!("active"), "{before}");
+
+    // The MCP server disappears without releasing its target-side owner. The
+    // marker is inserted while the target lease is still active, then local
+    // stop freezes the queue with evidence that must survive the read window
+    // until the target's own retention timer destroys it.
+    main.force_kill().await;
+    let marked = exec_lua(
+        &mut observer,
+        &observer_conn,
+        "local ui = require('nvim-mcp.ui'); return ui.capture_mark('l05-marker').marked",
+    )
+    .await?;
+    assert_eq!(marked, json!(true));
+    let stopped = exec_lua(
+        &mut observer,
+        &observer_conn,
+        "local ui = require('nvim-mcp.ui'); return ui.capture_local_stop().stopped",
+    )
+    .await?;
+    assert_eq!(stopped, json!(true));
+    let retained = resource_probe(&mut observer, &observer_conn, &handle).await?;
+    assert_eq!(retained["recorder_state"], json!("stopped"), "{retained}");
+    assert!(
+        retained["recorder_retained"].as_u64().unwrap_or(0) >= 1,
+        "frozen target queue was discarded before the read window: {retained}"
+    );
+
+    // Local stop starts an independent retention timer; by the read deadline
+    // the queue must be gone even though no MCP client can send a release.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(66);
+    let final_probe = loop {
+        let probe = resource_probe(&mut observer, &observer_conn, &handle).await?;
+        if probe["recorder_state"] == json!("absent") {
+            break probe;
+        }
+        if Instant::now() >= deadline {
+            break probe;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(
+        final_probe["recorder_state"],
+        json!("absent"),
+        "local stop retained target queue beyond read deadline: {final_probe}"
+    );
+    assert_eq!(final_probe["capture_active"], json!(false), "{final_probe}");
+    assert!(
+        elapsed >= Duration::from_secs(55) && elapsed <= Duration::from_secs(66),
+        "target queue retention ended at unexpected time: {elapsed:?}"
+    );
+    println!(
+        "U5_L05 {}",
+        json!({
+            "elapsed_ms": elapsed.as_millis() as u64,
+            "retained_after_stop": retained,
+            "final": final_probe,
+        })
+    );
+    observer.close().await;
+    Ok(())
+}

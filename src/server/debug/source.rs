@@ -249,35 +249,29 @@ impl SourceRegistry {
             let Some(normalized) = normalize_path(&raw, registry.cwd.as_deref()) else {
                 continue;
             };
-            registry.exact.push(normalized.clone());
-            let canonical = std::fs::canonicalize(&normalized).ok();
-            if let Some(canonical) = canonical {
-                if canonical != normalized {
-                    registry.exact.push(canonical.clone());
-                }
-                registry.baselines.insert(
-                    path_string(&canonical),
-                    Baseline {
-                        fingerprint: fingerprint(&canonical),
-                    },
-                );
-            } else {
-                registry.baselines.insert(
-                    path_string(&normalized),
-                    Baseline {
-                        fingerprint: fingerprint(&normalized),
-                    },
-                );
+            // Authorization binds the real path after resolving symlinks.
+            // A path that cannot be resolved is not authorized by fallback.
+            let Ok(canonical) = std::fs::canonicalize(&normalized) else {
+                continue;
+            };
+            if !registry.exact.contains(&canonical) {
+                registry.exact.push(canonical.clone());
             }
+            registry.baselines.insert(
+                path_string(&canonical),
+                Baseline {
+                    fingerprint: fingerprint(&canonical),
+                },
+            );
         }
         for raw in roots {
             let Some(normalized) = normalize_path(&raw, registry.cwd.as_deref()) else {
                 continue;
             };
-            registry.roots.push(normalized.clone());
-            if let Ok(canonical) = std::fs::canonicalize(&normalized)
-                && canonical != normalized
-            {
+            let Ok(canonical) = std::fs::canonicalize(&normalized) else {
+                continue;
+            };
+            if !registry.roots.contains(&canonical) {
                 registry.roots.push(canonical);
             }
         }
@@ -288,22 +282,15 @@ impl SourceRegistry {
             let Some(normalized) = normalize_path(&raw, registry.cwd.as_deref()) else {
                 continue;
             };
-            let canonical = std::fs::canonicalize(&normalized).ok();
-            if let Some(canonical) = canonical {
-                registry
-                    .baselines
-                    .entry(path_string(&canonical))
-                    .or_insert_with(|| Baseline {
-                        fingerprint: fingerprint(&canonical),
-                    });
-            } else {
-                registry
-                    .baselines
-                    .entry(path_string(&normalized))
-                    .or_insert_with(|| Baseline {
-                        fingerprint: fingerprint(&normalized),
-                    });
-            }
+            let Ok(canonical) = std::fs::canonicalize(&normalized) else {
+                continue;
+            };
+            registry
+                .baselines
+                .entry(path_string(&canonical))
+                .or_insert_with(|| Baseline {
+                    fingerprint: fingerprint(&canonical),
+                });
         }
         registry
     }
@@ -311,7 +298,7 @@ impl SourceRegistry {
     /// Compare a file against its capture-start baseline when one exists.
     pub fn baseline_check(&self, file: &Path) -> Option<bool> {
         let normalized = normalize_path(file.to_str()?, self.cwd.as_deref())?;
-        let canonical = std::fs::canonicalize(&normalized).unwrap_or(normalized.clone());
+        let canonical = std::fs::canonicalize(&normalized).ok()?;
         let baseline = self.baseline_for(&normalized, &canonical)?;
         let current = fingerprint(&canonical);
         Some(match (&baseline.fingerprint.digest, &current.digest) {
@@ -495,10 +482,30 @@ impl SourceRegistry {
             object.insert("source_identity".to_string(), identity.clone());
             return;
         }
-        let canonical = std::fs::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone());
+        let canonical = match std::fs::canonicalize(&normalized) {
+            Ok(canonical) => canonical,
+            Err(_) => {
+                let identity = json!({
+                    "source": source,
+                    "raw_path": normalized_string,
+                    "path": Value::Null,
+                    "symlink": false,
+                    "included": false,
+                    "status": "path_unresolved",
+                    "verified": false,
+                    "loaded_version": "unverified",
+                    "reason": "source path could not be resolved; no lexical fallback identity is used",
+                    "digest": Value::Null,
+                });
+                self.identity_cache
+                    .insert(normalized_string, identity.clone());
+                object.insert("source_identity".to_string(), identity);
+                return;
+            }
+        };
         let canonical_string = path_string(&canonical);
         let symlink = canonical != normalized;
-        let included = self.is_included(&normalized) || self.is_included(&canonical);
+        let included = self.is_included(&canonical);
         let record = self.observe(
             &source,
             &normalized_string,

@@ -1434,3 +1434,405 @@ return M
     session.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn b07_canonical_breakpoint_authorization_and_reload_without_list()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let allowed = dir.path().join("allowed");
+    let allowed_prefix = dir.path().join("allowed2");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&allowed)?;
+    fs::create_dir_all(&allowed_prefix)?;
+    fs::create_dir_all(&outside)?;
+    let fixture = allowed.join("f.lua");
+    let source = "local M = {}\nfunction M.run()\n    local config = { width = 7 }\n    local marker = config.width -- b07-hit\n    return marker\nend\nreturn M\n";
+    fs::write(&fixture, source)?;
+    let hit_line = line_of(source, "b07-hit");
+    let outside_file = outside.join("outside.lua");
+    fs::write(
+        &outside_file,
+        "local M = {}\nfunction M.run()\n    local config = { width = 9 }\n    return config.width -- escape\nend\nreturn M\n",
+    )?;
+    let escape_line = line_of(&fs::read_to_string(&outside_file)?, "-- escape");
+    let escaped_link = allowed.join("link.lua");
+    symlink(&outside_file, &escaped_link)?;
+    let outside_dir_file = outside.join("g.lua");
+    fs::write(&outside_dir_file, source)?;
+    let escaped_dir = allowed.join("dirlink");
+    symlink(&outside, &escaped_dir)?;
+    let prefix_file = allowed_prefix.join("h.lua");
+    fs::write(&prefix_file, source)?;
+    let legal_link = allowed.join("legal.lua");
+    symlink(&fixture, &legal_link)?;
+    let missing = allowed.join("missing.lua");
+
+    let target = start_target(dir.path(), "b07")?;
+    let mut session = McpSession::start().await?;
+    let conn = connect(&mut session, &target).await?;
+    set_allow(&mut session, &conn).await?;
+    let started = session
+        .call(
+            "debug_session",
+            json!({
+                "action": "start",
+                "connection_id": conn,
+                "capture": ["variables"],
+                "duration_ms": 60000,
+                "filters": {"variables": {"roots": [allowed.display().to_string()], "names": ["config", "width"]}}
+            }),
+        )
+        .await?;
+    let session_id = started["data"]["session_id"].as_str().unwrap().to_string();
+
+    for (path, line) in [
+        (&escaped_link, escape_line),
+        (&escaped_dir.join("g.lua"), hit_line),
+        (&prefix_file, hit_line),
+        (&missing, 1),
+    ] {
+        let error = breakpoint_error(&mut session, &session_id, path, line, None).await?;
+        assert!(
+            error.contains("path_outside_scope") || error.contains("source_missing"),
+            "unauthorized path accepted {}: {error}",
+            path.display()
+        );
+    }
+
+    let legal =
+        set_breakpoint(&mut session, &session_id, &legal_link, hit_line, None, None).await?;
+    assert_eq!(legal["data"]["state"], json!("pending"), "{legal}");
+    let path_text = lua_string(&legal_link);
+    let ran = exec_lua(
+        &mut session,
+        &conn,
+        &format!("local M = dofile({path_text}); return M.run()"),
+    )
+    .await?;
+    assert_eq!(ran, json!(7), "{ran}");
+    let hit = wait_for_hit(&mut session, &session_id, 0).await?;
+    assert_eq!(hit["source_changed"].as_bool(), None, "{hit}");
+    let hit_id = hit["hit_id"].as_str().unwrap().to_string();
+    let frames = stack_call(
+        &mut session,
+        json!({"action": "frames", "session_id": session_id, "hit_id": hit_id}),
+    )
+    .await?;
+    let frame_file = frames["data"]["frames"][0]["file"].as_str().unwrap_or("");
+    assert!(
+        frame_file == legal_link.to_string_lossy().as_ref()
+            || frame_file == fs::canonicalize(&legal_link)?.to_string_lossy().as_ref(),
+        "unexpected frame file {frame_file}: {frames}"
+    );
+    stop_and_clear(&mut session, &session_id).await?;
+
+    // Bind two breakpoints, modify and reload one file without listing first.
+    let changed_file = allowed.join("changed.lua");
+    let changed_source = "local M = {}\nfunction M.run()\n    local config = { width = 7 }\n    local marker = config.width -- b07-changed\n    return marker\nend\nreturn M\n";
+    fs::write(&changed_file, changed_source)?;
+    let changed_line = line_of(changed_source, "b07-changed");
+    let stable_file = allowed.join("stable.lua");
+    fs::write(&stable_file, changed_source)?;
+    let started2 = session
+        .call(
+            "debug_session",
+            json!({
+                "action": "start",
+                "connection_id": conn,
+                "capture": ["variables"],
+                "duration_ms": 60000,
+                "filters": {"variables": {"roots": [allowed.display().to_string()], "names": ["config", "width"]}}
+            }),
+        )
+        .await?;
+    let session2 = started2["data"]["session_id"].as_str().unwrap().to_string();
+    let changed_set = set_breakpoint(
+        &mut session,
+        &session2,
+        &changed_file,
+        changed_line,
+        None,
+        None,
+    )
+    .await?;
+    let stable_set = set_breakpoint(
+        &mut session,
+        &session2,
+        &stable_file,
+        changed_line,
+        None,
+        None,
+    )
+    .await?;
+    let stable_bp = stable_set["data"]["breakpoint_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        &changed_file,
+        changed_source.replace("width = 7", "width = 8"),
+    )?;
+    let changed_path = lua_string(&changed_file);
+    let reloaded = exec_lua(
+        &mut session,
+        &conn,
+        &format!("local M = dofile({changed_path}); return M.run()"),
+    )
+    .await?;
+    assert_eq!(reloaded, json!(8), "{reloaded}");
+    let changed_hit = wait_for_hit(&mut session, &session2, 0).await?;
+    assert_eq!(
+        changed_hit["breakpoint_id"], changed_set["data"]["breakpoint_id"],
+        "{changed_hit}"
+    );
+    assert_eq!(changed_hit["source_changed"], json!(true), "{changed_hit}");
+    assert_eq!(changed_hit["valid"], json!(false), "{changed_hit}");
+    let changed_hit_id = changed_hit["hit_id"].as_str().unwrap().to_string();
+    let refused = stack_call_raw(
+        &mut session,
+        json!({"action": "frames", "session_id": session2, "hit_id": changed_hit_id}),
+    )
+    .await?;
+    assert!(refused.contains("source_changed"), "{refused}");
+
+    let stable_path = lua_string(&stable_file);
+    let stable_ran = exec_lua(
+        &mut session,
+        &conn,
+        &format!("local M = dofile({stable_path}); return M.run()"),
+    )
+    .await?;
+    assert_eq!(stable_ran, json!(7), "{stable_ran}");
+    let after = changed_hit["receive_seq"].as_u64().unwrap_or(0);
+    let stable_hit = wait_for_hit(&mut session, &session2, after).await?;
+    assert_eq!(
+        stable_hit["breakpoint_id"],
+        json!(stable_bp),
+        "{stable_hit}"
+    );
+    assert_eq!(stable_hit["source_changed"].as_bool(), None, "{stable_hit}");
+    let stable_hit_id = stable_hit["hit_id"].as_str().unwrap().to_string();
+    let stable_frames = stack_call(
+        &mut session,
+        json!({"action": "frames", "session_id": session2, "hit_id": stable_hit_id}),
+    )
+    .await?;
+    assert!(
+        stable_frames["data"]["frame_count"].as_u64().unwrap_or(0) >= 1,
+        "{stable_frames}"
+    );
+    assert_eq!(
+        stable_frames["data"]["hit_id"],
+        json!(stable_hit_id),
+        "{stable_frames}"
+    );
+
+    stop_and_clear(&mut session, &session2).await?;
+    session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b08_nested_values_and_unauthorized_frames_are_filtered_everywhere()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path().join("b08.lua");
+    let source = r#"local M = {}
+local up = { width = 9, apiKey = "UP_CANARY", nested = { private_key = "DEEP_CANARY" } }
+function M.run()
+    local config = setmetatable(
+        { token = "NESTED_CANARY", apiKey = "API_CANARY", private_key = "PRIV_CANARY", width = 7, nested = { secret = "NESTED_SECRET", ok = 5 } },
+        { __index = function() _G.B08_META = (_G.B08_META or 0) + 1; return 0 end }
+    )
+    local marker = config.width -- b08-hit
+    config.width = 99
+    _G.B08_CONFIG = config
+    _G.B08_UP = up
+    return marker + up.width
+end
+return M
+"#;
+    fs::write(&fixture, source)?;
+    let hit_line = line_of(source, "b08-hit");
+    let caller = dir.path().join("caller.lua");
+    fs::write(
+        &caller,
+        format!(
+            "local config = 'CALLER_CANARY'\nlocal M = dofile({})\nlocal result = M.run()\nreturn result\n",
+            lua_string(&fixture)
+        ),
+    )?;
+    let target = start_target(dir.path(), "b08")?;
+    let mut session = McpSession::start().await?;
+    let conn = connect(&mut session, &target).await?;
+    set_allow(&mut session, &conn).await?;
+    exec_lua(&mut session, &conn, "vim.g.B08_META = 0; return true").await?;
+    let session_id = start_variables(&mut session, &conn, &[&fixture], &["config", "up"]).await?;
+    let set = set_breakpoint(&mut session, &session_id, &fixture, hit_line, None, None).await?;
+    assert_eq!(set["data"]["state"], json!("pending"), "{set}");
+    let caller_path = lua_string(&caller);
+    let result = exec_lua(
+        &mut session,
+        &conn,
+        &format!("return dofile({caller_path})"),
+    )
+    .await?;
+    assert_eq!(result, json!(16), "{result}");
+    let hit = wait_for_hit(&mut session, &session_id, 0).await?;
+    let hit_id = hit["hit_id"].as_str().unwrap().to_string();
+
+    // Target hit copy must already be filtered before Rust sees it.
+    let handle_id = session
+        .call(
+            "debug_session",
+            json!({"action": "status", "session_id": session_id}),
+        )
+        .await?["data"]["handle_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let raw_dump = exec_lua(
+        &mut session,
+        &conn,
+        &format!("return require('nvim-mcp.runtime').hit_dump('{handle_id}')"),
+    )
+    .await?;
+    let raw_text = serde_json::to_string(&raw_dump)?;
+    for canary in [
+        "NESTED_CANARY",
+        "API_CANARY",
+        "PRIV_CANARY",
+        "NESTED_SECRET",
+        "UP_CANARY",
+        "DEEP_CANARY",
+        "CALLER_CANARY",
+    ] {
+        assert!(
+            !raw_text.contains(canary),
+            "target hit copy leaked {canary}: {raw_text}"
+        );
+    }
+
+    let frames = stack_call(
+        &mut session,
+        json!({"action": "frames", "session_id": session_id, "hit_id": hit_id}),
+    )
+    .await?;
+    let frame_list = frames["data"]["frames"].as_array().unwrap();
+    let authorized_frame = frame_list
+        .iter()
+        .find(|frame| frame["file"].as_str() == Some(fixture.to_string_lossy().as_ref()))
+        .expect("authorized frame missing");
+    let caller_frame = frame_list
+        .iter()
+        .find(|frame| frame["file"].as_str() == Some(caller.to_string_lossy().as_ref()))
+        .unwrap_or_else(|| panic!("caller frame missing: {frames}"));
+    assert_eq!(
+        caller_frame["restricted_reason"],
+        json!("frame_outside_authorized_scope"),
+        "{caller_frame}"
+    );
+    let authorized_frame_id = authorized_frame["frame_id"].as_str().unwrap().to_string();
+    let caller_frame_id = caller_frame["frame_id"].as_str().unwrap().to_string();
+    let scopes = stack_call(
+        &mut session,
+        json!({"action": "scopes", "session_id": session_id, "hit_id": hit_id, "frame_id": authorized_frame_id}),
+    )
+    .await?;
+    let locals_ref = scopes["data"]["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["name"] == json!("locals"))
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let upvalues_ref = scopes["data"]["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["name"] == json!("upvalues"))
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let locals = stack_call(
+        &mut session,
+        json!({"action": "variables", "session_id": session_id, "hit_id": hit_id, "frame_id": authorized_frame_id, "ref": locals_ref}),
+    )
+    .await?;
+    let upvalues = stack_call(
+        &mut session,
+        json!({"action": "variables", "session_id": session_id, "hit_id": hit_id, "frame_id": authorized_frame_id, "ref": upvalues_ref}),
+    )
+    .await?;
+    let caller_scopes = stack_call(
+        &mut session,
+        json!({"action": "scopes", "session_id": session_id, "hit_id": hit_id, "frame_id": caller_frame_id}),
+    )
+    .await?;
+    assert!(
+        caller_scopes["data"]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|scope| scope["count"] == json!(0)),
+        "caller scopes were not restricted: {caller_scopes}"
+    );
+    let locals_config = locals["data"]["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == json!("config"))
+        .expect("authorized config missing");
+    assert_eq!(
+        table_entry(&locals_config["value"], "width").unwrap()["value"],
+        json!(7),
+        "{locals_config}"
+    );
+    assert_eq!(table_entry(&locals_config["value"], "token"), None);
+    assert_eq!(table_entry(&locals_config["value"], "apiKey"), None);
+    assert_eq!(table_entry(&locals_config["value"], "private_key"), None);
+    let nested = table_entry(&locals_config["value"], "nested").unwrap();
+    assert_eq!(table_entry(nested, "secret"), None);
+    assert_eq!(table_entry(nested, "ok").unwrap()["value"], json!(5));
+    let up_item = upvalues["data"]["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == json!("up"))
+        .expect("authorized upvalue missing");
+    assert_eq!(
+        table_entry(&up_item["value"], "width").unwrap()["value"],
+        json!(9)
+    );
+    assert_eq!(table_entry(&up_item["value"], "apiKey"), None);
+    let all_text = serde_json::to_string(&(frames, scopes, locals, upvalues))?;
+    for canary in [
+        "NESTED_CANARY",
+        "API_CANARY",
+        "PRIV_CANARY",
+        "NESTED_SECRET",
+        "UP_CANARY",
+        "DEEP_CANARY",
+        "CALLER_CANARY",
+    ] {
+        assert!(!all_text.contains(canary), "MCP response leaked {canary}");
+    }
+    // Hit-time snapshot is unchanged after mutating the original table and no
+    // metamethod ran during capture or reads.
+    let meta = exec_lua(
+        &mut session,
+        &conn,
+        "return { hits = vim.g.B08_META, width = _G.B08_CONFIG.width, up_width = _G.B08_UP.width }",
+    )
+    .await?;
+    assert_eq!(meta["hits"], json!(0), "metamethod invoked: {meta}");
+    assert_eq!(meta["width"], json!(99), "{meta}");
+    assert_eq!(meta["up_width"], json!(9), "{meta}");
+    stop_and_clear(&mut session, &session_id).await?;
+    session.close().await;
+    Ok(())
+}

@@ -419,6 +419,8 @@ ssh -T -o BatchMode=yes nvim-remote -- sh -c 'cd "$HOME/project" && ls -l /tmp/n
 | Non-JSON text before the MCP frame | A login shell banner polluted stdout. Use a silent non-interactive shell or fixed command; the MCP handshake fails diagnostically and must not be worked around by redirecting to a local server |
 | `get_targets` returns several remote sockets | Compare remote PID, cwd and buffer with `inspect_instance`; ask the user if still ambiguous. Do not pick the first |
 | `debug_session` reports `plugin_missing` | Install/enable the nvim-mcp plugin on the remote Neovim; do not answer consent locally |
+| `debug_session` reports `plugin_incompatible` with a protocol-2 plugin | Update `lua/nvim-mcp` on the remote Neovim; protocol 2 cannot guarantee redacted error and range-pinned frame evidence, so the server refuses before reservation |
+| Local stop runs while the MCP client is gone | The remote target starts its own retention timer and destroys the temporary capture queue by the read deadline; verify cleanup independently instead of assuming the dead client released it |
 | SSH disconnects during a wait | The remote server exits and remote lease cleanup releases its owned collectors; on reconnect, re-run target discovery and request a new capture authorization rather than reusing any old session or handle |
 
 ### Remote live capture and replay
@@ -427,9 +429,14 @@ All `debug_session` confirmation prompts appear on the remote Neovim UI; the
 local user does not see or approve them locally. Remote paths with spaces or
 non-ASCII characters are resolved on the remote host, and `debug_sandbox` /
 `debug_reproduce_issue` create and destroy their temporary files there, not
-on the local filesystem. Record the remote host alias, remote version and
-cleanup receipt in the report; never describe a loopback SSH test as proof of
-separate-host filesystem isolation.
+on the local filesystem. Authorized files and roots are canonicalized on the
+remote host before breakpoint or variable binding; a symlink under an approved
+root that points outside is rejected there, never reinterpreted locally.
+Capture evidence keeps only redacted error metadata and bounded range-pinned
+UI frames, and an expired or cleared capture draft is rejected on the remote
+server before any replay step starts. Record the remote host alias, remote
+version and cleanup receipt in the report; never describe a loopback SSH test
+as proof of separate-host filesystem isolation.
 
 ## Diagnostics Workflows
 
