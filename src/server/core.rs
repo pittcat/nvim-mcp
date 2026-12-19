@@ -270,6 +270,9 @@ pub struct NeovimMcpServer {
     stale_connections: Arc<DashMap<String, StaleConnection>>,
     /// Per-session MCP resource subscriptions and their target event tasks.
     pub(crate) subscriptions: SubscriptionManager,
+    /// Fixed local authorization ceiling for automatic prompt dismissal. Set
+    /// by the user before the server starts; tool requests cannot widen it.
+    prompt_recovery_grant: bool,
 }
 
 impl NeovimMcpServer {
@@ -297,7 +300,20 @@ impl NeovimMcpServer {
             }),
             stale_connections: Arc::new(DashMap::new()),
             subscriptions: SubscriptionManager::new(),
+            prompt_recovery_grant: false,
         }
+    }
+
+    /// Fix the local prompt recovery authorization ceiling for this server.
+    /// This is a local configuration choice made before serving; per-request
+    /// parameters can only narrow it.
+    pub fn with_prompt_recovery(mut self, enabled: bool) -> Self {
+        self.prompt_recovery_grant = enabled;
+        self
+    }
+
+    pub fn prompt_recovery_granted(&self) -> bool {
+        self.prompt_recovery_grant
     }
 
     /// Remove expired stale records. Newest entries survive capacity eviction.
@@ -884,7 +900,8 @@ impl NeovimMcpServer {
             .as_ref()
             .map(|startup| startup.targets.clone())
             .unwrap_or_else(|| self.startup_targets());
-        let mut server = NeovimMcpServer::with_connect_mode(self.connect_mode.clone());
+        let mut server = NeovimMcpServer::with_connect_mode(self.connect_mode.clone())
+            .with_prompt_recovery(self.prompt_recovery_grant);
         if !targets.is_empty() {
             server.startup = Some(Arc::new(SessionStartup {
                 targets,

@@ -2415,6 +2415,12 @@ impl Sandbox {
         self.terminal.clone()
     }
 
+    /// Whether this experiment owns the only input surface for a prompt
+    /// recovery proof: a persistent attached UI or its managed terminal.
+    pub fn has_exclusive_prompt_ui(&self) -> bool {
+        self.ui.is_persistent() || self.terminal.is_some()
+    }
+
     pub fn root_path(&self) -> Option<&Path> {
         self.root.as_ref().map(|root| root.path())
     }

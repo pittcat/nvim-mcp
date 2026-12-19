@@ -81,9 +81,21 @@ pub enum Step {
     /// Open a file that lives in the experiment's private working directory.
     Open { path: String },
     /// Run a Lua chunk. The first returned value is reported.
-    Lua { code: String },
+    Lua {
+        code: String,
+        /// Directly submitted steps may request guarded dismissal of a
+        /// confirmed hit-enter prompt; recorded drafts cannot carry it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_dismiss: Option<bool>,
+    },
     /// Run an Ex command.
-    Command { command: String },
+    Command {
+        command: String,
+        /// Directly submitted steps may request guarded dismissal of a
+        /// confirmed hit-enter prompt; recorded drafts cannot carry it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_dismiss: Option<bool>,
+    },
     /// Fire an autocommand event.
     Trigger {
         event: String,
@@ -3856,6 +3868,370 @@ async fn screen_assert_step(
         }
     }
 }
+const EXPERIMENT_PROMPT_WATCH_LUA: &str = r#"
+local watch = package.loaded["nvim_mcp_prompt_watch"]
+if watch then
+    return { data = { installed = true, reused = true } }
+end
+watch = { input_seq = 0, prompt_sequence = 0, consumed = 0 }
+package.loaded["nvim_mcp_prompt_watch"] = watch
+local ns = vim.api.nvim_create_namespace("nvim_mcp_prompt_watch")
+local ok = pcall(vim.on_key, function()
+    watch.input_seq = watch.input_seq + 1
+end, ns)
+if not ok then
+    package.loaded["nvim_mcp_prompt_watch"] = nil
+    return { error = { code = "prompt_watch_unavailable", message = "prompt input watch is unavailable" } }
+end
+return { data = { installed = true, reused = false } }
+"#;
+
+const EXPERIMENT_PROMPT_IDENTITY_LUA: &str = r#"
+local watch = package.loaded["nvim_mcp_prompt_watch"] or {}
+local mode = vim.api.nvim_get_mode()
+return {
+    data = {
+        mode = mode.mode,
+        blocking = mode.blocking,
+        mode1 = vim.fn.mode(1),
+        statusmsg = tostring(vim.v.statusmsg or ""),
+        window = vim.api.nvim_get_current_win(),
+        buffer = vim.api.nvim_get_current_buf(),
+        state = vim.fn.state(),
+        input_seq = watch.input_seq or 0,
+        prompt_sequence = watch.prompt_sequence or 0,
+    },
+}
+"#;
+
+const EXPERIMENT_PROMPT_CONSUME_LUA: &str = r#"
+local params = vim.json.decode(...)
+local expected = params.expected
+local watch = package.loaded["nvim_mcp_prompt_watch"] or {}
+local function read()
+    local mode = vim.api.nvim_get_mode()
+    return {
+        mode = mode.mode,
+        blocking = mode.blocking,
+        mode1 = vim.fn.mode(1),
+        statusmsg = tostring(vim.v.statusmsg or ""),
+        window = vim.api.nvim_get_current_win(),
+        buffer = vim.api.nvim_get_current_buf(),
+        state = vim.fn.state(),
+        input_seq = watch.input_seq or 0,
+        prompt_sequence = watch.prompt_sequence or 0,
+    }
+end
+local current = read()
+if type(expected) ~= "table" then
+    return { data = { performed = false, reason = "invalid_expected" } }
+end
+for _, key in ipairs({
+    "mode",
+    "blocking",
+    "mode1",
+    "statusmsg",
+    "window",
+    "buffer",
+    "state",
+    "input_seq",
+    "prompt_sequence",
+}) do
+    if current[key] ~= expected[key] then
+        return { data = { performed = false, reason = "prompt_changed", current = current } }
+    end
+end
+if current.mode ~= "r" then
+    return { data = { performed = false, reason = "not_hit_enter", current = current } }
+end
+local again = read()
+if again.mode ~= current.mode
+    or again.blocking ~= current.blocking
+    or again.statusmsg ~= current.statusmsg
+    or again.input_seq ~= current.input_seq
+    or again.prompt_sequence ~= current.prompt_sequence
+then
+    return { data = { performed = false, reason = "prompt_changed", current = again } }
+end
+vim.api.nvim_input("\r")
+watch.consumed = (watch.consumed or 0) + 1
+return {
+    data = {
+        performed = true,
+        sent = "\r",
+        identity = current,
+        consumed_total = watch.consumed,
+    },
+}
+"#;
+
+fn attach_step_action(data: &mut Value, action: Value) {
+    if let Some(object) = data.as_object_mut() {
+        object.insert("action".to_string(), action);
+    }
+}
+
+fn experiment_refusal_action(reason: &str, source: &str) -> Value {
+    json!({
+        "attempted": false,
+        "performed": false,
+        "reason": reason,
+        "source": source,
+    })
+}
+
+async fn experiment_prompt_identity(sandbox: &Sandbox) -> Option<Value> {
+    sandbox
+        .eval(
+            EXPERIMENT_PROMPT_IDENTITY_LUA,
+            &json!({}),
+            Duration::from_millis(500),
+        )
+        .await
+        .ok()
+        .and_then(|value| value.get("data").cloned())
+}
+
+async fn experiment_consume_prompt(sandbox: &Sandbox, expected: &Value) -> Value {
+    let result = sandbox
+        .eval(
+            EXPERIMENT_PROMPT_CONSUME_LUA,
+            &json!({ "expected": expected }),
+            Duration::from_millis(500),
+        )
+        .await;
+    let data = match result {
+        Ok(value) => value.get("data").cloned(),
+        Err(_) => None,
+    };
+    let Some(data) = data else {
+        return json!({
+            "attempted": true,
+            "performed": false,
+            "reason": "consume_outcome_unknown",
+            "source": "experiment_guarded_consume",
+        });
+    };
+    let performed = data.get("performed").and_then(Value::as_bool) == Some(true);
+    let reason = if performed {
+        "consumed".to_string()
+    } else {
+        data.get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("consume_refused")
+            .to_string()
+    };
+    let mut action = json!({
+        "attempted": true,
+        "performed": performed,
+        "reason": reason,
+        "source": "experiment_guarded_consume",
+        "sent": if performed { json!("enter") } else { Value::Null },
+    });
+    if let Some(object) = expected.as_object() {
+        action["prompt"] = json!({
+            "mode": object.get("mode"),
+            "blocking": object.get("blocking"),
+            "input_seq": object.get("input_seq"),
+        });
+    }
+    action
+}
+
+/// Run a directly submitted Lua/Command step with prompt monitoring and at
+/// most one guarded dismissal. The experiment handle owns the only input
+/// surface; recorded drafts are rejected before reaching this function.
+async fn run_monitored_step(
+    sandbox: &Sandbox,
+    lua: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<(Value, Value), (StepStatus, String, Value)> {
+    if !sandbox.has_exclusive_prompt_ui() {
+        let action = experiment_refusal_action("manual_required", "experiment_monitor");
+        return Err((
+            StepStatus::Error,
+            "auto_dismiss requires an exclusive experiment UI (persistent or terminal backend); manual_required"
+                .to_string(),
+            json!({
+                "error_type": "manual_required",
+                "status": "not_started",
+                "action": action,
+            }),
+        ));
+    }
+    if let Err(error) = sandbox
+        .eval(
+            EXPERIMENT_PROMPT_WATCH_LUA,
+            &json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+    {
+        return Err((
+            StepStatus::Error,
+            format!("prompt watch is unavailable: {error}"),
+            json!({
+                "error_type": "manual_required",
+                "status": "not_started",
+                "action": experiment_refusal_action("prompt_watch_unavailable", "experiment_monitor"),
+            }),
+        ));
+    }
+    let baseline = sandbox
+        .client()
+        .get_editor_mode(Duration::from_millis(200))
+        .await;
+    match baseline {
+        Ok(mode) => {
+            let interpretation =
+                crate::server::tools::interpret_editor_mode(&mode.mode, mode.blocking);
+            let sample = json!({
+                "status": "observed",
+                "source": "nvim_get_mode",
+                "sampled_at_ms": chrono::Utc::now().timestamp_millis().max(0),
+                "mode": mode.mode,
+                "blocking": mode.blocking,
+                "interpretation": interpretation,
+            });
+            if interpretation["requires_user_input"] == json!(true) {
+                return Err((
+                    StepStatus::Error,
+                    "an interactive prompt already exists; step was not sent".to_string(),
+                    json!({
+                        "error_type": "existing_prompt",
+                        "status": "not_started",
+                        "editor": sample,
+                        "action": experiment_refusal_action("existing_prompt", "experiment_monitor"),
+                    }),
+                ));
+            }
+        }
+        Err(error) => {
+            return Err((
+                StepStatus::Error,
+                format!("the editor baseline could not be observed; step was not sent: {error}"),
+                json!({
+                    "error_type": "baseline_unavailable",
+                    "status": "not_started",
+                    "probe_error": error.kind(),
+                    "action": experiment_refusal_action("baseline_unavailable", "experiment_monitor"),
+                }),
+            ));
+        }
+    }
+
+    let mut rpc = Box::pin(sandbox.eval(lua, &params, timeout));
+    let started = tokio::time::Instant::now();
+    let mut next_probe = started + Duration::from_millis(500);
+    let mut candidate: Option<(String, bool, tokio::time::Instant, Option<Value>)> = None;
+    let mut decision_made = false;
+    let mut action: Option<Value> = None;
+    let mut auto_blocked = false;
+    let mut saw_prompt = false;
+
+    let rpc_result = loop {
+        tokio::select! {
+            result = &mut rpc => break result,
+            _ = tokio::time::sleep_until(next_probe) => {
+                let mode_result = sandbox.client().get_editor_mode(Duration::from_millis(200)).await;
+                let now = tokio::time::Instant::now();
+                let mut interval = Duration::from_millis(500);
+                match mode_result {
+                    Ok(mode) => {
+                        let interpretation = crate::server::tools::interpret_editor_mode(&mode.mode, mode.blocking);
+                        let requires = interpretation["requires_user_input"] == json!(true);
+                        if requires {
+                            saw_prompt = true;
+                        }
+                        if mode.mode == "r" {
+                            let matching = candidate.as_ref().is_some_and(|(m, b, _, _)| m == &mode.mode && *b == mode.blocking);
+                            if !matching {
+                                let identity = experiment_prompt_identity(sandbox).await;
+                                candidate = Some((mode.mode.clone(), mode.blocking, now, identity));
+                                interval = Duration::from_millis(100);
+                            } else if now.saturating_duration_since(candidate.as_ref().unwrap().2) < Duration::from_millis(100) {
+                                interval = Duration::from_millis(100);
+                            } else {
+                                let identity = experiment_prompt_identity(sandbox).await;
+                                let stable = candidate.as_ref().unwrap().3.is_some() && identity.is_some() && candidate.as_ref().unwrap().3 == identity;
+                                if !stable {
+                                    candidate = Some((mode.mode.clone(), mode.blocking, now, identity));
+                                    interval = Duration::from_millis(100);
+                                } else {
+                                    let identity = identity.unwrap();
+                                    candidate = Some((mode.mode.clone(), mode.blocking, now, Some(identity.clone())));
+                                    if !decision_made {
+                                        decision_made = true;
+                                        let action_value = if auto_blocked {
+                                            experiment_refusal_action("probe_timeout", "probe")
+                                        } else {
+                                            experiment_consume_prompt(sandbox, &identity).await
+                                        };
+                                        action = Some(action_value);
+                                    }
+                                    interval = Duration::from_millis(100);
+                                }
+                            }
+                        } else {
+                            candidate = None;
+                            if requires && action.is_none() && !decision_made {
+                                decision_made = true;
+                                action = Some(experiment_refusal_action("not_hit_enter", "experiment_monitor"));
+                            }
+                            interval = Duration::from_millis(500);
+                        }
+                    }
+                    Err(crate::neovim::NeovimError::Timeout(_)) => {
+                        candidate = None;
+                        auto_blocked = true;
+                    }
+                    Err(_) => {
+                        candidate = None;
+                    }
+                }
+                next_probe = now + interval;
+            }
+        }
+    };
+
+    let final_action = action.unwrap_or_else(|| {
+        if saw_prompt {
+            experiment_refusal_action("prompt_changed", "experiment_monitor")
+        } else {
+            experiment_refusal_action("no_prompt_observed", "experiment_monitor")
+        }
+    });
+    match rpc_result {
+        Ok(value) => match probe_data(value) {
+            Ok(data) => Ok((data, final_action)),
+            Err((status, message)) => Err((
+                status,
+                message.clone(),
+                json!({
+                    "error_type": match status {
+                        StepStatus::Failed => "assertion_failed",
+                        StepStatus::Timeout => "timeout",
+                        StepStatus::Error => "step_error",
+                        StepStatus::Ok => "ok",
+                    },
+                    "message": message,
+                    "action": final_action,
+                }),
+            )),
+        },
+        Err(message) => Err((
+            StepStatus::Error,
+            message.clone(),
+            json!({
+                "error_type": "step_error",
+                "message": message,
+                "action": final_action,
+            }),
+        )),
+    }
+}
+
 async fn execute_step(
     sandbox: &Sandbox,
     index: usize,
@@ -3882,16 +4258,54 @@ async fn execute_step(
             }
             Err(e) => Err((StepStatus::Error, e)),
         },
-        Step::Lua { code } => {
-            match eval_step(sandbox, LUA_STEP, json!({ "code": code }), timeout).await {
-                Ok(value) => probe_data(value),
-                Err(e) => Err((StepStatus::Error, e)),
+        Step::Lua { code, auto_dismiss } => {
+            if auto_dismiss == &Some(true) {
+                match run_monitored_step(sandbox, LUA_STEP, json!({ "code": code }), timeout).await
+                {
+                    Ok((mut data, action)) => {
+                        attach_step_action(&mut data, action);
+                        Ok(data)
+                    }
+                    Err((status, message, evidence)) => {
+                        outcome.result = Some(evidence);
+                        Err((status, message))
+                    }
+                }
+            } else {
+                match eval_step(sandbox, LUA_STEP, json!({ "code": code }), timeout).await {
+                    Ok(value) => probe_data(value),
+                    Err(e) => Err((StepStatus::Error, e)),
+                }
             }
         }
-        Step::Command { command } => {
-            match eval_step(sandbox, COMMAND_LUA, json!({ "command": command }), timeout).await {
-                Ok(value) => probe_data(value),
-                Err(e) => Err((StepStatus::Error, e)),
+        Step::Command {
+            command,
+            auto_dismiss,
+        } => {
+            if auto_dismiss == &Some(true) {
+                match run_monitored_step(
+                    sandbox,
+                    COMMAND_LUA,
+                    json!({ "command": command }),
+                    timeout,
+                )
+                .await
+                {
+                    Ok((mut data, action)) => {
+                        attach_step_action(&mut data, action);
+                        Ok(data)
+                    }
+                    Err((status, message, evidence)) => {
+                        outcome.result = Some(evidence);
+                        Err((status, message))
+                    }
+                }
+            } else {
+                match eval_step(sandbox, COMMAND_LUA, json!({ "command": command }), timeout).await
+                {
+                    Ok(value) => probe_data(value),
+                    Err(e) => Err((StepStatus::Error, e)),
+                }
             }
         }
         Step::Trigger {

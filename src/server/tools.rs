@@ -1132,7 +1132,7 @@ impl NeovimMcpServer {
                     ));
                 }
 
-                let prompt_recovery_grant = false;
+                let prompt_recovery_grant = self.prompt_recovery_granted();
                 spawn_execution(ExecutionTask {
                     registry: std::sync::Arc::clone(&self.execution),
                     record: std::sync::Arc::clone(&record),

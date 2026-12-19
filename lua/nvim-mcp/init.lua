@@ -7,6 +7,7 @@ M._tool_registry = {}
 
 ---@class SetupOptions
 ---@field custom_tools table<string, CustomTool>|nil Custom tools configuration
+---@field prompt_recovery table|nil Local prompt recovery options ({ auto_dismiss = boolean })
 
 ---@class CustomTool
 ---@field description string Tool description
@@ -125,7 +126,10 @@ function M.setup(opts)
     end
 
     -- Load the local consent surface and debug commands on normal instances.
-    pcall(require, "nvim-mcp.ui")
+    local ui_loaded, ui = pcall(require, "nvim-mcp.ui")
+    if ui_loaded and opts.prompt_recovery and type(ui.configure_prompt_recovery) == "function" then
+        ui.configure_prompt_recovery(opts.prompt_recovery)
+    end
 
     -- PRESERVE: Existing RPC server setup
     local pipe_path = generate_pipe_path()

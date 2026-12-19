@@ -2247,6 +2247,27 @@ impl NeovimMcpServer {
         handle.touch(self.debug_session.now_ms());
         let mut draft_admission: Option<(String, String)> = None;
         let draft_meta = if let Some(draft) = draft {
+            if steps.iter().any(|step| {
+                matches!(
+                    step,
+                    Step::Lua {
+                        auto_dismiss: Some(true),
+                        ..
+                    } | Step::Command {
+                        auto_dismiss: Some(true),
+                        ..
+                    }
+                )
+            }) {
+                return Err(McpError::invalid_request(
+                    "recorded capture drafts cannot carry auto_dismiss authorization; submit direct steps instead",
+                    Some(json!({
+                        "error_type": "draft_auto_dismiss_forbidden",
+                        "session_id": draft.session_id,
+                        "draft_hash": draft.draft_hash,
+                    })),
+                ));
+            }
             if draft.confirm != Some(true) {
                 return Err(McpError::invalid_request(
                     "replaying a live-capture draft requires explicit confirmation of the reviewed steps and configuration digest",

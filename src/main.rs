@@ -126,6 +126,13 @@ struct Cli {
     /// Connection mode: 'manual', 'auto', or specific target (TCP address/socket path)
     #[arg(long)]
     connect: Option<ConnectBehavior>,
+
+    /// Locally allow guarded automatic dismissal of confirmed hit-enter prompts
+    /// (still requires the opt-in interaction=auto_dismiss request and a local
+    /// target plugin grant; disabled by default). Also read from
+    /// NVIM_MCP_PROMPT_AUTO_DISMISS=1.
+    #[arg(long)]
+    allow_prompt_auto_dismiss: bool,
 }
 
 impl Cli {
@@ -716,7 +723,10 @@ fn render_instance_list(list: &nvim_mcp::InstanceList) {
 
 async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let connect = cli.connect.unwrap_or(ConnectBehavior::Manual);
-    let mut server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()));
+    let prompt_grant = cli.allow_prompt_auto_dismiss
+        || std::env::var("NVIM_MCP_PROMPT_AUTO_DISMISS").as_deref() == Ok("1");
+    let mut server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()))
+        .with_prompt_recovery(prompt_grant);
 
     // Handle connection mode
     match connect {

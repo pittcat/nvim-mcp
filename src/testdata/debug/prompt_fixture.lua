@@ -65,6 +65,48 @@ function M.schedule_confirm(delay_ms)
     return true
 end
 
+--- Simulate a user pressing Enter after a delay.
+function M.schedule_enter(delay_ms)
+    vim.defer_fn(function()
+        vim.api.nvim_input("\r")
+    end, delay_ms)
+    return true
+end
+
+--- Run an update while a user Enter arrives after a delay.
+function M.update_with_scheduled_enter(delay_ms)
+    M.schedule_enter(delay_ms)
+    return M.update()
+end
+
+--- Run an update while a confirmation prompt takes over after a delay.
+function M.update_with_scheduled_confirm(delay_ms)
+    state.scheduled_confirm = true
+    vim.defer_fn(function()
+        bump_prompt()
+        state.confirms = state.confirms + 1
+        state.confirm_choice = vim.fn.confirm("Apply update?", "&Yes\n&No", 2)
+    end, delay_ms)
+    return M.update()
+end
+
+--- Revoke the local plugin prompt grant after a delay.
+function M.schedule_plugin_revoke(delay_ms)
+    vim.defer_fn(function()
+        local ok, ui = pcall(require, "nvim-mcp.ui")
+        if ok and type(ui.configure_prompt_recovery) == "function" then
+            ui.configure_prompt_recovery({ auto_dismiss = false })
+        end
+    end, delay_ms)
+    return true
+end
+
+--- Run an update while the local plugin grant is revoked after a delay.
+function M.update_with_scheduled_revoke(delay_ms)
+    M.schedule_plugin_revoke(delay_ms)
+    return M.update()
+end
+
 --- Schedule a second hit-enter prompt after a delay.
 function M.schedule_message(delay_ms)
     state.scheduled_second_prompt = true

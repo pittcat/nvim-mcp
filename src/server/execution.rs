@@ -425,6 +425,20 @@ impl ExecutionRecord {
         }
     }
 
+    /// Replace action evidence after an attempted dismissal. Terminal status
+    /// and result are untouched; an invalidated record is never modified.
+    pub fn update_action_result(&self, action: Value) -> ExecutionSnapshot {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.status == ExecutionStatus::Unavailable {
+            return self.snapshot_from_inner(&inner);
+        }
+        inner.action = action;
+        self.publish(&mut inner)
+    }
+
     /// Write the single terminal state. Later terminal writes are ignored.
     pub(crate) fn finish(&self, mutate: impl FnOnce(&mut SnapshotInner)) -> ExecutionSnapshot {
         let mut inner = self
@@ -957,10 +971,199 @@ async fn run_execution(task: ExecutionTask) {
     }
 }
 
+const PROMPT_OBSERVE_LUA: &str = r#"
+local ok, mod = pcall(require, "nvim-mcp.ui")
+if not ok then
+    return vim.json.encode({ plugin = "missing" })
+end
+if type(mod.prompt_observe) ~= "function" then
+    return vim.json.encode({ plugin = "incompatible" })
+end
+local ok_call, result = pcall(mod.prompt_observe)
+if not ok_call then
+    return vim.json.encode({ plugin = "error" })
+end
+return vim.json.encode(result)
+"#;
+
+const PROMPT_CONSUME_LUA: &str = r#"
+local params = vim.json.decode(...)
+local ok, mod = pcall(require, "nvim-mcp.ui")
+if not ok then
+    return vim.json.encode({ performed = false, reason = "plugin_missing" })
+end
+if type(mod.prompt_consume) ~= "function" then
+    return vim.json.encode({ performed = false, reason = "plugin_incompatible" })
+end
+local ok_call, result = pcall(mod.prompt_consume, params.expected)
+if not ok_call then
+    return vim.json.encode({ performed = false, reason = "plugin_error" })
+end
+return vim.json.encode(result)
+"#;
+
+#[derive(Clone)]
+enum PluginPromptState {
+    Missing,
+    Incompatible,
+    Error,
+    Ready { granted: bool, identity: Value },
+}
+
+impl PluginPromptState {
+    fn summary(&self) -> Value {
+        match self {
+            PluginPromptState::Missing => json!({"status": "missing"}),
+            PluginPromptState::Incompatible => json!({"status": "incompatible"}),
+            PluginPromptState::Error => json!({"status": "error"}),
+            PluginPromptState::Ready { granted, identity } => json!({
+                "status": "ready",
+                "granted": granted,
+                "version": "guarded_consume_v1",
+                "mode": identity.get("mode"),
+                "blocking": identity.get("blocking"),
+            }),
+        }
+    }
+
+    fn identity(&self) -> Option<&Value> {
+        match self {
+            PluginPromptState::Ready { identity, .. } => Some(identity),
+            _ => None,
+        }
+    }
+
+    fn stable_with(&self, other: &PluginPromptState) -> bool {
+        match (self, other) {
+            (PluginPromptState::Missing, PluginPromptState::Missing) => true,
+            (PluginPromptState::Incompatible, PluginPromptState::Incompatible) => true,
+            (
+                PluginPromptState::Ready {
+                    identity: a,
+                    granted: ga,
+                },
+                PluginPromptState::Ready {
+                    identity: b,
+                    granted: gb,
+                },
+            ) => ga == gb && a == b,
+            _ => false,
+        }
+    }
+}
+
+async fn observe_prompt(client: &SharedNeovimClient) -> PluginPromptState {
+    let raw = client
+        .execute_lua_bounded(PROMPT_OBSERVE_LUA, Vec::new(), Duration::from_millis(300))
+        .await;
+    let Ok(raw) = raw else {
+        return PluginPromptState::Error;
+    };
+    let Some(text) = raw.as_str() else {
+        return PluginPromptState::Incompatible;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return PluginPromptState::Incompatible;
+    };
+    if let Some(plugin) = value.get("plugin").and_then(Value::as_str) {
+        return match plugin {
+            "missing" => PluginPromptState::Missing,
+            "incompatible" => PluginPromptState::Incompatible,
+            _ => PluginPromptState::Error,
+        };
+    }
+    if value.get("supported").and_then(Value::as_bool) != Some(true)
+        || value.get("version").and_then(Value::as_str) != Some("guarded_consume_v1")
+    {
+        return PluginPromptState::Incompatible;
+    }
+    let Some(identity) = value.get("identity").cloned().filter(Value::is_object) else {
+        return PluginPromptState::Incompatible;
+    };
+    let granted = value
+        .get("granted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    PluginPromptState::Ready { granted, identity }
+}
+
+async fn consume_prompt(client: &SharedNeovimClient, expected: &Value) -> Value {
+    let encoded = match serde_json::to_string(&json!({ "expected": expected })) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            return json!({
+                "attempted": true,
+                "performed": false,
+                "reason": "invalid_expected",
+                "source": "plugin_guarded_consume",
+            });
+        }
+    };
+    let raw = client
+        .execute_lua_bounded(
+            PROMPT_CONSUME_LUA,
+            vec![rmpv::Value::from(encoded)],
+            Duration::from_millis(500),
+        )
+        .await;
+    let result = match raw {
+        Ok(raw) => raw
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        Err(error) => {
+            let reason = match error.kind() {
+                "timeout" => "consume_outcome_unknown",
+                "connection_lost" => "connection_lost",
+                _ => "plugin_error",
+            };
+            Some(json!({"performed": false, "reason": reason}))
+        }
+    };
+    let Some(result) = result else {
+        return json!({
+            "attempted": true,
+            "performed": false,
+            "reason": "consume_outcome_unknown",
+            "source": "plugin_guarded_consume",
+        });
+    };
+    let performed = result.get("performed").and_then(Value::as_bool) == Some(true);
+    let reason = if performed {
+        "consumed".to_string()
+    } else {
+        result
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("consume_refused")
+            .to_string()
+    };
+    let mut action = json!({
+        "attempted": true,
+        "performed": performed,
+        "reason": reason,
+        "source": "plugin_guarded_consume",
+        "sent": if performed { json!("enter") } else { Value::Null },
+    });
+    if let Some(identity) = expected.as_object() {
+        action["prompt"] = json!({
+            "mode": identity.get("mode"),
+            "blocking": identity.get("blocking"),
+            "input_seq": identity.get("input_seq"),
+        });
+    }
+    action
+}
+
+struct PromptCandidate {
+    mode: String,
+    blocking: bool,
+    first_seen: Instant,
+    plugin: PluginPromptState,
+}
+
 struct ProbeTask {
     record: Arc<ExecutionRecord>,
     client: SharedNeovimClient,
-    #[allow(dead_code)]
     nvim_clients: Arc<DashMap<String, ConnectionRecord>>,
     prompt_recovery_grant: bool,
 }
@@ -969,12 +1172,13 @@ async fn probe_loop(task: ProbeTask) {
     let ProbeTask {
         record,
         client,
-        nvim_clients: _,
+        nvim_clients,
         prompt_recovery_grant,
     } = task;
     let mut next = record.started() + FIRST_PROBE_DELAY;
-    let mut candidate: Option<(String, bool, Instant)> = None;
+    let mut candidate: Option<PromptCandidate> = None;
     let mut auto_blocked = false;
+    let mut auto_decision_made = false;
 
     loop {
         if record.is_cancelled() {
@@ -994,7 +1198,7 @@ async fn probe_loop(task: ProbeTask) {
         }
 
         let mode_result = client.get_editor_mode(PROBE_BUDGET).await;
-        let now = Instant::now();
+        let mut now = Instant::now();
         let mut interval = PROBE_INTERVAL;
         match mode_result {
             Ok(mode) => {
@@ -1008,7 +1212,7 @@ async fn probe_loop(task: ProbeTask) {
                     .get("requires_user_input")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let sample = json!({
+                let mut sample = json!({
                     "status": "observed",
                     "source": "nvim_get_mode",
                     "sampled_at_ms": unix_ms(),
@@ -1017,31 +1221,126 @@ async fn probe_loop(task: ProbeTask) {
                     "interpretation": interpretation,
                 });
                 if mode.mode == "r" {
-                    let confirmed_candidate = candidate
-                        .as_ref()
-                        .is_some_and(|(m, b, _)| m == &mode.mode && *b == mode.blocking);
-                    if confirmed_candidate
-                        && now.saturating_duration_since(candidate.as_ref().unwrap().2)
-                            >= CONFIRM_INTERVAL
-                    {
-                        let action = prompt_action(
-                            record.interaction(),
-                            &kind,
-                            prompt_recovery_grant && !auto_blocked && record.auto_allowed(),
-                        );
-                        record.apply_sample(
-                            sample,
-                            Some(ExecutionStatus::WaitingForInput),
-                            Some(action),
-                        );
+                    let matching = candidate.as_ref().is_some_and(|candidate| {
+                        candidate.mode == mode.mode && candidate.blocking == mode.blocking
+                    });
+                    if !matching {
+                        let plugin = observe_prompt(&client).await;
+                        sample["plugin"] = plugin.summary();
+                        now = Instant::now();
+                        candidate = Some(PromptCandidate {
+                            mode: mode.mode.clone(),
+                            blocking: mode.blocking,
+                            first_seen: now,
+                            plugin,
+                        });
+                        record.apply_sample(sample, Some(ExecutionStatus::Running), None);
                         interval = CONFIRM_INTERVAL;
-                    } else if confirmed_candidate {
+                    } else if now.saturating_duration_since(candidate.as_ref().unwrap().first_seen)
+                        < CONFIRM_INTERVAL
+                    {
                         record.apply_sample(sample, None, None);
                         interval = CONFIRM_INTERVAL;
                     } else {
-                        candidate = Some((mode.mode.clone(), mode.blocking, now));
-                        record.apply_sample(sample, Some(ExecutionStatus::Running), None);
-                        interval = CONFIRM_INTERVAL;
+                        let plugin = observe_prompt(&client).await;
+                        now = Instant::now();
+                        sample["plugin"] = plugin.summary();
+                        let previous = candidate.as_ref().unwrap();
+                        let stable = previous.plugin.stable_with(&plugin);
+                        if !stable {
+                            candidate = Some(PromptCandidate {
+                                mode: mode.mode.clone(),
+                                blocking: mode.blocking,
+                                first_seen: now,
+                                plugin,
+                            });
+                            record.apply_sample(sample, Some(ExecutionStatus::Running), None);
+                            interval = CONFIRM_INTERVAL;
+                        } else {
+                            let identity = plugin.identity().cloned();
+                            let plugin = plugin.clone();
+                            candidate = Some(PromptCandidate {
+                                mode: mode.mode.clone(),
+                                blocking: mode.blocking,
+                                first_seen: now,
+                                plugin: plugin.clone(),
+                            });
+                            let observe_action = if record.interaction() == InteractionMode::Observe
+                            {
+                                Some(prompt_action(InteractionMode::Observe, &kind, false))
+                            } else {
+                                None
+                            };
+                            record.apply_sample(
+                                sample,
+                                Some(ExecutionStatus::WaitingForInput),
+                                observe_action,
+                            );
+                            interval = CONFIRM_INTERVAL;
+
+                            if record.interaction() == InteractionMode::AutoDismiss
+                                && !auto_decision_made
+                            {
+                                auto_decision_made = true;
+                                let decision = if record.is_cancelled() || !record.auto_allowed() {
+                                    Some(refusal_action(
+                                        "request_cancelled",
+                                        "request_cancellation",
+                                    ))
+                                } else if !prompt_recovery_grant {
+                                    Some(refusal_action(
+                                        "server_grant_missing",
+                                        "server_local_grant",
+                                    ))
+                                } else if auto_blocked {
+                                    Some(refusal_action("probe_timeout", "probe"))
+                                } else if !connection_current(&nvim_clients, &client, &record) {
+                                    Some(refusal_action("connection_changed", "connection"))
+                                } else {
+                                    match &plugin {
+                                        PluginPromptState::Missing => {
+                                            Some(refusal_action("plugin_missing", "target_plugin"))
+                                        }
+                                        PluginPromptState::Incompatible => Some(refusal_action(
+                                            "plugin_incompatible",
+                                            "target_plugin",
+                                        )),
+                                        PluginPromptState::Error => {
+                                            Some(refusal_action("plugin_error", "target_plugin"))
+                                        }
+                                        PluginPromptState::Ready { granted: false, .. } => Some(
+                                            refusal_action("plugin_grant_missing", "target_plugin"),
+                                        ),
+                                        PluginPromptState::Ready { granted: true, .. } => None,
+                                    }
+                                };
+                                if let Some(action) = decision {
+                                    record.set_action_once(action);
+                                } else if let Some(identity) = identity {
+                                    let snapshot = record.snapshot();
+                                    if !snapshot.status.is_terminal()
+                                        && snapshot.status != ExecutionStatus::Unavailable
+                                        && !record.is_cancelled()
+                                    {
+                                        let in_flight = json!({
+                                            "attempted": true,
+                                            "performed": false,
+                                            "reason": "consume_in_flight",
+                                            "source": "plugin_guarded_consume",
+                                            "prompt": {
+                                                "mode": identity.get("mode"),
+                                                "blocking": identity.get("blocking"),
+                                                "input_seq": identity.get("input_seq"),
+                                            },
+                                        });
+                                        record.set_action_once(in_flight);
+                                        let result_action =
+                                            consume_prompt(&client, &identity).await;
+                                        record.update_action_result(result_action);
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else {
                     candidate = None;
@@ -1051,11 +1350,13 @@ async fn probe_loop(task: ProbeTask) {
                         ExecutionStatus::Running
                     };
                     let action = requires_user_input.then(|| {
-                        prompt_action(
-                            record.interaction(),
-                            &kind,
-                            prompt_recovery_grant && !auto_blocked && record.auto_allowed(),
-                        )
+                        if record.interaction() == InteractionMode::Observe {
+                            prompt_action(InteractionMode::Observe, &kind, false)
+                        } else if kind == "hit_enter_candidate" {
+                            prompt_action(InteractionMode::AutoDismiss, &kind, false)
+                        } else {
+                            refusal_action("not_hit_enter", "guarded_dismiss")
+                        }
                     });
                     record.apply_sample(sample, Some(status), action);
                     interval = PROBE_INTERVAL;
@@ -1084,8 +1385,29 @@ async fn probe_loop(task: ProbeTask) {
                 record.apply_sample(sample, None, None);
             }
         }
-        next = now + interval;
+        let _ = now;
+        next = Instant::now() + interval;
     }
+}
+
+fn connection_current(
+    nvim_clients: &DashMap<String, ConnectionRecord>,
+    client: &SharedNeovimClient,
+    record: &ExecutionRecord,
+) -> bool {
+    client.is_alive()
+        && nvim_clients
+            .get(record.connection_id())
+            .is_some_and(|entry| entry.value().generation == record.generation())
+}
+
+fn refusal_action(reason: &str, source: &str) -> Value {
+    json!({
+        "attempted": false,
+        "performed": false,
+        "reason": reason,
+        "source": source,
+    })
 }
 
 fn prompt_action(interaction: InteractionMode, kind: &str, auto_candidate_allowed: bool) -> Value {
@@ -1104,12 +1426,7 @@ fn prompt_action(interaction: InteractionMode, kind: &str, auto_candidate_allowe
             } else {
                 "auto_dismiss_unavailable"
             };
-            json!({
-                "attempted": false,
-                "performed": false,
-                "reason": reason,
-                "source": "guarded_dismiss",
-            })
+            refusal_action(reason, "guarded_dismiss")
         }
     }
 }

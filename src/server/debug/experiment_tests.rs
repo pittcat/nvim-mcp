@@ -8956,3 +8956,639 @@ async fn test_u1_stale_guarded_action_refuses_manual_second_and_switched_prompts
     );
     Ok(())
 }
+
+// =============================================================================
+// U4: guarded prompt dismissal on working and experiment paths
+// =============================================================================
+
+mod u4_prompt_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rmcp::handler::server::wrapper::Parameters;
+
+    use crate::NeovimMcpServer;
+    use crate::server::tools::{ExecuteLuaRequest, ExecutionStatusRequest};
+
+    use super::*;
+
+    async fn plugin_sandbox(
+        token: &str,
+        plugin: bool,
+        plugin_grant: bool,
+    ) -> Result<Sandbox, Box<dyn std::error::Error>> {
+        let config = token_dir(token);
+        let fixture_path = fixture("debug/prompt_fixture.lua");
+        let lua_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lua");
+        let mut init = format!(
+            "package.loaded['prompt_fixture'] = dofile({fixture_path:?})\n_G.PromptFixture = require('prompt_fixture')\n"
+        );
+        if plugin {
+            let lua_path = format!("{}/?.lua;", lua_dir.display());
+            init.push_str(&format!(
+                "package.path = {lua_path:?} .. package.path\nlocal ui = require('nvim-mcp.ui')\nui.configure_prompt_recovery({{ auto_dismiss = {} }})\n",
+                if plugin_grant { "true" } else { "false" }
+            ));
+        }
+        std::fs::write(config.path().join("init.lua"), init)?;
+        let spec = SandboxSpec {
+            mode: Some(SandboxMode::UserConfig),
+            config_path: Some(config.path().to_path_buf()),
+            ui_backend: Some(UiBackend::Persistent),
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        };
+        Sandbox::create(token, &spec, &Default::default())
+            .await
+            .map_err(|error| format!("sandbox did not start: {error}").into())
+    }
+
+    fn payload(result: rmcp::model::CallToolResult) -> Value {
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .expect("tool result text");
+        serde_json::from_str(&text).expect("JSON result")
+    }
+
+    async fn exec(
+        server: &NeovimMcpServer,
+        code: &str,
+        timeout_ms: u64,
+        interaction: &str,
+    ) -> Result<Value, rmcp::ErrorData> {
+        server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: "u4-conn".to_string(),
+                code: code.to_string(),
+                format: Some("json".to_string()),
+                timeout_ms: Some(timeout_ms),
+                interaction: Some(interaction.to_string()),
+            }))
+            .await
+            .map(payload)
+    }
+
+    async fn status(
+        server: &NeovimMcpServer,
+        execution_id: Option<String>,
+        after_revision: Option<u64>,
+        wait_ms: Option<u64>,
+    ) -> Result<Value, rmcp::ErrorData> {
+        server
+            .execution_status(Parameters(ExecutionStatusRequest {
+                connection_id: "u4-conn".to_string(),
+                execution_id,
+                action: None,
+                after_revision,
+                wait_ms,
+            }))
+            .await
+            .map(payload)
+    }
+
+    async fn plugin_consumed(sandbox: &Sandbox) -> u64 {
+        sandbox
+            .eval(
+                "local ok, ui = pcall(require, 'nvim-mcp.ui'); if not ok then return { consumed_total = -1 } end; local obs = ui.prompt_observe(); return { consumed_total = obs.consumed_total or 0 }",
+                &json!({}),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("prompt observation")["consumed_total"]
+            .as_u64()
+            .expect("consumed_total")
+    }
+
+    async fn release_prompt(sandbox: &Sandbox, keys: &str) {
+        sandbox
+            .eval(
+                "local params = vim.json.decode(...); vim.api.nvim_input(params.keys); return true",
+                &json!({ "keys": keys }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("input");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_u4_working_instance_plugin_guarded_consume_positive() -> TestResult {
+        let _serial = serial();
+        let sandbox = plugin_sandbox("u4-working-positive", true, true).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_prompt_recovery(true);
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let started = Instant::now();
+        let result = exec(
+            &server,
+            "return _G.PromptFixture.update()",
+            6_000,
+            "auto_dismiss",
+        )
+        .await?;
+        assert!(
+            started.elapsed() < Duration::from_millis(2_500),
+            "guarded dismissal should complete well before the deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["result"], 1, "{result}");
+        assert_eq!(result["action"]["attempted"], true, "{result}");
+        assert_eq!(result["action"]["performed"], true, "{result}");
+        assert_eq!(result["action"]["reason"], "consumed", "{result}");
+        assert_eq!(
+            result["action"]["source"], "plugin_guarded_consume",
+            "{result}"
+        );
+        assert_eq!(result["action"]["prompt"]["mode"], "r", "{result}");
+        assert_eq!(result["action"]["prompt"]["blocking"], false, "{result}");
+        assert_eq!(plugin_consumed(&sandbox).await, 1);
+
+        // The immediately following confirmation selector stays unanswered.
+        sandbox
+            .eval(
+                "return _G.PromptFixture.schedule_confirm(30)",
+                &json!({}),
+                Duration::from_secs(2),
+            )
+            .await?;
+        let selector = wait_for_prompt_mode(&sandbox, "r?").await?;
+        assert_eq!(selector["mode"], "r?", "{selector}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let snapshot = sandbox
+            .eval(
+                "return _G.PromptFixture.snapshot()",
+                &json!({}),
+                Duration::from_secs(2),
+            )
+            .await?;
+        assert_eq!(snapshot["updates"], 1, "{snapshot}");
+        assert_eq!(snapshot["confirms"], 1, "{snapshot}");
+        assert!(snapshot["confirm_choice"].is_null(), "{snapshot}");
+        assert_eq!(plugin_consumed(&sandbox).await, 1);
+        release_prompt(&sandbox, "\u{1b}").await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_u4_working_instance_rejects_missing_grants_revocation_and_cancelled_request()
+    -> TestResult {
+        let _serial = serial();
+
+        // Server local grant missing: observe only, no input is sent.
+        let sandbox = plugin_sandbox("u4-server-grant-missing", true, true).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let result = exec(
+            &server,
+            "return _G.PromptFixture.update()",
+            3_000,
+            "auto_dismiss",
+        )
+        .await?;
+        assert_eq!(result["status"], "waiting_for_input", "{result}");
+        assert_eq!(result["action"]["attempted"], false, "{result}");
+        assert_eq!(result["action"]["performed"], false, "{result}");
+        assert_eq!(
+            result["action"]["reason"], "server_grant_missing",
+            "{result}"
+        );
+        assert_eq!(result["action"]["source"], "server_local_grant", "{result}");
+        assert_eq!(plugin_consumed(&sandbox).await, 0);
+        let execution_id = result["execution_id"].as_str().unwrap().to_string();
+        release_prompt(&sandbox, "\r").await;
+        let done = status(&server, Some(execution_id), Some(100), Some(2_000)).await?;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"], 1, "{done}");
+        assert_eq!(done["action"]["reason"], "server_grant_missing", "{done}");
+
+        // Target plugin local grant missing.
+        let sandbox = plugin_sandbox("u4-plugin-grant-missing", true, false).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_prompt_recovery(true);
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let result = exec(
+            &server,
+            "return _G.PromptFixture.update()",
+            3_000,
+            "auto_dismiss",
+        )
+        .await?;
+        assert_eq!(result["status"], "waiting_for_input", "{result}");
+        assert_eq!(
+            result["action"]["reason"], "plugin_grant_missing",
+            "{result}"
+        );
+        assert_eq!(result["action"]["source"], "target_plugin", "{result}");
+        assert_eq!(result["action"]["performed"], false, "{result}");
+        assert_eq!(plugin_consumed(&sandbox).await, 0);
+        release_prompt(&sandbox, "\r").await;
+
+        // Target plugin missing entirely.
+        let sandbox = plugin_sandbox("u4-plugin-missing", false, false).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_prompt_recovery(true);
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let result = exec(
+            &server,
+            "return _G.PromptFixture.update()",
+            3_000,
+            "auto_dismiss",
+        )
+        .await?;
+        assert_eq!(result["status"], "waiting_for_input", "{result}");
+        assert_eq!(result["action"]["reason"], "plugin_missing", "{result}");
+        assert_eq!(result["action"]["performed"], false, "{result}");
+        release_prompt(&sandbox, "\r").await;
+
+        // Grant revoked between the two confirmation samples: no input sent.
+        let sandbox = plugin_sandbox("u4-grant-revoked", true, true).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_prompt_recovery(true);
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let result = exec(
+            &server,
+            "return _G.PromptFixture.update_with_scheduled_revoke(550)",
+            3_000,
+            "auto_dismiss",
+        )
+        .await?;
+        assert_eq!(result["status"], "waiting_for_input", "{result}");
+        assert_eq!(result["action"]["performed"], false, "{result}");
+        assert!(
+            matches!(
+                result["action"]["reason"].as_str(),
+                Some("plugin_grant_missing") | Some("prompt_changed")
+            ),
+            "{result}"
+        );
+        assert_eq!(plugin_consumed(&sandbox).await, 0);
+        release_prompt(&sandbox, "\r").await;
+
+        // Cancelling the initial MCP request revokes the automatic permission
+        // before the prompt confirmation, so nothing is consumed.
+        let sandbox = plugin_sandbox("u4-request-cancelled", true, true).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_prompt_recovery(true);
+        server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
+        let task_server = server.clone();
+        let handle = tokio::spawn(async move {
+            task_server
+                .exec_lua(Parameters(ExecuteLuaRequest {
+                    connection_id: "u4-conn".to_string(),
+                    code: "return _G.PromptFixture.update()".to_string(),
+                    format: Some("json".to_string()),
+                    timeout_ms: Some(4_000),
+                    interaction: Some("auto_dismiss".to_string()),
+                }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let listed = status(&server, None, None, None).await?;
+        let entry = listed["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["status"] == "waiting_for_input")
+            .expect("cancelled execution is still listed as waiting");
+        let execution_id = entry["execution_id"].as_str().unwrap().to_string();
+        let pending = status(&server, Some(execution_id.clone()), None, None).await?;
+        assert_eq!(pending["action"]["performed"], false, "{pending}");
+        assert!(
+            pending["action"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"),
+            "{pending}"
+        );
+        assert_eq!(prompt_identity(&sandbox).await?["mode"], "r");
+        assert_eq!(plugin_consumed(&sandbox).await, 0);
+        release_prompt(&sandbox, "\r").await;
+        let done = status(&server, Some(execution_id), Some(1), Some(2_000)).await?;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"], 1, "{done}");
+        Ok(())
+    }
+
+    async fn prompt_service_experiment(
+        service: &Mcp,
+        token: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let config = token_dir(token);
+        let fixture_path = fixture("debug/prompt_fixture.lua");
+        std::fs::write(
+            config.path().join("init.lua"),
+            format!(
+                "package.loaded['prompt_fixture'] = dofile({fixture_path:?})\n_G.PromptFixture = require('prompt_fixture')\n"
+            ),
+        )?;
+        let created = create(
+            service,
+            json!({
+                "mode": "user_config",
+                "config_path": config.path(),
+                "ui_backend": "persistent",
+                "cols": 80,
+                "rows": 24,
+                "confirm_trusted": true,
+            }),
+        )
+        .await?;
+        Ok(created["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_u4_experiment_auto_dismiss_consumes_once_and_keeps_next_selector_empty()
+    -> TestResult {
+        let _serial = serial();
+        let service = mcp_service().await;
+        let id = prompt_service_experiment(&service, "u4-exp-positive").await?;
+
+        let run_report = run(
+            &service,
+            &id,
+            json!([{
+                "type": "lua",
+                "code": "return _G.PromptFixture.update()",
+                "auto_dismiss": true
+            }]),
+        )
+        .await?;
+        assert_eq!(
+            run_report["data"]["run"]["completed"],
+            json!(true),
+            "{run_report}"
+        );
+        let step = &run_report["data"]["run"]["steps"][0];
+        assert_eq!(step["status"], json!("ok"), "{run_report}");
+        assert_eq!(step["result"]["returned"], json!(1), "{run_report}");
+        assert_eq!(
+            step["result"]["action"]["attempted"],
+            json!(true),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["performed"],
+            json!(true),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["reason"],
+            json!("consumed"),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["source"],
+            json!("experiment_guarded_consume"),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["prompt"]["mode"],
+            json!("r"),
+            "{run_report}"
+        );
+
+        // The immediately following confirm selector remains unanswered.
+        let scheduled = run(
+            &service,
+            &id,
+            json!([{ "type": "lua", "code": "return _G.PromptFixture.schedule_confirm(30)" }]),
+        )
+        .await?;
+        assert_eq!(
+            scheduled["data"]["run"]["completed"],
+            json!(true),
+            "{scheduled}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let snapshot = call(
+            &service,
+            "debug_sandbox",
+            json!({
+                "action": "run",
+                "experiment_id": id,
+                "timeout_ms": 1500,
+                "steps": [{ "type": "lua", "code": "return _G.PromptFixture.snapshot()" }]
+            }),
+        )
+        .await?;
+        assert_eq!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["confirms"],
+            json!(1),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["confirm_choice"].is_null(),
+            "{snapshot}"
+        );
+        assert_eq!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["updates"],
+            json!(1),
+            "{snapshot}"
+        );
+        destroy(&service, &id).await?;
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_u4_experiment_refuses_existing_manual_switched_and_draft_authorization()
+    -> TestResult {
+        let _serial = serial();
+        let service = mcp_service().await;
+
+        // Existing prompt: the auto_dismiss step is not sent at all.
+        let id = prompt_service_experiment(&service, "u4-exp-existing").await?;
+        let timed = call(
+            &service,
+            "debug_sandbox",
+            json!({
+                "action": "run",
+                "experiment_id": id,
+                "timeout_ms": 450,
+                "steps": [{ "type": "lua", "code": "return _G.PromptFixture.update()" }]
+            }),
+        )
+        .await?;
+        assert_eq!(timed["data"]["run"]["completed"], json!(false), "{timed}");
+        let refused = run(
+            &service,
+            &id,
+            json!([{ "type": "lua", "code": "return 1", "auto_dismiss": true }]),
+        )
+        .await?;
+        let step = &refused["data"]["run"]["steps"][0];
+        assert_eq!(step["status"], json!("error"), "{refused}");
+        assert_eq!(
+            step["result"]["error_type"],
+            json!("existing_prompt"),
+            "{refused}"
+        );
+        assert_eq!(step["result"]["status"], json!("not_started"), "{refused}");
+        assert_eq!(
+            step["result"]["action"]["performed"],
+            json!(false),
+            "{refused}"
+        );
+        assert_eq!(
+            step["result"]["action"]["reason"],
+            json!("existing_prompt"),
+            "{refused}"
+        );
+        destroy(&service, &id).await?;
+
+        // A manual Enter arriving between samples consumes the prompt once;
+        // the monitor must not send another input.
+        let id = prompt_service_experiment(&service, "u4-exp-manual").await?;
+        let run_report = run_steps_with_timeout(
+            &service,
+            &id,
+            json!([{
+                "type": "lua",
+                "code": "return _G.PromptFixture.update_with_scheduled_enter(550)",
+                "auto_dismiss": true
+            }]),
+            5_000,
+        )
+        .await?;
+        let step = &run_report["data"]["run"]["steps"][0];
+        assert_eq!(step["status"], json!("ok"), "{run_report}");
+        assert_eq!(step["result"]["returned"], json!(1), "{run_report}");
+        assert_eq!(
+            step["result"]["action"]["attempted"],
+            json!(false),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["performed"],
+            json!(false),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["reason"],
+            json!("prompt_changed"),
+            "{run_report}"
+        );
+        let snapshot = run(
+            &service,
+            &id,
+            json!([{ "type": "lua", "code": "return _G.PromptFixture.snapshot()" }]),
+        )
+        .await?;
+        assert_eq!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["updates"],
+            json!(1),
+            "{snapshot}"
+        );
+        destroy(&service, &id).await?;
+
+        // A timer switching to a confirmation selector rejects the stale
+        // candidate and leaves the selector unanswered.
+        let id = prompt_service_experiment(&service, "u4-exp-switched").await?;
+        let run_report = run_steps_with_timeout(
+            &service,
+            &id,
+            json!([{
+                "type": "lua",
+                "code": "return _G.PromptFixture.update_with_scheduled_confirm(550)",
+                "auto_dismiss": true
+            }]),
+            1_200,
+        )
+        .await?;
+        let step = &run_report["data"]["run"]["steps"][0];
+        assert_eq!(
+            step["result"]["action"]["attempted"],
+            json!(false),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["performed"],
+            json!(false),
+            "{run_report}"
+        );
+        assert_eq!(
+            step["result"]["action"]["reason"],
+            json!("not_hit_enter"),
+            "{run_report}"
+        );
+        let snapshot = call(
+            &service,
+            "debug_sandbox",
+            json!({
+                "action": "run",
+                "experiment_id": id,
+                "timeout_ms": 1500,
+                "steps": [{ "type": "lua", "code": "return _G.PromptFixture.snapshot()" }]
+            }),
+        )
+        .await?;
+        assert_eq!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["confirms"],
+            json!(1),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot["data"]["run"]["steps"][0]["result"]["returned"]["confirm_choice"].is_null(),
+            "{snapshot}"
+        );
+        destroy(&service, &id).await?;
+
+        // Recorded draft replay cannot inherit auto_dismiss authorization.
+        let id = prompt_service_experiment(&service, "u4-exp-draft").await?;
+        let refused = call(
+            &service,
+            "debug_reproduce_issue",
+            json!({
+                "experiment_id": id,
+                "steps": [{ "type": "lua", "code": "return 1", "auto_dismiss": true }],
+                "draft": {
+                    "session_id": "s",
+                    "draft_hash": "h",
+                    "config_digest": "c",
+                    "confirm": true
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+        let data = refused.data.expect("structured refusal");
+        assert_eq!(data["error_type"], "draft_auto_dismiss_forbidden", "{data}");
+        destroy(&service, &id).await?;
+        service.cancel().await?;
+        Ok(())
+    }
+
+    async fn run_steps_with_timeout(
+        service: &Mcp,
+        experiment_id: &str,
+        steps: Value,
+        timeout_ms: u64,
+    ) -> Result<Value, ToolError> {
+        call(
+            service,
+            "debug_sandbox",
+            json!({
+                "action": "run",
+                "experiment_id": experiment_id,
+                "steps": steps,
+                "timeout_ms": timeout_ms
+            }),
+        )
+        .await
+    }
+}

@@ -13,6 +13,10 @@ M._revoked = {}
 M._capture_owner = nil
 M._capture_history = {}
 M._last_capture_handle = nil
+M._prompt_recovery = { enabled = false }
+M._prompt_input_seq = 0
+M._prompt_sequence = 0
+M._prompt_consumed = 0
 local CAPTURE_LEASE_MS = 10000
 local CAPTURE_READ_GRACE_MS = 60000
 
@@ -994,6 +998,113 @@ function M.capture_mark(label)
     return call_recorder("mark", owner.handle_id, label)
 end
 
+-- Prompt recovery capability: module-local local-user grant, never a global
+-- variable. The server also keeps its own fixed local grant and a per-request
+-- opt-in; all three are required before any Enter is sent.
+local function prompt_identity()
+    local mode = vim.api.nvim_get_mode()
+    return {
+        mode = mode.mode,
+        blocking = mode.blocking,
+        mode1 = vim.fn.mode(1),
+        statusmsg = tostring(vim.v.statusmsg or ""),
+        window = vim.api.nvim_get_current_win(),
+        buffer = vim.api.nvim_get_current_buf(),
+        state = vim.fn.state(),
+        input_seq = M._prompt_input_seq or 0,
+        prompt_sequence = M._prompt_sequence or 0,
+    }
+end
+
+function M.prompt_capability()
+    return {
+        supported = true,
+        version = "guarded_consume_v1",
+        granted = M._prompt_recovery ~= nil and M._prompt_recovery.enabled == true,
+    }
+end
+
+function M.configure_prompt_recovery(opts)
+    if type(opts) ~= "table" then
+        return {
+            error = {
+                code = "invalid_params",
+                message = "prompt recovery options must be a table",
+            },
+        }
+    end
+    M._prompt_recovery = { enabled = opts.auto_dismiss == true }
+    if M._prompt_recovery.enabled and not M._prompt_key_watch then
+        M._prompt_key_watch = true
+        local ns = vim.api.nvim_create_namespace("nvim-mcp-prompt-recovery")
+        pcall(vim.on_key, function()
+            M._prompt_input_seq = (M._prompt_input_seq or 0) + 1
+        end, ns)
+    end
+    return M.prompt_capability()
+end
+
+function M.prompt_observe()
+    local capability = M.prompt_capability()
+    return {
+        supported = capability.supported,
+        version = capability.version,
+        granted = capability.granted,
+        consumed_total = M._prompt_consumed or 0,
+        identity = prompt_identity(),
+    }
+end
+
+function M.prompt_consume(expected)
+    if type(expected) ~= "table" then
+        return { performed = false, reason = "invalid_expected", identity = prompt_identity() }
+    end
+    if M._prompt_recovery == nil or M._prompt_recovery.enabled ~= true then
+        return { performed = false, reason = "plugin_grant_missing", identity = prompt_identity() }
+    end
+    local current = prompt_identity()
+    for _, key in ipairs({
+        "mode",
+        "blocking",
+        "mode1",
+        "statusmsg",
+        "window",
+        "buffer",
+        "state",
+        "input_seq",
+        "prompt_sequence",
+    }) do
+        if current[key] ~= expected[key] then
+            return {
+                performed = false,
+                reason = "prompt_changed",
+                current = current,
+                expected = expected,
+            }
+        end
+    end
+    if current.mode ~= "r" then
+        return { performed = false, reason = "not_hit_enter", current = current }
+    end
+    local again = prompt_identity()
+    if again.mode ~= current.mode
+        or again.blocking ~= current.blocking
+        or again.statusmsg ~= current.statusmsg
+        or again.input_seq ~= current.input_seq
+        or again.prompt_sequence ~= current.prompt_sequence
+    then
+        return { performed = false, reason = "prompt_changed", current = again }
+    end
+    vim.api.nvim_input("\r")
+    M._prompt_consumed = (M._prompt_consumed or 0) + 1
+    return {
+        performed = true,
+        sent = "\r",
+        identity = current,
+        consumed_total = M._prompt_consumed,
+    }
+end
+
 function M.debug_status_text()
     local lines = {}
     local owner = M._capture_owner
@@ -1014,6 +1125,10 @@ function M.debug_status_text()
         end
     end
     table.insert(lines, "ui_requests: " .. tostring(ui_requests))
+    table.insert(
+        lines,
+        "prompt_recovery: " .. (M._prompt_recovery and M._prompt_recovery.enabled and "enabled" or "disabled")
+    )
     table.insert(lines, "pid: " .. tostring(vim.fn.getpid()))
     return table.concat(lines, "\n")
 end
@@ -1077,6 +1192,10 @@ function M.reset_for_tests()
     M._revoked = {}
     M._capture_history = {}
     M._last_capture_handle = nil
+    M._prompt_recovery = { enabled = false }
+    M._prompt_input_seq = 0
+    M._prompt_sequence = 0
+    M._prompt_consumed = 0
 end
 
 register_commands()
