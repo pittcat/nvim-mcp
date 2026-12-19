@@ -2260,9 +2260,17 @@ pub async fn drain_for_exec_lua(
     connection_id: &str,
     client: &SharedNeovimClient,
 ) {
-    let recordings = server
-        .debug_session
-        .recordings_for_connection(connection_id);
+    drain_for_exec_lua_session(&server.debug_session, connection_id, client).await;
+}
+
+/// Drain recordings for one successful Lua call using a session handle that
+/// can live in the execution task without retaining the whole server.
+pub async fn drain_for_exec_lua_session(
+    debug_session: &super::session::DebugSession,
+    connection_id: &str,
+    client: &SharedNeovimClient,
+) {
+    let recordings = debug_session.recordings_for_connection(connection_id);
     for recording in recordings {
         let Ok(mut inner) = timeout(Duration::from_millis(120), recording.inner.lock()).await
         else {

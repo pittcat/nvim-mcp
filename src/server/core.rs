@@ -17,6 +17,7 @@ use crate::{
     },
     server::{
         debug::session::DebugSession,
+        execution::ExecutionRegistry,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
         subscriptions::SubscriptionManager,
@@ -255,6 +256,8 @@ pub struct NeovimMcpServer {
     /// Debug records (traces, snapshots, sandboxes) private to this service
     /// session. Clones of the server share them; HTTP sessions get their own.
     pub debug_session: Arc<DebugSession>,
+    /// Monitored execution records private to this service session.
+    pub execution: Arc<ExecutionRegistry>,
     /// Per-target async locks serializing install/replacement, so a stale
     /// connect attempt can never overwrite a newer generation.
     connect_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -284,6 +287,7 @@ impl NeovimMcpServer {
             hybrid_router: HybridToolRouter::new(static_router, static_tool_descriptions),
             connect_mode,
             debug_session,
+            execution: Arc::new(ExecutionRegistry::new()),
             connect_locks: Arc::new(DashMap::new()),
             startup: None,
             auto_recovery: Arc::new(AutoRecovery {
@@ -477,6 +481,7 @@ impl NeovimMcpServer {
         let _ = self
             .debug_session
             .invalidate_recordings_for_connection(connection_id, Some(generation));
+        self.execution.invalidate_connection(connection_id, None);
         generation
     }
 
@@ -637,6 +642,8 @@ impl NeovimMcpServer {
             let _ = self
                 .debug_session
                 .invalidate_recordings_for_connection(connection_id, None);
+            self.execution
+                .invalidate_connection(connection_id, Some(generation));
         }
         removed
     }

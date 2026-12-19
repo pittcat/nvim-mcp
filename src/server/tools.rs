@@ -17,6 +17,11 @@ use super::collaboration::{
     review_marks,
 };
 use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_all_targets};
+use super::execution::{
+    ExecutionStatus, ExecutionTask, INITIAL_RETURN_BUDGET, InitialRequestGuard, InteractionMode,
+    MAX_TIMEOUT_MS, PROBE_BUDGET, ResultFormat, execution_unavailable, spawn_execution,
+    wait_for_execution,
+};
 use super::lua_tools;
 use crate::{
     logging::{connection_context_id, preview_text, request_context_id},
@@ -143,6 +148,34 @@ pub struct ExecuteLuaRequest {
     /// the code stopped; it is never retried automatically.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Interaction handling: omit for the legacy path, `observe` for a
+    /// monitored execution with a required finite timeout_ms (maximum 600000),
+    /// or `auto_dismiss` to also request guarded dismissal when local grants
+    /// allow it. Tool parameters never grant local permission themselves.
+    #[serde(default)]
+    pub interaction: Option<String>,
+}
+
+/// Parameters for reading or waiting on a monitored execution.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ExecutionStatusRequest {
+    /// Connection identifier the execution belongs to
+    pub connection_id: String,
+    /// Execution identifier returned by a monitored exec_lua. Omit to list
+    /// active and recent executions for the same connection and generation.
+    #[serde(default)]
+    pub execution_id: Option<String>,
+    /// Action: `observe` (default), `wait` or `list`
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Wait until the record's revision is newer than this value, or it is
+    /// terminal. Omit for an immediate snapshot.
+    #[serde(default)]
+    pub after_revision: Option<u64>,
+    /// Maximum time to wait for an update in milliseconds (maximum 30000).
+    /// Waiting never extends the original execution deadline.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 /// Navigate to a specific position in the current buffer or open a file at a specific position
@@ -860,7 +893,9 @@ impl NeovimMcpServer {
         Ok(CallToolResult::success(vec![Content::text(content)]))
     }
 
-    #[tool(description = "Execute Lua code")]
+    #[tool(
+        description = "Execute Lua code; omit interaction for the legacy path, or pass observe/auto_dismiss with a finite timeout_ms to monitor editor waiting, keep the original call owned, and retrieve its original result without resubmitting"
+    )]
     #[instrument(skip_all)]
     pub async fn exec_lua(
         &self,
@@ -869,15 +904,32 @@ impl NeovimMcpServer {
             code,
             format,
             timeout_ms,
+            interaction,
         }): Parameters<ExecuteLuaRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "exec_lua");
-        let format = format.as_deref().unwrap_or("debug");
-        if !matches!(format, "debug" | "json") {
-            return Err(McpError::invalid_params(
-                format!("unknown format '{format}'; use 'debug' or 'json'"),
-                None,
-            ));
+        let format_name = format.as_deref().unwrap_or("debug");
+        let result_format = match format_name {
+            "debug" => ResultFormat::Debug,
+            "json" => ResultFormat::Json,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("unknown format '{other}'; use 'debug' or 'json'"),
+                    None,
+                ));
+            }
+        };
+        if let Some(interaction) = interaction {
+            return self
+                .exec_lua_monitored(
+                    &context_id,
+                    connection_id,
+                    code,
+                    result_format,
+                    timeout_ms,
+                    interaction,
+                )
+                .await;
         }
         let client = self.get_connection_pinned(&connection_id)?.client;
         let result = match timeout_ms {
@@ -891,7 +943,7 @@ impl NeovimMcpServer {
         crate::server::debug::recording::drain_for_exec_lua(self, &connection_id, &client).await;
         tracing::debug!(context_id = %context_id, "Lua executed successfully");
 
-        let payload = if format == "json" {
+        let payload = if format_name == "json" {
             let json_result = lua_tools::convert_nvim_value_to_json(result).map_err(|e| {
                 McpError::from(crate::neovim::NeovimError::Conversion(e.to_string()))
             })?;
@@ -900,6 +952,263 @@ impl NeovimMcpServer {
             serde_json::json!({ "result": format!("{:?}", result) })
         };
         Ok(CallToolResult::success(vec![Content::json(payload)?]))
+    }
+
+    #[tool(
+        description = "Read or wait for a monitored exec_lua execution by execution_id, or list active and recent executions for the same connection and generation when execution_id is omitted; never resubmits code and never crosses sessions or connection generations"
+    )]
+    #[instrument(skip_all)]
+    pub async fn execution_status(
+        &self,
+        Parameters(request): Parameters<ExecutionStatusRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let action = request
+            .action
+            .as_deref()
+            .unwrap_or(if request.execution_id.is_some() {
+                "observe"
+            } else {
+                "list"
+            });
+        if !matches!(action, "observe" | "wait" | "list") {
+            return Err(McpError::invalid_params(
+                format!("unknown action '{action}'; use 'observe', 'wait' or 'list'"),
+                None,
+            ));
+        }
+        if let Some(execution_id) = request.execution_id {
+            if action == "list" {
+                return Err(McpError::invalid_params(
+                    "action 'list' does not take an execution_id; omit it to list",
+                    None,
+                ));
+            }
+            let record = self.execution.lookup(&execution_id).ok_or_else(|| {
+                execution_unavailable(
+                    &request.connection_id,
+                    &execution_id,
+                    "unknown, expired or cleared in this session",
+                )
+            })?;
+            if record.connection_id() != request.connection_id {
+                return Err(execution_unavailable(
+                    &request.connection_id,
+                    &execution_id,
+                    "the execution belongs to a different connection",
+                ));
+            }
+            if self.connection_generation(&request.connection_id) != Some(record.generation()) {
+                return Err(execution_unavailable(
+                    &request.connection_id,
+                    &execution_id,
+                    "the connection was replaced or removed",
+                ));
+            }
+            let snapshot =
+                wait_for_execution(&record, request.after_revision, request.wait_ms).await;
+            if snapshot.status == ExecutionStatus::Unavailable {
+                return Err(execution_unavailable(
+                    &request.connection_id,
+                    &execution_id,
+                    "the record was invalidated",
+                ));
+            }
+            let payload = record.response_payload(snapshot);
+            return Ok(CallToolResult::success(vec![Content::json(payload)?]));
+        }
+        if action == "observe" || action == "wait" {
+            return Err(McpError::invalid_params(
+                "execution_id is required for observe/wait; omit execution_id and use action list to list",
+                None,
+            ));
+        }
+        let pinned = self.get_connection_pinned(&request.connection_id)?;
+        let records = self
+            .execution
+            .list(&request.connection_id, pinned.generation);
+        let executions: Vec<serde_json::Value> = records
+            .iter()
+            .filter(|record| record.snapshot().status != ExecutionStatus::Unavailable)
+            .map(|record| record.list_entry())
+            .collect();
+        let payload = serde_json::json!({
+            "connection_id": request.connection_id,
+            "generation": pinned.generation,
+            "executions": executions,
+        });
+        Ok(CallToolResult::success(vec![Content::json(payload)?]))
+    }
+
+    async fn exec_lua_monitored(
+        &self,
+        context_id: &str,
+        connection_id: String,
+        code: String,
+        format: ResultFormat,
+        timeout_ms: Option<u64>,
+        interaction: String,
+    ) -> Result<CallToolResult, McpError> {
+        let started = tokio::time::Instant::now();
+        let interaction = InteractionMode::parse(&interaction).ok_or_else(|| {
+            McpError::invalid_params(
+                format!("unknown interaction '{interaction}'; use 'observe' or 'auto_dismiss'"),
+                Some(serde_json::json!({
+                    "error_type": "invalid_interaction",
+                })),
+            )
+        })?;
+        let timeout_ms = timeout_ms.ok_or_else(|| {
+            McpError::invalid_params(
+                "interaction requires a finite positive timeout_ms (maximum 600000)",
+                Some(serde_json::json!({
+                    "error_type": "invalid_timeout",
+                    "timeout_ms": null,
+                })),
+            )
+        })?;
+        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+            return Err(McpError::invalid_params(
+                format!(
+                    "timeout_ms must be between 1 and {MAX_TIMEOUT_MS} for monitored execution"
+                ),
+                Some(serde_json::json!({
+                    "error_type": "invalid_timeout",
+                    "timeout_ms": timeout_ms,
+                })),
+            ));
+        }
+        let pinned = self.get_connection_pinned(&connection_id)?;
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let record = match self.execution.reserve(
+            &connection_id,
+            pinned.generation,
+            interaction,
+            started,
+            timeout,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                return Err(McpError::invalid_request(
+                    error.message,
+                    Some(serde_json::json!({
+                        "error_type": error.kind,
+                        "status": "not_started",
+                        "reason": error.kind,
+                        "connection_id": connection_id,
+                        "generation": pinned.generation,
+                    })),
+                ));
+            }
+        };
+        let execution_id = record.execution_id().to_string();
+        let mut guard = InitialRequestGuard::new(std::sync::Arc::clone(&record));
+
+        let baseline = pinned.client.get_editor_mode(PROBE_BUDGET).await;
+        match baseline {
+            Ok(mode) => {
+                let interpretation = interpret_editor_mode(&mode.mode, mode.blocking);
+                let sample = serde_json::json!({
+                    "status": "observed",
+                    "source": "nvim_get_mode",
+                    "sampled_at_ms": chrono::Utc::now().timestamp_millis().max(0),
+                    "mode": mode.mode,
+                    "blocking": mode.blocking,
+                    "interpretation": interpretation,
+                });
+                record.seed_editor(sample.clone());
+                if interpretation["requires_user_input"] == serde_json::json!(true) {
+                    guard.disarm();
+                    self.execution.release_reservation(&execution_id);
+                    return Err(McpError::invalid_request(
+                        "an interactive prompt already exists; monitored execution was not sent",
+                        Some(serde_json::json!({
+                            "error_type": "existing_prompt",
+                            "status": "not_started",
+                            "reason": "existing_prompt",
+                            "connection_id": connection_id,
+                            "generation": pinned.generation,
+                            "editor": sample,
+                        })),
+                    ));
+                }
+
+                let prompt_recovery_grant = false;
+                spawn_execution(ExecutionTask {
+                    registry: std::sync::Arc::clone(&self.execution),
+                    record: std::sync::Arc::clone(&record),
+                    client: pinned.client,
+                    nvim_clients: std::sync::Arc::clone(&self.nvim_clients),
+                    debug_session: std::sync::Arc::clone(&self.debug_session),
+                    code,
+                    format,
+                    deadline: started + timeout,
+                    prompt_recovery_grant,
+                });
+
+                let mut rx = record.subscribe();
+                let initial_deadline = started + INITIAL_RETURN_BUDGET;
+                let snapshot = loop {
+                    let snapshot = record.snapshot();
+                    if snapshot.status.is_terminal()
+                        || snapshot.status == ExecutionStatus::Unavailable
+                    {
+                        break snapshot;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= initial_deadline {
+                        break snapshot;
+                    }
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                break record.snapshot();
+                            }
+                        }
+                        _ = tokio::time::sleep_until(initial_deadline) => {
+                            break record.snapshot();
+                        }
+                    }
+                };
+                guard.disarm();
+                if snapshot.status == ExecutionStatus::Unavailable {
+                    return Err(execution_unavailable(
+                        &connection_id,
+                        &execution_id,
+                        "the connection was removed or replaced before the execution started",
+                    ));
+                }
+                let payload = record.response_payload(snapshot);
+                tracing::debug!(
+                    context_id = %context_id,
+                    execution_id = %execution_id,
+                    status = %serde_json::to_string(&payload["status"]).unwrap_or_default(),
+                    "Monitored Lua execution state returned"
+                );
+                Ok(CallToolResult::success(vec![Content::json(payload)?]))
+            }
+            Err(error) => {
+                guard.disarm();
+                self.execution.release_reservation(&execution_id);
+                let kind = error.kind();
+                let message = format!(
+                    "the editor baseline could not be observed; monitored execution was not sent: {error}"
+                );
+                let data = serde_json::json!({
+                    "error_type": "baseline_unavailable",
+                    "reason": "baseline_unavailable",
+                    "status": "not_started",
+                    "connection_id": connection_id,
+                    "generation": pinned.generation,
+                    "probe_error": kind,
+                });
+                Err(match error {
+                    crate::neovim::NeovimError::Connection(_) => {
+                        McpError::invalid_request(message, Some(data))
+                    }
+                    _ => McpError::internal_error(message, Some(data)),
+                })
+            }
+        }
     }
 
     #[tool(
@@ -1197,7 +1506,7 @@ pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::neovim::EditorMode;
+    use crate::neovim::client::EditorMode;
 
     #[test]
     fn skills_only_name_existing_tools_and_parameters() {
@@ -2013,7 +2322,7 @@ mod tests {
         async fn get_editor_mode(
             &self,
             _budget: std::time::Duration,
-        ) -> Result<crate::neovim::EditorMode, crate::neovim::NeovimError> {
+        ) -> Result<EditorMode, crate::neovim::NeovimError> {
             match &self.behavior {
                 ModeBehavior::Mode(mode, _) => Ok(mode.clone()),
                 ModeBehavior::Timeout => Err(crate::neovim::NeovimError::Timeout(
@@ -2215,6 +2524,72 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_monitored_exec_preflight_refuses_existing_prompt_and_unavailable_baseline() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client(
+            "prompt",
+            Arc::new(EditorStateStub {
+                behavior: ModeBehavior::Mode(
+                    EditorMode {
+                        mode: "r".to_string(),
+                        blocking: false,
+                    },
+                    None,
+                ),
+            }),
+        );
+        let refused = server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: "prompt".to_string(),
+                code: "return 'must-not-run'".to_string(),
+                format: None,
+                timeout_ms: Some(1_000),
+                interaction: Some("observe".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        let data = refused.data.expect("structured refusal");
+        assert_eq!(data["error_type"], "existing_prompt");
+        assert_eq!(data["status"], "not_started");
+        assert_eq!(data["reason"], "existing_prompt");
+        assert_eq!(data["editor"]["mode"], "r");
+        let listed = server
+            .execution_status(Parameters(ExecutionStatusRequest {
+                connection_id: "prompt".to_string(),
+                execution_id: None,
+                action: Some("list".to_string()),
+                after_revision: None,
+                wait_ms: None,
+            }))
+            .await
+            .unwrap();
+        let text = listed.content[0].as_text().unwrap().text.clone();
+        let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(listed["executions"], serde_json::json!([]));
+
+        server.install_client(
+            "timeout",
+            Arc::new(EditorStateStub {
+                behavior: ModeBehavior::Timeout,
+            }),
+        );
+        let unavailable = server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: "timeout".to_string(),
+                code: "return 'must-not-run'".to_string(),
+                format: None,
+                timeout_ms: Some(1_000),
+                interaction: Some("observe".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        let data = unavailable.data.expect("structured refusal");
+        assert_eq!(data["error_type"], "baseline_unavailable");
+        assert_eq!(data["status"], "not_started");
+        assert_eq!(data["reason"], "baseline_unavailable");
     }
 
     #[test]

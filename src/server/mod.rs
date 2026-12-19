@@ -1,6 +1,7 @@
 pub mod collaboration;
 pub mod core;
 pub mod debug;
+pub mod execution;
 mod hybrid_router;
 pub(crate) mod lua_tools;
 mod resources;

@@ -11,8 +11,8 @@ pub mod ui;
 pub mod integration_tests;
 
 pub use client::{
-    DocumentExpectation, DocumentIdentifier, EditorMode, NavigateOptions, NeovimClient,
-    NeovimClientTrait, Position, string_or_struct,
+    DocumentExpectation, DocumentIdentifier, NavigateOptions, NeovimClient, NeovimClientTrait,
+    Position, string_or_struct,
 };
 
 pub use discovery::{DiscoveryOptions, discover_instances};

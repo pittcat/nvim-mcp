@@ -5671,3 +5671,594 @@ mod discovery_queries {
         Ok(())
     }
 }
+
+// =============================================================================
+// U3: monitored execution lifecycle
+// =============================================================================
+
+mod monitored_execution_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rmcp::handler::server::wrapper::Parameters;
+
+    use crate::NeovimMcpServer;
+    use crate::neovim::NeovimClient;
+    use crate::server::tools::{ExecuteLuaRequest, ExecutionStatusRequest};
+    use crate::test_utils::*;
+
+    fn payload(result: rmcp::model::CallToolResult) -> serde_json::Value {
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .expect("tool result text");
+        serde_json::from_str(&text).expect("JSON result")
+    }
+
+    async fn wait_server()
+    -> Result<(NeovimMcpServer, String, String, NeovimIpcGuard), Box<dyn std::error::Error>> {
+        let ipc_path = generate_random_ipc_path();
+        let guard = setup_test_neovim_instance(&ipc_path).await?;
+        let mut client = NeovimClient::default();
+        client.connect_path(&ipc_path).await?;
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        let connection_id = "u3-conn".to_string();
+        server.install_client(&connection_id, Arc::new(client));
+        Ok((server, connection_id, ipc_path, guard))
+    }
+
+    async fn exec(
+        server: &NeovimMcpServer,
+        connection_id: &str,
+        code: &str,
+        format: &str,
+        timeout_ms: u64,
+        interaction: &str,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: connection_id.to_string(),
+                code: code.to_string(),
+                format: Some(format.to_string()),
+                timeout_ms: Some(timeout_ms),
+                interaction: Some(interaction.to_string()),
+            }))
+            .await
+    }
+
+    async fn legacy(
+        server: &NeovimMcpServer,
+        connection_id: &str,
+        code: &str,
+        format: &str,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: connection_id.to_string(),
+                code: code.to_string(),
+                format: Some(format.to_string()),
+                timeout_ms: None,
+                interaction: None,
+            }))
+            .await
+    }
+
+    async fn status(
+        server: &NeovimMcpServer,
+        request: ExecutionStatusRequest,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        server.execution_status(Parameters(request)).await
+    }
+
+    #[tokio::test]
+    async fn test_u3_monitored_results_match_legacy_and_errors_are_distinct() {
+        let _lock = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (server, connection_id, _ipc, _guard) = match wait_server().await {
+            Ok(value) => value,
+            Err(error) => panic!("setup failed: {error}"),
+        };
+
+        let code = "return {answer=42, list={1,2}}";
+        let old = payload(
+            legacy(&server, &connection_id, code, "debug")
+                .await
+                .unwrap(),
+        );
+        let monitored = payload(
+            exec(&server, &connection_id, code, "debug", 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(monitored["status"], "succeeded", "{monitored}");
+        assert_eq!(monitored["result"], old["result"], "{monitored} vs {old}");
+        assert_eq!(monitored["interaction"], "observe");
+        assert!(monitored["execution_id"].as_str().is_some());
+        assert!(monitored["elapsed_ms"].as_u64().is_some());
+        assert!(monitored.get("action").is_some());
+
+        let json_code = "return {ok=true, n=7}";
+        let old_json = payload(
+            legacy(&server, &connection_id, json_code, "json")
+                .await
+                .unwrap(),
+        );
+        let monitored_json = payload(
+            exec(&server, &connection_id, json_code, "json", 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            monitored_json["result"], old_json["result"],
+            "{monitored_json} vs {old_json}"
+        );
+        assert_eq!(monitored_json["result"]["n"], 7);
+
+        let lua_error = payload(
+            exec(
+                &server,
+                &connection_id,
+                "error('u3_boom')",
+                "debug",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(lua_error["status"], "lua_error", "{lua_error}");
+        assert_eq!(lua_error["error_type"], "lua_error");
+        assert!(
+            lua_error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("u3_boom")
+        );
+        assert!(lua_error.get("result").is_none());
+
+        let conversion = payload(
+            exec(
+                &server,
+                &connection_id,
+                "return string.char(255)",
+                "json",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(conversion["status"], "conversion_failed", "{conversion}");
+        assert_eq!(conversion["error_type"], "conversion_error");
+
+        // Timeout marks the result unknown and never resubmits; the side
+        // effect happened once.
+        let timeout_code = "vim.g.u3_timeout_count = (vim.g.u3_timeout_count or 0) + 1; vim.wait(400, function() return false end); return vim.g.u3_timeout_count";
+        let timed = payload(
+            exec(
+                &server,
+                &connection_id,
+                timeout_code,
+                "debug",
+                100,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(timed["status"], "result_unknown", "{timed}");
+        assert_eq!(timed["error_type"], "timeout");
+        assert!(timed.get("result").is_none());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_timeout_count",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            count["result"], 1,
+            "timed-out Lua must not be replayed: {count}"
+        );
+        let timeout_id = timed["execution_id"].as_str().unwrap().to_string();
+        let read_again = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(timeout_id.clone()),
+                    action: Some("observe".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read_again["status"], "result_unknown");
+        assert!(read_again.get("result").is_none());
+        let listed = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: None,
+                    action: Some("list".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let ids: Vec<&str> = listed["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["execution_id"].as_str())
+            .collect();
+        assert!(ids.contains(&timeout_id.as_str()), "{listed}");
+        assert!(ids.iter().all(|id| *id != "exec-0"));
+
+        // Results over the 1 MiB cap are dropped with the known outcome kept.
+        let too_large_code = "return string.rep('x', 1024 * 1024 + 100)";
+        let too_large = payload(
+            exec(
+                &server,
+                &connection_id,
+                too_large_code,
+                "json",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(too_large["status"], "succeeded", "{too_large}");
+        assert_eq!(too_large["error_type"], "result_too_large");
+        assert!(too_large.get("result").is_none());
+        assert_eq!(too_large["error"]["status"], "succeeded");
+    }
+
+    #[tokio::test]
+    async fn test_u3_waiters_wake_promptly_and_cancelled_initial_request_keeps_record() {
+        let _lock = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (server, connection_id, _ipc, _guard) = match wait_server().await {
+            Ok(value) => value,
+            Err(error) => panic!("setup failed: {error}"),
+        };
+
+        // The initial call returns after its 2 second budget with an
+        // intermediate state; a status waiter receives the original result.
+        let code = "vim.g.u3_wait_count = (vim.g.u3_wait_count or 0) + 1; vim.wait(3000, function() return false end); return vim.g.u3_wait_count";
+        let started = Instant::now();
+        let initial = payload(
+            exec(&server, &connection_id, code, "json", 6_000, "observe")
+                .await
+                .unwrap(),
+        );
+        let initial_elapsed = started.elapsed();
+        assert_eq!(initial["status"], "running", "{initial}");
+        assert!(initial.get("result").is_none());
+        assert!(
+            initial_elapsed >= Duration::from_millis(1800)
+                && initial_elapsed < Duration::from_millis(2700),
+            "initial budget elapsed: {initial_elapsed:?}"
+        );
+        let execution_id = initial["execution_id"].as_str().unwrap().to_string();
+        let revision = initial["revision"].as_u64().unwrap();
+
+        let wait_started = Instant::now();
+        let waited = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(execution_id.clone()),
+                    action: Some("wait".to_string()),
+                    after_revision: Some(revision),
+                    wait_ms: Some(5_000),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(waited["status"], "succeeded", "{waited}");
+        assert_eq!(waited["result"], 1, "{waited}");
+        assert!(
+            wait_started.elapsed() < Duration::from_millis(2200),
+            "waiter should wake when the call completes: {:?}",
+            wait_started.elapsed()
+        );
+        assert!(waited["revision"].as_u64().unwrap() > revision);
+
+        // A repeated read returns the same result and does not resubmit.
+        let repeat_started = Instant::now();
+        let again = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(execution_id),
+                    action: Some("observe".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(again["result"], waited["result"]);
+        assert!(repeat_started.elapsed() < Duration::from_millis(300));
+        let count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_wait_count",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(count["result"], 1);
+
+        // Cancelling single status wait only removes that subscriber.
+        let cancel_code = "vim.g.u3_cancel_count = (vim.g.u3_cancel_count or 0) + 1; vim.wait(900, function() return false end); return vim.g.u3_cancel_count";
+        let server_for_task = server.clone();
+        let connection_for_task = connection_id.clone();
+        let initial_task = tokio::spawn(async move {
+            server_for_task
+                .exec_lua(Parameters(ExecuteLuaRequest {
+                    connection_id: connection_for_task,
+                    code: cancel_code.to_string(),
+                    format: Some("json".to_string()),
+                    timeout_ms: Some(5_000),
+                    interaction: Some("observe".to_string()),
+                }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let listed = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: None,
+                    action: None,
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let active = listed["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["status"] == "running")
+            .expect("new active execution");
+        let cancel_id = active["execution_id"].as_str().unwrap().to_string();
+        let cancel_rev = active["revision"].as_u64().unwrap();
+        let cancelled_wait = tokio::time::timeout(
+            Duration::from_millis(80),
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(cancel_id.clone()),
+                    action: Some("wait".to_string()),
+                    after_revision: Some(cancel_rev),
+                    wait_ms: Some(5_000),
+                },
+            ),
+        )
+        .await;
+        assert!(
+            cancelled_wait.is_err(),
+            "the wait request must be cancelled by the client"
+        );
+        let finished = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(cancel_id),
+                    action: Some("wait".to_string()),
+                    after_revision: Some(cancel_rev),
+                    wait_ms: Some(5_000),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(finished["status"], "succeeded", "{finished}");
+        assert_eq!(finished["result"], 1);
+        let initial = payload(initial_task.await.unwrap().expect("initial monitored call"));
+        assert_eq!(initial["status"], "succeeded", "{initial}");
+        assert_eq!(initial["result"], 1);
+
+        // Cancelling the initial MCP request before it receives an ID revokes
+        // automatic permission but leaves the record discoverable and the
+        // original Lua owned once.
+        let dropped_code = "vim.g.u3_dropped_count = (vim.g.u3_dropped_count or 0) + 1; vim.wait(600, function() return false end); return vim.g.u3_dropped_count";
+        let server_for_drop = server.clone();
+        let connection_for_drop = connection_id.clone();
+        let handle = tokio::spawn(async move {
+            server_for_drop
+                .exec_lua(Parameters(ExecuteLuaRequest {
+                    connection_id: connection_for_drop,
+                    code: dropped_code.to_string(),
+                    format: Some("json".to_string()),
+                    timeout_ms: Some(5_000),
+                    interaction: Some("observe".to_string()),
+                }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.abort();
+        let _ = handle.await;
+        let listed = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: None,
+                    action: Some("list".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let dropped = listed["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["status"] == "running")
+            .expect("interrupted execution listed in the same session");
+        let dropped_id = dropped["execution_id"].as_str().unwrap().to_string();
+        let dropped_rev = dropped["revision"].as_u64().unwrap();
+        let recovered = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(dropped_id),
+                    action: Some("wait".to_string()),
+                    after_revision: Some(dropped_rev),
+                    wait_ms: Some(5_000),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(recovered["status"], "succeeded", "{recovered}");
+        assert_eq!(recovered["result"], 1);
+        assert_eq!(
+            recovered["action"]["reason"],
+            "initial request was cancelled before it received the identifier"
+        );
+        let count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_dropped_count",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(count["result"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_u3_sessions_and_generations_do_not_share_execution_records() {
+        let _lock = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (server, connection_id, ipc_path, _guard) = match wait_server().await {
+            Ok(value) => value,
+            Err(error) => panic!("setup failed: {error}"),
+        };
+        let result = payload(
+            exec(
+                &server,
+                &connection_id,
+                "return 'u3-secret'",
+                "json",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(result["status"], "succeeded");
+        let execution_id = result["execution_id"].as_str().unwrap().to_string();
+
+        // Another HTTP session cannot read the ID or the result.
+        let other = server.server_for_http_session();
+        let denied = status(
+            &other,
+            ExecutionStatusRequest {
+                connection_id: connection_id.clone(),
+                execution_id: Some(execution_id.clone()),
+                action: Some("observe".to_string()),
+                after_revision: None,
+                wait_ms: None,
+            },
+        )
+        .await
+        .expect_err("cross-session lookup must fail");
+        let data = denied.data.expect("structured error");
+        assert_eq!(data["error_type"], "execution_unavailable");
+        assert!(
+            !data.to_string().contains("u3-secret"),
+            "result leaked: {data}"
+        );
+        assert!(data.get("result").is_none());
+
+        // Replacing the connection generation invalidates old identifiers.
+        let mut replacement = NeovimClient::default();
+        replacement.connect_path(&ipc_path).await.unwrap();
+        server.install_client(&connection_id, Arc::new(replacement));
+        let stale = status(
+            &server,
+            ExecutionStatusRequest {
+                connection_id: connection_id.clone(),
+                execution_id: Some(execution_id),
+                action: Some("observe".to_string()),
+                after_revision: None,
+                wait_ms: None,
+            },
+        )
+        .await
+        .expect_err("invalidated execution must fail");
+        let data = stale.data.expect("structured error");
+        assert_eq!(data["error_type"], "execution_unavailable");
+        assert!(
+            !data.to_string().contains("u3-secret"),
+            "result leaked after invalidation: {data}"
+        );
+
+        // Invalid timeout and interaction values fail before sending.
+        let missing_timeout = server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: connection_id.clone(),
+                code: "return 1".to_string(),
+                format: None,
+                timeout_ms: None,
+                interaction: Some("observe".to_string()),
+            }))
+            .await
+            .expect_err("monitored path requires timeout_ms");
+        assert_eq!(
+            missing_timeout.data.as_ref().unwrap()["error_type"],
+            "invalid_timeout"
+        );
+        let bad_interaction = server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: connection_id.clone(),
+                code: "return 1".to_string(),
+                format: None,
+                timeout_ms: Some(1000),
+                interaction: Some("invent".to_string()),
+            }))
+            .await
+            .expect_err("unknown interaction must fail");
+        assert_eq!(
+            bad_interaction.data.as_ref().unwrap()["error_type"],
+            "invalid_interaction"
+        );
+    }
+}
