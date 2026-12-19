@@ -1865,6 +1865,21 @@ mod tests {
             "references/ui-automation.md",
             "references/live-debug.md",
             "references/lua-runtime-debug.md",
+            "references/interaction-state.md",
+            "waiting_for_input",
+            "result_unknown",
+            "execution_unavailable",
+            "manual_required",
+            "server_grant_missing",
+            "plugin_grant_missing",
+            "plugin_missing",
+            "prompt_changed",
+            "request_cancelled",
+            "draft_auto_dismiss_forbidden",
+            "prompt_recovery",
+            "revision",
+            "elapsed_ms",
+            "auto_dismiss",
             "refresh_basis",
             "capabilities.supports",
             "region_boundary",
@@ -2590,6 +2605,82 @@ mod tests {
         assert_eq!(data["error_type"], "baseline_unavailable");
         assert_eq!(data["status"], "not_started");
         assert_eq!(data["reason"], "baseline_unavailable");
+    }
+
+    #[test]
+    fn test_interaction_state_examples_match_tool_schemas() {
+        let doc = include_str!("../../skills/shared/interaction-state.md");
+        assert!(doc.contains("\"name\": \"exec_lua\""));
+        assert!(doc.contains("\"name\": \"execution_status\""));
+        let router = build_tool_router();
+        for (name, fields) in [
+            (
+                "exec_lua",
+                vec![
+                    "connection_id",
+                    "code",
+                    "format",
+                    "timeout_ms",
+                    "interaction",
+                ],
+            ),
+            (
+                "execution_status",
+                vec![
+                    "connection_id",
+                    "execution_id",
+                    "action",
+                    "after_revision",
+                    "wait_ms",
+                ],
+            ),
+            ("get_editor_state", vec!["connection_id"]),
+        ] {
+            let tool = router
+                .list_all()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            let properties = schema["properties"].as_object().expect("properties");
+            for field in fields {
+                assert!(
+                    properties.contains_key(field),
+                    "{name} schema lacks documented parameter {field}"
+                );
+            }
+        }
+        let exec: ExecuteLuaRequest = serde_json::from_value(serde_json::json!({
+            "connection_id": "abc1234",
+            "code": "return my_plugin.safe_probe()",
+            "format": "json",
+            "timeout_ms": 30000,
+            "interaction": "observe"
+        }))
+        .expect("documented exec_lua example deserializes");
+        assert_eq!(exec.interaction.as_deref(), Some("observe"));
+        let status: ExecutionStatusRequest = serde_json::from_value(serde_json::json!({
+            "connection_id": "abc1234",
+            "execution_id": "exec-4",
+            "action": "wait",
+            "after_revision": 2,
+            "wait_ms": 10000
+        }))
+        .expect("documented execution_status example deserializes");
+        assert_eq!(status.wait_ms, Some(10000));
+        let step: crate::server::debug::replay::Step = serde_json::from_value(serde_json::json!({
+            "type": "lua",
+            "code": "return my_plugin.update()",
+            "auto_dismiss": true
+        }))
+        .expect("documented step example deserializes");
+        assert!(matches!(
+            step,
+            crate::server::debug::replay::Step::Lua {
+                auto_dismiss: Some(true),
+                ..
+            }
+        ));
     }
 
     #[test]

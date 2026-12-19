@@ -1087,7 +1087,8 @@ function M.prompt_consume(expected)
         return { performed = false, reason = "not_hit_enter", current = current }
     end
     local again = prompt_identity()
-    if again.mode ~= current.mode
+    if
+        again.mode ~= current.mode
         or again.blocking ~= current.blocking
         or again.statusmsg ~= current.statusmsg
         or again.input_seq ~= current.input_seq

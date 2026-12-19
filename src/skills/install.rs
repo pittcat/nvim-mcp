@@ -437,6 +437,46 @@ mod tests {
     }
 
     #[test]
+    fn role_skills_install_and_upgrade_interaction_reference() {
+        let temp = TempDir::new().unwrap();
+        for name in [
+            "nvim-mcp",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-performance",
+        ] {
+            let fresh = plan(&names(&[name]), temp.path()).unwrap();
+            let reference = fresh
+                .files
+                .iter()
+                .find(|file| file.target.ends_with("references/interaction-state.md"))
+                .unwrap_or_else(|| panic!("{name} install lacks interaction-state.md"));
+            let expected = reference.contents;
+            let report = execute(&fresh, false);
+            assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
+            let target = temp
+                .path()
+                .join(name)
+                .join("references/interaction-state.md");
+            assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+            let skill_md = fs::read_to_string(temp.path().join(name).join("SKILL.md")).unwrap();
+            assert!(
+                skill_md.contains("references/interaction-state.md"),
+                "{name} SKILL.md reference missing"
+            );
+
+            // Upgrade replaces an older reference only when forced.
+            fs::write(&target, "older reference").unwrap();
+            let upgrade = plan(&names(&[name]), temp.path()).unwrap();
+            assert_eq!(upgrade.conflicts, vec![target.clone()]);
+            assert!(execute(&upgrade, false).failure.is_some());
+            let forced = execute(&upgrade, true);
+            assert!(forced.failure.is_none(), "{name}: {:?}", forced.failure);
+            assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn single_and_multiple_selection() {
         let temp = TempDir::new().unwrap();
         let plan = plan(

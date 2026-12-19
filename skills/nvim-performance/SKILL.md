@@ -111,6 +111,20 @@ results and a trial log. Treat these as undecided, not as a plugin finding:
 Every trial runs in a fresh instance; background jobs and their sandboxes are
 released when the session closes. Report that cleanup when it matters.
 
+## Interaction pauses and elapsed time
+
+Read `references/interaction-state.md` when a measured step can pause on a
+prompt. Monitored `exec_lua` and `execution_status` report elapsed time
+together with editor samples and action evidence. Keep observed interaction
+intervals separate from total elapsed time: a `waiting_for_input` sample
+proves the editor was waiting at that timestamp, not that the plugin spent
+CPU time there. Never subtract an inferred interaction interval from total
+time and call the remainder plugin CPU time. If probe samples are missing or
+timed out, report unknown. A timed-out or `result_unknown` execution cannot
+be reported as a completed measurement. Use direct experiment `auto_dismiss`
+only when the exclusive UI and authorization requirements in the reference
+hold, and report the action evidence with the sample.
+
 ## Output
 
 - The experiment ID, mode and PID.

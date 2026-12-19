@@ -242,6 +242,22 @@ call/breakpoint evidence, keep only authorized files/variables, respect
 - Invalid key sequence: the step fails with the original sequence and later
   steps do not run.
 
+## Command output capture and guarded prompt recovery
+
+Read `references/interaction-state.md` before driving a plugin command that
+may pause. Capture non-interactive output with a bounded
+`nvim_exec2(..., { output = true })` call instead of changing global message
+options. For a known interactive update, preflight with `get_editor_state`,
+then use monitored `exec_lua` or a directly submitted `lua`/`command` step
+with `auto_dismiss: true`. Experiment dismissal requires a persistent or
+managed terminal UI backend, a fresh baseline without an existing prompt and
+a direct step; recorded drafts reject the field with
+`draft_auto_dismiss_forbidden`. Report the step `action` evidence and verify
+the next confirmation selector stays unanswered. Exercise manual Enter, a
+second prompt, a timer switching prompts, revocation, cancellation, timeout
+and reconnect; none may send extra input. Never use `keys` steps to emulate
+automatic dismissal.
+
 ## Output
 
 - Experiment ID, mode, plugin source (`copy` or `link`), PID, private root

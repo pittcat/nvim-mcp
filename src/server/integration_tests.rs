@@ -6262,3 +6262,92 @@ mod monitored_execution_tests {
         );
     }
 }
+
+#[tokio::test]
+#[traced_test]
+async fn test_u5_documented_monitored_examples_work_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service, connection_id, _nvim_guard) = setup_connected_service!();
+
+    let state = service
+        .call_tool(call_tool_req(
+            "get_editor_state",
+            Some({
+                let mut args = Map::new();
+                args.insert("connection_id".to_string(), json!(connection_id));
+                args
+            }),
+        ))
+        .await?;
+    let state: Value = serde_json::from_str(
+        state
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .unwrap_or_default()
+            .as_str(),
+    )?;
+    assert_eq!(state["probe"]["status"], json!("observed"), "{state}");
+    assert_eq!(
+        state["editor"]["interpretation"]["observed_mode"],
+        json!("n")
+    );
+    assert_eq!(state["execution"], Value::Null);
+
+    let exec = service
+        .call_tool(call_tool_req(
+            "exec_lua",
+            Some({
+                let mut args = Map::new();
+                args.insert("connection_id".to_string(), json!(connection_id));
+                args.insert("code".to_string(), json!("return {ok = true}"));
+                args.insert("format".to_string(), json!("json"));
+                args.insert("timeout_ms".to_string(), json!(30_000));
+                args.insert("interaction".to_string(), json!("observe"));
+                args
+            }),
+        ))
+        .await?;
+    let exec: Value = serde_json::from_str(
+        exec.content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .unwrap_or_default()
+            .as_str(),
+    )?;
+    assert_eq!(exec["status"], json!("succeeded"), "{exec}");
+    assert_eq!(exec["result"], json!({"ok": true}), "{exec}");
+    let execution_id = exec["execution_id"].as_str().unwrap().to_string();
+    let revision = exec["revision"].as_u64().unwrap();
+
+    let status = service
+        .call_tool(call_tool_req(
+            "execution_status",
+            Some({
+                let mut args = Map::new();
+                args.insert("connection_id".to_string(), json!(connection_id));
+                args.insert("execution_id".to_string(), json!(execution_id));
+                args.insert("action".to_string(), json!("wait"));
+                args.insert("after_revision".to_string(), json!(revision));
+                args.insert("wait_ms".to_string(), json!(10_000));
+                args
+            }),
+        ))
+        .await?;
+    let status: Value = serde_json::from_str(
+        status
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|content| content.text.clone())
+            .unwrap_or_default()
+            .as_str(),
+    )?;
+    assert_eq!(status["status"], json!("succeeded"), "{status}");
+    assert_eq!(status["result"], json!({"ok": true}), "{status}");
+
+    service.cancel().await?;
+    Ok(())
+}

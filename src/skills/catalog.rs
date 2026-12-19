@@ -20,6 +20,8 @@ const LIVE_DEBUG: &str = include_str!("../../skills/shared/live-debug.md");
 const LIVE_DEBUG_PATH: &str = "references/live-debug.md";
 const LUA_RUNTIME_DEBUG: &str = include_str!("../../skills/shared/lua-runtime-debug.md");
 const LUA_RUNTIME_DEBUG_PATH: &str = "references/lua-runtime-debug.md";
+const INTERACTION_STATE: &str = include_str!("../../skills/shared/interaction-state.md");
+const INTERACTION_STATE_PATH: &str = "references/interaction-state.md";
 
 pub const SKILLS: &[Skill] = &[
     Skill {
@@ -33,6 +35,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: INTERACTION_STATE_PATH,
+                contents: INTERACTION_STATE,
             },
             SkillFile {
                 relative_path: UI_AUTOMATION_PATH,
@@ -75,6 +81,10 @@ pub const SKILLS: &[Skill] = &[
                 contents: LUA_RUNTIME_DEBUG,
             },
             SkillFile {
+                relative_path: INTERACTION_STATE_PATH,
+                contents: INTERACTION_STATE,
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
@@ -99,6 +109,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: LUA_RUNTIME_DEBUG_PATH,
                 contents: LUA_RUNTIME_DEBUG,
+            },
+            SkillFile {
+                relative_path: INTERACTION_STATE_PATH,
+                contents: INTERACTION_STATE,
             },
             SkillFile {
                 relative_path: "references/exploration.md",
@@ -189,6 +203,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: LUA_RUNTIME_DEBUG_PATH,
                 contents: LUA_RUNTIME_DEBUG,
+            },
+            SkillFile {
+                relative_path: INTERACTION_STATE_PATH,
+                contents: INTERACTION_STATE,
             },
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
@@ -358,6 +376,44 @@ mod tests {
                 skill.name
             );
         }
+    }
+
+    #[test]
+    fn interaction_state_reference_is_expanded_for_role_skills() {
+        let role_skills = [
+            "nvim-mcp",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-performance",
+        ];
+        let mut reference: Option<&str> = None;
+        for name in role_skills {
+            let skill = SKILLS.iter().find(|skill| skill.name == name).unwrap();
+            let shared = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "references/interaction-state.md")
+                .unwrap_or_else(|| panic!("{name} lacks interaction-state reference"));
+            if let Some(first) = reference {
+                assert_eq!(first, shared.contents, "{name} reference drifted");
+            } else {
+                reference = Some(shared.contents);
+            }
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            assert!(
+                skill_md.contains("references/interaction-state.md"),
+                "{name} SKILL.md must point to the shared reference"
+            );
+            assert!(shared.contents.contains("execution_status"));
+            assert!(shared.contents.contains("get_editor_state"));
+            assert!(shared.contents.contains("auto_dismiss"));
+        }
+        assert!(reference.expect("reference present").contains("draft"));
     }
 
     #[test]

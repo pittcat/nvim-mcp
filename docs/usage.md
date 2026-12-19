@@ -116,6 +116,11 @@ nvim-mcp --http-port 8080 --http-host 127.0.0.1
   defaults to info)
 - `--http-port <PORT>`: Enable HTTP server mode on the specified port
 - `--http-host <HOST>`: HTTP server bind address (defaults to 127.0.0.1)
+- `--allow-prompt-auto-dismiss`: Locally allow guarded automatic Enter for a
+  confirmed hit-enter prompt. Disabled by default; `NVIM_MCP_PROMPT_AUTO_DISMISS=1`
+  enables the same fixed server-side ceiling. Tool parameters can only narrow
+  this permission and still need the target plugin's local grant and an
+  explicit `interaction: "auto_dismiss"` request
 
 ## Bundled Agent Skills
 
@@ -199,6 +204,45 @@ For traditional discovery-based workflow:
    - Access resources like `nvim-connections://` or `nvim-tools://`
 4. **Optional cleanup**:
    - Use `disconnect` tool when completely done
+
+## Monitored Lua execution and prompt recovery
+
+Third-party plugin updates can change state and then wait at a Neovim
+hit-enter prompt while the original RPC has not returned. Use the monitored
+path instead of guessing from connection noise or retrying the update:
+
+1. Preflight with `get_editor_state` to see the connection, probe, editor
+   mode and optional window metadata separately. Do not start when a prompt
+   already exists or the probe is unavailable.
+2. Call `exec_lua` with a finite `timeout_ms` (1–600000) and
+   `interaction: "observe"`. Omit `interaction` only for the legacy behavior.
+   The first response returns within 2 seconds with `execution_id`,
+   `revision`, `status` and the latest editor evidence.
+3. Continue the same call with `execution_status` using `after_revision` and
+   `wait_ms` (maximum 30000). Waiting never extends the original deadline and
+   never resubmits Lua. If the initial request was interrupted before you
+   received the identifier, list active and recent executions with
+   `execution_status` (omit `execution_id`, `action: "list"`).
+4. After the prompt is handled by the user, the waiter returns the original
+   `result` or `error`. A timeout or connection loss returns `result_unknown`:
+   the Lua code may still run, so re-read the editor or plugin state before
+   any further write. Never retry a timed-out write automatically.
+
+Prompt recovery is off by default. Guarded automatic Enter needs all of:
+the server started with `--allow-prompt-auto-dismiss` or
+`NVIM_MCP_PROMPT_AUTO_DISMISS=1`; the target plugin configured locally, for
+example `require("nvim-mcp.ui").configure_prompt_recovery({ auto_dismiss = true })`
+or `require("nvim-mcp").setup({ prompt_recovery = { auto_dismiss = true } })`;
+and the tool call requesting `interaction: "auto_dismiss"`. Without them the
+response stays observation-only and reports the refusal reason
+(`manual_required`, `server_grant_missing`, `plugin_grant_missing`,
+`plugin_missing`, `prompt_changed`, `request_cancelled` and similar). Experiment
+steps request the same capability with `auto_dismiss: true`, require an
+exclusive persistent or terminal UI and reject recorded drafts. Pager,
+confirmation, password, input, override, auth and selection prompts are never
+answered automatically, and global message options are never changed.
+See `skills/shared/interaction-state.md` for the full evidence and refusal
+contract.
 
 ## HTTP Server Transport
 

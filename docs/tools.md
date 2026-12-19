@@ -962,10 +962,15 @@ markers. Truncated responses never claim to be complete.
   directory are refused
 - `lua`: run a Lua chunk; the first returned value is reported (`code`).
   This executes arbitrary code in the experiment with the current user's
-  permissions and side effects
+  permissions and side effects. An optional `auto_dismiss` boolean requests
+  guarded dismissal of a confirmed hit-enter prompt for a directly submitted
+  step; it requires a persistent or terminal UI backend, a fresh baseline
+  without an existing prompt and appends `action` evidence to the result.
+  Recorded capture drafts reject the field with
+  `draft_auto_dismiss_forbidden`
 - `command`: run an Ex command (`command`). This also executes arbitrary
   commands in the experiment with the current user's permissions and side
-  effects
+  effects. `auto_dismiss` has the same guarded meaning as for `lua` steps
 - `trigger`: fire an autocommand event (`event`, `pattern`, `data`)
 - `wait`: wait until a Lua expression is truthy (`condition`, `timeout_ms`)
 - `reload`: clear plugin modules, re-run `plugin/` and `after/plugin/`

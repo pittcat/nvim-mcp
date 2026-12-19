@@ -100,6 +100,21 @@ when it is missing, report that live capture is unavailable and fall back to
 the read-only probes or `debug_trace` the schema actually advertises. Do not
 bypass a refusal or use `exec_lua` to answer or fake consent.
 
+## Monitored Lua and waiting prompts
+
+Read `references/interaction-state.md` before running Lua that may wait on
+input. Preflight the pinned generation with `get_editor_state`; when a plugin
+call may pause, use monitored `exec_lua` with `interaction: "observe"` and a
+finite `timeout_ms`. The response carries `execution_id`, `revision` and
+`status`. Continue the same call with `execution_status` using
+`after_revision` and bounded `wait_ms` instead of resubmitting Lua. Treat a
+`result_unknown` outcome as unknown side effects and re-read state before any
+further write. When the server schema lacks these tools or fields, report the
+missing capability and avoid prompt-causing calls. Automatic dismissal needs
+the layered local grants in the reference; never request it implicitly, and
+never reuse an execution or connection identifier after session close,
+disconnect or generation replacement.
+
 ## Resources and subscriptions
 
 For a bound connection, read `nvim-session://{connection_id}`,

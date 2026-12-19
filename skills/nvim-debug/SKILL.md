@@ -111,6 +111,22 @@ reject drafts with `authorization_expired`, `session_closed`, `draft_changed`
 or `draft_not_found` before any step runs. See `references/live-debug.md` for
 the draft confirmation fields, error codes and timeout semantics.
 
+## Waiting prompts and custom UI clues
+
+Read `references/interaction-state.md`. Use `get_editor_state`, monitored
+`exec_lua` and `execution_status` to report connection, probe response,
+editor interaction and the original request result separately, with sample
+timing and evidence source. Mode `r` is a hit-enter candidate, `rm` a pager,
+`r?` a confirmation selector and `c` a command-line clue. Only the layered
+local grants in the reference allow guarded Enter for a confirmed hit-enter
+prompt on a working instance with the local plugin capability. Pager,
+confirmation, password, input, override, auth and selection prompts are
+always handed to the user. A custom floating window or input box is a
+diagnostic clue, never authorization to type; `debug_ui` still needs its own
+explicit grant. A probe timeout is unknown. Connection loss or replacement
+invalidates old execution IDs, and a timed-out request must be verified
+before any retry.
+
 ## Runtime call tracing and breakpoint snapshots (P1)
 
 Only when the server and target plugin publish these capabilities, narrow a
