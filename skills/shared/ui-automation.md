@@ -168,3 +168,94 @@ bypass a `debug_ui` refusal.
   Both decode to the same object for the three structured debug tools.
 - Keep `debug_ui` scoped to an explicitly approved target, permission set and
   finite TTL. Never bypass a live refusal with `exec_lua`.
+
+## Working-instance visible fault workflow
+
+When the symptom is what the screen shows (text reconstruction, floating
+windows, cursor/mode, menu state), collect frame evidence instead of inferring
+from buffer text alone:
+
+1. Prefer an isolated experiment. For a repeated interaction use
+   `debug_sandbox` with `ui_backend: "persistent"`; for a one-off legacy
+   snapshot use the default temporary `screen` step. Read the initial frame,
+   send keys or run the interaction, then use `screen_wait` (`text_present`,
+   `text_absent`, `next_refresh`, `changed`, `idle`) rather than fixed sleeps.
+   Compare frames with `screen_diff` against an explicit baseline and fail
+   with `screen_assert` (which also reports current-page float geometry and
+   z-order occlusion). A timeout reports the condition and the last trusted
+   frame; a stale or evicted frame reference must be reported and rebuilt, not
+   silently replaced.
+2. On the working instance, do not attach a grid UI without authorization.
+   Use `debug_ui` only after the user explicitly approves the exact target and
+   `observe`/`input` scope through the local `nvim-mcp.ui` prompt; detect
+   revocation/expiry/disconnect as authorization failure. Never bypass a
+   refusal with `exec_lua`.
+3. For terminal/font/color faults or when RPC is blocked, use a separate
+   `ui_backend: "pty"` (or dedicated `"kitty"`) experiment: `observe_terminal`
+   and `capture` add independent evidence; `read_image` returns bytes only on
+   explicit request; `recover` sends one selected control key and never
+   replays prior input. Report missing glyphs, unavailable desktop or missing
+   capture permission as unverified instead of accepting blank/box images.
+4. For plugin/config faults use `debug_check_health` summary to distinguish
+   missing installation, not-collected probes, partial failure and real
+   errors; keep startup messages, provenance and duplicate counts.
+
+Read the shared parameter and recovery contract below. For visible faults:
+
+- Use `region` (`row`, `col`, `width`, `height`, zero-based right-open) and
+  `text_at` for localized literal checks, and `pattern` for per-line regular
+  expressions inside the screen or region (`pattern` and `text` are mutually
+  exclusive; matching never crosses lines). Wide-character continuation cuts
+  return `region_boundary` / `wide_char_boundary`; never silently widen the
+  check.
+- On terminal backends (`pty`, `kitty`), assert only visible terminal
+  evidence. Float geometry, mode and an unavailable cursor return
+  `unsupported_capability`; a closed terminal while waiting for text absence
+  returns `source_lost`, not absence.
+- Read failure evidence from the same frame (`frame_id`, `backend`, `step`,
+  `position`, `expected`, `actual`, `elapsed_ms`, bounded `excerpt` up to 5
+  lines / 4 KiB). A timeout without any complete frame has
+  `has_evidence: false`. Keep the working instance read-only: verify
+  repeated or invasive UI faults in a sandbox instead of attaching a live UI
+  without explicit approval.
+- Distinguish business failures (`verdict` / step status with stable
+  `error_type`) from JSON-RPC protocol errors (invalid arguments, action-level
+  unsupported capability, authorization refusal). Screen resources are
+  read-only, session-isolated and do not renew TTL; subscribe only to
+  `.../screen` and re-read after each coalesced notification.
+
+## Live UI access and terminal evidence
+
+UI automation in an isolated experiment is the default path. Prefer
+`debug_sandbox` with `ui_backend: "persistent"` (or `"temporary"` for the
+legacy one-shot snapshot) and `screen_wait`, `screen_diff` and `screen_assert`
+over fixed sleeps, manual pixel guesses or repeated `exec_lua` polling.
+
+Working-instance observation or input requires a separate explicit
+authorization through `debug_ui`. Ask the user for the exact target,
+permissions (`observe` and/or `input`), and a finite lifetime before calling
+`action: "request"`. The local `nvim-mcp.ui` plugin must be installed on the
+target and must show the consent prompt; never inject, fake or auto-approve it
+in the user's working instance, and never pass caller-supplied approval fields
+to bypass it. A handle is bound to the MCP session, target PID/servername,
+connection generation and expiry; reconnect, revocation or expiry invalidates
+it. Do not attempt to bypass a refused or revoked `debug_ui` authorization by
+using `exec_lua`, `nvim_input` or another arbitrary-code tool against the
+working instance. `input` permission allows arbitrary editor operations,
+including discarding unsaved buffers: warn the user and only use it when
+explicitly granted. `detach`/`revoke` releases only this server's own UI; never
+close the working process or resize/restart the user's instance.
+
+When a task needs independent terminal evidence, create a PTY or dedicated
+Kitty experiment (`ui_backend: "pty"` or `"kitty"`) rather than attaching a
+grid UI to a user terminal. Use `observe_terminal`, `capture`, `read_image`
+and `recover` independently of the run operation lock and Neovim RPC. Never
+replay input whose outcome is unknown (`status: "uncertain"`, `auto_retry:
+false`); observe the terminal first and recover only with an explicit selected
+control key. Native desktop capture must come from the verified dedicated
+window; a missing desktop, missing permission, unverifiable Wayland source or
+failed window identity check is reported as a gap, never replaced with a
+simulated image or a full-screen grab. Report missing glyph coverage instead
+of treating a valid PNG as a visual pass. Image metadata and default logs do
+not contain PNG bytes, absolute paths or screen text; read bytes explicitly
+with `read_image` only in the owning session.

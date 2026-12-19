@@ -445,34 +445,146 @@ mod tests {
             "nvim-plugin-dev",
             "nvim-performance",
         ] {
+            let mut expected_paths = vec![
+                "references/connection-operations.md",
+                "references/interaction-state.md",
+            ];
+            if matches!(name, "nvim-mcp" | "nvim-debug") {
+                expected_paths.push("references/authorized-repair.md");
+                expected_paths.push("references/async-execution.md");
+            }
+            if name == "nvim-debug" {
+                expected_paths.push("references/plugin-state.md");
+            }
             let fresh = plan(&names(&[name]), temp.path()).unwrap();
-            let reference = fresh
-                .files
+            let expected_contents: Vec<(String, String)> = expected_paths
                 .iter()
-                .find(|file| file.target.ends_with("references/interaction-state.md"))
-                .unwrap_or_else(|| panic!("{name} install lacks interaction-state.md"));
-            let expected = reference.contents;
+                .map(|relative| {
+                    let file = fresh
+                        .files
+                        .iter()
+                        .find(|file| file.target.ends_with(relative))
+                        .unwrap_or_else(|| panic!("{name} install lacks {relative}"));
+                    ((*relative).to_string(), file.contents.to_string())
+                })
+                .collect();
             let report = execute(&fresh, false);
             assert!(report.failure.is_none(), "{name}: {:?}", report.failure);
-            let target = temp
-                .path()
-                .join(name)
-                .join("references/interaction-state.md");
-            assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+            for (relative, contents) in &expected_contents {
+                let installed = temp.path().join(name).join(relative);
+                assert_eq!(fs::read_to_string(&installed).unwrap(), *contents);
+            }
             let skill_md = fs::read_to_string(temp.path().join(name).join("SKILL.md")).unwrap();
             assert!(
                 skill_md.contains("references/interaction-state.md"),
                 "{name} SKILL.md reference missing"
             );
+            assert!(
+                skill_md.contains("references/connection-operations.md"),
+                "{name} SKILL.md operations reference missing"
+            );
 
-            // Upgrade replaces an older reference only when forced.
+            // Simulate an older install: an old interaction reference and
+            // missing newly added resources. Forced upgrade updates the
+            // existing file and first-writes the new ones.
+            let target = temp
+                .path()
+                .join(name)
+                .join("references/interaction-state.md");
             fs::write(&target, "older reference").unwrap();
+            for relative in &expected_paths {
+                if *relative == "references/interaction-state.md" {
+                    continue;
+                }
+                let path = temp.path().join(name).join(relative);
+                if path.is_file() {
+                    fs::remove_file(&path).unwrap();
+                }
+            }
             let upgrade = plan(&names(&[name]), temp.path()).unwrap();
             assert_eq!(upgrade.conflicts, vec![target.clone()]);
             assert!(execute(&upgrade, false).failure.is_some());
             let forced = execute(&upgrade, true);
             assert!(forced.failure.is_none(), "{name}: {:?}", forced.failure);
-            assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+            for (relative, contents) in &expected_contents {
+                let installed = temp.path().join(name).join(relative);
+                assert_eq!(fs::read_to_string(&installed).unwrap(), *contents);
+                if relative == "references/interaction-state.md" {
+                    assert!(forced.replaced.contains(&installed));
+                } else {
+                    assert!(
+                        forced.created.contains(&installed),
+                        "{name} upgrade did not first-write {relative}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repair_async_and_plugin_state_install_matrix() {
+        let temp = TempDir::new().unwrap();
+        for name in [
+            "nvim-mcp",
+            "nvim-context",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-config-fix",
+            "nvim-lsp-debug",
+            "nvim-performance",
+            "generate-safe-nvim-lua",
+            "rewrite-unsafe-nvim-lua",
+        ] {
+            let plan = plan(&names(&[name]), temp.path()).unwrap();
+            let has = |relative: &str| {
+                plan.files
+                    .iter()
+                    .any(|file| file.target.ends_with(relative))
+            };
+            assert!(has("references/connection-operations.md"), "{name}");
+            assert_eq!(
+                has("references/authorized-repair.md"),
+                matches!(name, "nvim-mcp" | "nvim-debug" | "nvim-config-fix"),
+                "{name} authorized-repair"
+            );
+            assert_eq!(
+                has("references/async-execution.md"),
+                matches!(name, "nvim-mcp" | "nvim-debug"),
+                "{name} async-execution"
+            );
+            assert_eq!(
+                has("references/interaction-state.md"),
+                matches!(
+                    name,
+                    "nvim-mcp" | "nvim-debug" | "nvim-plugin-dev" | "nvim-performance"
+                ),
+                "{name} interaction-state"
+            );
+            assert_eq!(
+                has("references/plugin-state.md"),
+                name == "nvim-debug",
+                "{name} plugin-state"
+            );
+            let skill_md = plan
+                .files
+                .iter()
+                .find(|file| file.target.ends_with("SKILL.md"))
+                .unwrap()
+                .contents;
+            assert_eq!(
+                skill_md.contains("references/async-execution.md"),
+                matches!(name, "nvim-mcp" | "nvim-debug"),
+                "{name} async reference"
+            );
+            assert_eq!(
+                skill_md.contains("references/authorized-repair.md"),
+                matches!(name, "nvim-mcp" | "nvim-debug" | "nvim-config-fix"),
+                "{name} repair reference"
+            );
+            if name == "nvim-config-fix" {
+                assert!(!skill_md.contains("references/interaction-state.md"));
+                assert!(!skill_md.contains("references/async-execution.md"));
+            }
         }
     }
 

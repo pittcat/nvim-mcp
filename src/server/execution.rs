@@ -77,8 +77,22 @@ impl InteractionMode {
 /// Result format requested by `exec_lua`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultFormat {
+    /// Prefer native JSON; fall back to Debug text with metadata when the
+    /// RPC value cannot be represented as JSON.
+    Auto,
     Debug,
     Json,
+}
+
+impl ResultFormat {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(ResultFormat::Auto),
+            "debug" => Some(ResultFormat::Debug),
+            "json" => Some(ResultFormat::Json),
+            _ => None,
+        }
+    }
 }
 
 /// Lifecycle state exposed for one execution.
@@ -118,6 +132,8 @@ pub struct ExecutionSnapshot {
     pub editor: Option<Value>,
     pub action: Value,
     pub result: Option<Value>,
+    pub result_format: Option<String>,
+    pub fallback_reason: Option<String>,
     pub error: Option<Value>,
     pub error_type: Option<String>,
     pub terminal_at: Option<Instant>,
@@ -130,6 +146,8 @@ pub(crate) struct SnapshotInner {
     editor: Option<Value>,
     action: Value,
     result: Option<Value>,
+    result_format: Option<String>,
+    fallback_reason: Option<String>,
     error: Option<Value>,
     error_type: Option<String>,
     terminal_at: Option<Instant>,
@@ -176,6 +194,8 @@ impl ExecutionRecord {
             editor: None,
             action: default_action(),
             result: None,
+            result_format: None,
+            fallback_reason: None,
             error: None,
             error_type: None,
             terminal_at: None,
@@ -190,6 +210,8 @@ impl ExecutionRecord {
             editor: None,
             action: inner.action.clone(),
             result: None,
+            result_format: None,
+            fallback_reason: None,
             error: None,
             error_type: None,
             terminal_at: None,
@@ -256,6 +278,8 @@ impl ExecutionRecord {
             editor: inner.editor.clone(),
             action: inner.action.clone(),
             result: inner.result.clone(),
+            result_format: inner.result_format.clone(),
+            fallback_reason: inner.fallback_reason.clone(),
             error: inner.error.clone(),
             error_type: inner.error_type.clone(),
             terminal_at: inner.terminal_at,
@@ -464,6 +488,8 @@ impl ExecutionRecord {
         inner.status = ExecutionStatus::Unavailable;
         inner.editor = None;
         inner.result = None;
+        inner.result_format = None;
+        inner.fallback_reason = None;
         inner.action = json!({
             "attempted": false,
             "performed": false,
@@ -494,6 +520,12 @@ impl ExecutionRecord {
         });
         if let Some(result) = snapshot.result {
             payload["result"] = result;
+        }
+        if let Some(result_format) = snapshot.result_format {
+            payload["result_format"] = json!(result_format);
+        }
+        if let Some(fallback_reason) = snapshot.fallback_reason {
+            payload["fallback_reason"] = json!(fallback_reason);
         }
         if let Some(error) = snapshot.error {
             payload["error"] = error;
@@ -892,10 +924,12 @@ async fn run_execution(task: ExecutionTask) {
             drain_for_exec_lua_session(&debug_session, &record.connection_id, &client).await;
             match format_result(&value, format) {
                 Ok(formatted) => {
-                    if serialized_fits(&formatted, MAX_RESULT_BYTES) {
+                    if serialized_fits(&formatted.value, MAX_RESULT_BYTES) {
                         registry.complete(&record, |inner| {
                             inner.status = ExecutionStatus::Succeeded;
-                            inner.result = Some(formatted);
+                            inner.result = Some(formatted.value);
+                            inner.result_format = formatted.result_format.map(str::to_string);
+                            inner.fallback_reason = formatted.fallback_reason.map(str::to_string);
                             inner.error = None;
                             inner.error_type = None;
                         });
@@ -903,6 +937,8 @@ async fn run_execution(task: ExecutionTask) {
                         registry.complete(&record, |inner| {
                             inner.status = ExecutionStatus::Succeeded;
                             inner.result = None;
+                            inner.result_format = None;
+                            inner.fallback_reason = None;
                             inner.error = Some(json!({
                                 "error_type": "result_too_large",
                                 "message": format!("the serialized result exceeded {MAX_RESULT_BYTES} bytes and was not retained"),
@@ -1462,12 +1498,60 @@ fn serialized_fits(value: &Value, max_bytes: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Convert one original RPC value using the same formats as legacy `exec_lua`.
-pub fn format_result(value: &rmpv::Value, format: ResultFormat) -> Result<Value, String> {
+/// One formatted RPC value plus optional automatic-fallback metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormattedResult {
+    pub value: Value,
+    pub result_format: Option<&'static str>,
+    pub fallback_reason: Option<&'static str>,
+}
+
+/// Convert one original RPC value using the same formats for legacy and
+/// monitored `exec_lua`. Automatic mode keeps the original RPC value for a
+/// Debug fallback when JSON conversion fails; strict JSON returns the error.
+pub fn format_result(value: &rmpv::Value, format: ResultFormat) -> Result<FormattedResult, String> {
     match format {
-        ResultFormat::Debug => Ok(json!(format!("{:?}", value))),
+        ResultFormat::Debug => Ok(FormattedResult {
+            value: json!(format!("{:?}", value)),
+            result_format: None,
+            fallback_reason: None,
+        }),
         ResultFormat::Json => convert_nvim_value_to_json(value.clone())
+            .map(|value| FormattedResult {
+                value,
+                result_format: None,
+                fallback_reason: None,
+            })
             .map_err(|error| format!("Failed to convert Lua result to JSON: {error}")),
+        ResultFormat::Auto => match convert_nvim_value_to_json(value.clone()) {
+            Ok(value) => Ok(FormattedResult {
+                value,
+                result_format: None,
+                fallback_reason: None,
+            }),
+            Err(error) => Ok(FormattedResult {
+                value: json!(format!("{:?}", value)),
+                result_format: Some("debug"),
+                fallback_reason: Some(fallback_reason(&error)),
+            }),
+        },
+    }
+}
+
+/// Finite category for an automatic conversion fallback; never includes the
+/// original value.
+fn fallback_reason(error: &NeovimError) -> &'static str {
+    let NeovimError::Api(message) = error else {
+        return "conversion_error";
+    };
+    match message.as_str() {
+        "Binary values not supported" => "binary_value",
+        "Invalid UTF-8 string" | "Invalid UTF-8 key" => "invalid_utf8",
+        "Map keys must be strings" => "non_string_key",
+        "Invalid float value" => "non_finite_float",
+        "Integer value out of range" => "integer_out_of_range",
+        "Extension values not supported" => "extension_value",
+        _ => "conversion_error",
     }
 }
 
@@ -1672,6 +1756,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_fallback_metadata_is_cleared_and_absent_from_list_entries() {
+        let registry = ExecutionRegistry::new();
+        let record = registry
+            .reserve(
+                "conn",
+                1,
+                InteractionMode::Observe,
+                Instant::now(),
+                Duration::from_secs(60),
+            )
+            .expect("reservation");
+        registry.complete(&record, |inner| {
+            inner.status = ExecutionStatus::Succeeded;
+            inner.result = Some(json!("Binary([1])"));
+            inner.result_format = Some("debug".to_string());
+            inner.fallback_reason = Some("binary_value".to_string());
+        });
+        let payload = record.response_payload(record.snapshot());
+        assert_eq!(payload["result_format"], "debug");
+        assert_eq!(payload["fallback_reason"], "binary_value");
+        let listed = record.list_entry();
+        assert!(listed.get("result").is_none());
+        assert!(listed.get("result_format").is_none());
+        assert!(listed.get("fallback_reason").is_none());
+        record.mark_unavailable("invalidated");
+        let cleared = record.response_payload(record.snapshot());
+        assert!(cleared.get("result").is_none());
+        assert!(cleared.get("result_format").is_none());
+        assert!(cleared.get("fallback_reason").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_waiters_wake_on_revision_and_do_not_miss_updates() {
         let registry = ExecutionRegistry::new();
         let record = registry
@@ -1715,11 +1831,15 @@ mod tests {
         registry.complete(&record, |inner| {
             inner.status = ExecutionStatus::Succeeded;
             inner.result = Some(json!({"value": 7}));
+            inner.result_format = Some("debug".to_string());
+            inner.fallback_reason = Some("binary_value".to_string());
         });
         let after = record.snapshot().revision - 1;
         let immediate = wait_for_execution(&record, Some(after), Some(1_000)).await;
         assert_eq!(immediate.status, ExecutionStatus::Succeeded);
         assert_eq!(immediate.result, Some(json!({"value": 7})));
+        assert_eq!(immediate.result_format.as_deref(), Some("debug"));
+        assert_eq!(immediate.fallback_reason.as_deref(), Some("binary_value"));
 
         // Same-mode samples refresh the evidence timestamp without spurious
         // revision bumps that would wake waiters.
@@ -1788,6 +1908,8 @@ mod tests {
         registry.complete(&record, |inner| {
             inner.status = ExecutionStatus::Succeeded;
             inner.result = Some(json!("secret-result"));
+            inner.result_format = Some("debug".to_string());
+            inner.fallback_reason = Some("binary_value".to_string());
             inner.editor = Some(json!({"mode": "r"}));
         });
         registry.invalidate_connection("conn", Some(1));
@@ -1795,6 +1917,8 @@ mod tests {
         let snapshot = record.snapshot();
         assert_eq!(snapshot.status, ExecutionStatus::Unavailable);
         assert!(snapshot.result.is_none());
+        assert!(snapshot.result_format.is_none());
+        assert!(snapshot.fallback_reason.is_none());
         assert!(snapshot.editor.is_none());
         assert_eq!(
             snapshot.action["reason"],
@@ -1825,11 +1949,147 @@ mod tests {
     fn test_result_format_and_size_limit_helpers() {
         let map = rmpv::Value::Map(vec![(rmpv::Value::from("n"), rmpv::Value::from(7))]);
         let debug = format_result(&map, ResultFormat::Debug).expect("debug format");
-        assert!(debug.as_str().is_some_and(|text| text.contains("Map")));
+        assert!(
+            debug
+                .value
+                .as_str()
+                .is_some_and(|text| text.contains("Map"))
+        );
+        assert!(debug.result_format.is_none());
+        assert!(debug.fallback_reason.is_none());
         let json_value = format_result(&map, ResultFormat::Json).expect("json format");
-        assert_eq!(json_value, json!({"n": 7}));
-        assert!(serialized_fits(&json_value, MAX_RESULT_BYTES));
+        assert_eq!(json_value.value, json!({"n": 7}));
+        let auto_value = format_result(&map, ResultFormat::Auto).expect("auto format");
+        assert_eq!(auto_value.value, json!({"n": 7}));
+        assert!(auto_value.result_format.is_none());
+        assert!(auto_value.fallback_reason.is_none());
+
+        // Primitives, arrays, nested maps and nil keep JSON semantics in auto.
+        for (raw, expected) in [
+            (rmpv::Value::from("line1\nline2"), json!("line1\nline2")),
+            (rmpv::Value::from(true), json!(true)),
+            (
+                rmpv::Value::Array(vec![rmpv::Value::from(1), rmpv::Value::from("x")]),
+                json!([1, "x"]),
+            ),
+            (
+                rmpv::Value::Map(vec![(
+                    rmpv::Value::from("health"),
+                    rmpv::Value::Map(vec![(
+                        rmpv::Value::from("backend"),
+                        rmpv::Value::from("s2t"),
+                    )]),
+                )]),
+                json!({"health": {"backend": "s2t"}}),
+            ),
+            (rmpv::Value::Nil, Value::Null),
+        ] {
+            let result = format_result(&raw, ResultFormat::Auto).expect("auto value");
+            assert_eq!(result.value, expected);
+            assert!(result.result_format.is_none());
+            assert!(result.fallback_reason.is_none());
+        }
+
+        // Conversion failures: strict JSON errors; auto keeps Debug text with
+        // a finite reason and never includes the original value.
+        let binary = rmpv::Value::Binary(vec![1, 2, 3]);
+        let strict = format_result(&binary, ResultFormat::Json).expect_err("strict json");
+        assert!(strict.contains("Failed to convert Lua result to JSON"));
+        let fallback = format_result(&binary, ResultFormat::Auto).expect("auto fallback");
+        assert_eq!(fallback.result_format, Some("debug"));
+        assert_eq!(fallback.fallback_reason, Some("binary_value"));
+        assert!(
+            fallback
+                .value
+                .as_str()
+                .is_some_and(|text| text.contains("Binary"))
+        );
+        let debug_binary = format_result(&binary, ResultFormat::Debug).expect("debug");
+        assert_eq!(fallback.value, debug_binary.value);
+        assert!(debug_binary.result_format.is_none());
+
+        // Invalid UTF-8 strings and keys, non-string keys, non-finite floats
+        // and extension values each have a distinct finite category.
+        assert_eq!(
+            fallback_reason(&NeovimError::Api("Invalid UTF-8 string".to_string())),
+            "invalid_utf8"
+        );
+        assert_eq!(
+            fallback_reason(&NeovimError::Api("Invalid UTF-8 key".to_string())),
+            "invalid_utf8"
+        );
+        assert_eq!(
+            fallback_reason(&NeovimError::Api("Integer value out of range".to_string())),
+            "integer_out_of_range"
+        );
+        let non_string_key = rmpv::Value::Map(vec![(rmpv::Value::from(1), rmpv::Value::from(2))]);
+        assert_eq!(
+            format_result(&non_string_key, ResultFormat::Auto)
+                .expect("auto")
+                .fallback_reason,
+            Some("non_string_key")
+        );
+        let non_finite = rmpv::Value::F64(f64::NAN);
+        assert_eq!(
+            format_result(&non_finite, ResultFormat::Auto)
+                .expect("auto")
+                .fallback_reason,
+            Some("non_finite_float")
+        );
+        let extension = rmpv::Value::Ext(1, vec![2]);
+        assert_eq!(
+            format_result(&extension, ResultFormat::Auto)
+                .expect("auto")
+                .fallback_reason,
+            Some("extension_value")
+        );
+        assert!(format_result(&extension, ResultFormat::Json).is_err());
+
+        assert!(serialized_fits(&json_value.value, MAX_RESULT_BYTES));
         let huge = Value::String("x".repeat(MAX_RESULT_BYTES + 1));
         assert!(!serialized_fits(&huge, MAX_RESULT_BYTES));
+        let exact = Value::String("x".repeat(MAX_RESULT_BYTES - 2));
+        let exact_bytes = serde_json::to_vec(&exact).expect("serialize exact");
+        assert_eq!(exact_bytes.len(), MAX_RESULT_BYTES);
+        assert!(serialized_fits(&exact, MAX_RESULT_BYTES));
+
+        // The 1 MiB boundary applies to the Debug fallback value itself.
+        let base = rmpv::Value::Map(vec![
+            (rmpv::Value::from(1), rmpv::Value::from(2)),
+            (rmpv::Value::from("pad"), rmpv::Value::from("")),
+        ]);
+        let base_fallback = format_result(&base, ResultFormat::Auto).expect("fallback");
+        assert_eq!(base_fallback.result_format, Some("debug"));
+        assert_eq!(base_fallback.fallback_reason, Some("non_string_key"));
+        let base_len = serde_json::to_vec(&base_fallback.value)
+            .expect("serialize base fallback")
+            .len();
+        let pad = MAX_RESULT_BYTES - base_len;
+        let exact_raw = rmpv::Value::Map(vec![
+            (rmpv::Value::from(1), rmpv::Value::from(2)),
+            (rmpv::Value::from("pad"), rmpv::Value::from("x".repeat(pad))),
+        ]);
+        let exact_fallback = format_result(&exact_raw, ResultFormat::Auto).expect("fallback");
+        assert_eq!(exact_fallback.result_format, Some("debug"));
+        assert_eq!(
+            serde_json::to_vec(&exact_fallback.value).unwrap().len(),
+            MAX_RESULT_BYTES
+        );
+        assert!(serialized_fits(&exact_fallback.value, MAX_RESULT_BYTES));
+
+        let over_raw = rmpv::Value::Map(vec![
+            (rmpv::Value::from(1), rmpv::Value::from(2)),
+            (
+                rmpv::Value::from("pad"),
+                rmpv::Value::from("x".repeat(pad + 1)),
+            ),
+        ]);
+        let over_fallback = format_result(&over_raw, ResultFormat::Auto).expect("fallback");
+        assert_eq!(over_fallback.result_format, Some("debug"));
+        assert_eq!(
+            serde_json::to_vec(&over_fallback.value).unwrap().len(),
+            MAX_RESULT_BYTES + 1
+        );
+        assert!(!serialized_fits(&over_fallback.value, MAX_RESULT_BYTES));
     }
 }

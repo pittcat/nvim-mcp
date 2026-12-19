@@ -9,12 +9,22 @@ This skill follows the F1 flow: read-only diagnosis on the working instance →
 sandbox reproduction with the host data directory → verify a candidate fix on
 a copy → output a diff suggestion.
 
-Read `references/connection-safety.md` first. The default is read-only. When
-runtime variable snapshots or call tracing are involved, also read
-`references/lua-runtime-debug.md`.
+Read `references/connection-safety.md` first. The default is read-only. For
+remote hosts or connection operations read `references/connection-operations.md`.
+When runtime variable snapshots or call tracing are involved, also read
+`references/lua-runtime-debug.md`. This skill verifies fixes only on a copy or
+in a sandbox and delivers a diff; read `references/authorized-repair.md` for
+the handoff boundary, three-layer reporting and failure restoration rules.
+Real configuration, runtime reload, build or install actions belong to an
+explicitly authorized host task.
 
 ## Rules
 
+- **Diagnose and verify on a copy only**: do not write the user's real
+  configuration, switch the live instance or install anything. Follow
+  `references/authorized-repair.md` when handing a verified diff to the host
+  task and report persistent config, target effective value and original
+  function result separately.
 - **不写入用户真实配置**: this skill never writes the user's real config or
   `$HOME/.local/share/nvim`. All edits happen on a copy or inside the sandbox
   private directory.

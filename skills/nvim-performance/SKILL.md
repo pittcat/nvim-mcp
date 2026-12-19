@@ -9,8 +9,10 @@ This skill measures an isolated copy and reports what the sample supports. It
 never instruments the working instance.
 
 Read `references/connection-safety.md` first, especially the trusted
-configuration rule. For runtime hook ownership, JIT flush cost and snapshot
-latency boundaries read `references/lua-runtime-debug.md`.
+configuration rule. For remote hosts or connection operations read
+`references/connection-operations.md` before acting. For runtime hook
+ownership, JIT flush cost and snapshot latency boundaries read
+`references/lua-runtime-debug.md`.
 
 ## Measure
 

@@ -14,7 +14,8 @@ and running `plugin/` scripts are allowed after the plan is reviewed and
 `confirm_trusted: true` and the plan's `trust_digest` are passed. The sandbox is not a
 permission boundary (it runs with the user's permissions); do not treat a
 sandboxed script as safe to send to the working instance. See
-`references/connection-safety.md`.
+`references/connection-safety.md`; for remote hosts or connection operations
+see `references/connection-operations.md`.
 
 # Offline use
 

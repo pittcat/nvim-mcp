@@ -71,6 +71,10 @@ fn every_source_skill_has_matching_frontmatter() {
             contents.contains("references/connection-safety.md"),
             "{name} must reference the shared safety file"
         );
+        assert!(
+            contents.contains("references/connection-operations.md"),
+            "{name} must reference the shared connection operations file"
+        );
     }
 }
 
@@ -119,27 +123,27 @@ fn standalone_skill_references_resolve_within_the_installed_skill() {
                 let reference = &after[..end];
                 let relative = reference.trim_end_matches(['.', ':', '`']);
                 if relative.ends_with(".md") {
-                    let exists = if relative == "references/connection-safety.md" {
-                        source_root()
-                            .join("shared")
-                            .join("connection-safety.md")
-                            .is_file()
-                    } else if relative == "references/ui-automation.md" {
-                        source_root()
-                            .join("shared")
-                            .join("ui-automation.md")
-                            .is_file()
-                    } else if relative == "references/live-debug.md" {
-                        source_root().join("shared").join("live-debug.md").is_file()
-                    } else if relative == "references/lua-runtime-debug.md" {
-                        source_root()
-                            .join("shared")
-                            .join("lua-runtime-debug.md")
-                            .is_file()
-                    } else {
-                        skill_dir.join(relative).is_file()
-                    };
-                    assert!(exists, "{name} references missing local file {relative}");
+                    let shared = relative
+                        .strip_prefix("references/")
+                        .filter(|name| {
+                            matches!(
+                                *name,
+                                "connection-safety.md"
+                                    | "connection-operations.md"
+                                    | "ui-automation.md"
+                                    | "live-debug.md"
+                                    | "lua-runtime-debug.md"
+                                    | "interaction-state.md"
+                                    | "authorized-repair.md"
+                                    | "async-execution.md"
+                            )
+                        })
+                        .map(|name| source_root().join("shared").join(name))
+                        .unwrap_or_else(|| skill_dir.join(relative));
+                    assert!(
+                        shared.is_file(),
+                        "{name} references missing local file {relative}"
+                    );
                 }
                 rest = &after[end.max(1)..];
             }
@@ -299,13 +303,58 @@ fn shared_safety_defines_old_server_fallbacks() {
         "do not write Lua",
         "resident listener",
         "never edits client\n  configuration",
-        "Live capture consent",
         "debug_session",
         "fabricate an event sequence",
+    ] {
+        assert!(contents.contains(needle), "shared safety lacks: {needle}");
+    }
+    let operations = fs::read_to_string(
+        source_root()
+            .join("shared")
+            .join("connection-operations.md"),
+    )
+    .unwrap();
+    for needle in [
+        "Live capture consent",
+        "debug_session",
+        "NvimMcpDebugRevoke",
         "Remote hosts over SSH",
         "StrictHostKeyChecking=yes",
         "remote host",
+        "Quickfix and review lists",
+        "Review marks",
+        "debug_trace",
+        "debug_snapshot",
     ] {
-        assert!(contents.contains(needle), "shared safety lacks: {needle}");
+        assert!(
+            operations.contains(needle),
+            "shared connection operations lacks: {needle}"
+        );
+    }
+    let repair =
+        fs::read_to_string(source_root().join("shared").join("authorized-repair.md")).unwrap();
+    for needle in [
+        "nvim-config-fix",
+        "Persistent configuration",
+        "Effective value in the target instance",
+        "Original function result",
+        "never automatically resend",
+    ] {
+        assert!(repair.contains(needle), "authorized-repair lacks: {needle}");
+    }
+    let async_guide =
+        fs::read_to_string(source_root().join("shared").join("async-execution.md")).unwrap();
+    for needle in [
+        "interaction-state.md",
+        "vim.wait",
+        "execution_status",
+        "result_unknown",
+        "never resend",
+        "callback",
+    ] {
+        assert!(
+            async_guide.contains(needle),
+            "async-execution lacks: {needle}"
+        );
     }
 }

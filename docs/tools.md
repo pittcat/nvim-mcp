@@ -289,27 +289,39 @@ older batches are evicted to release their indices.
 
 - **`exec_lua`**: Execute Lua code in Neovim
   - Parameters: `connection_id` (string), `code` (string) - Lua code to execute
-  - Optional: `format` (`debug` or `json`; default `debug`),
+  - Optional: `format` (`auto`, `debug` or `json`; default `auto`),
     `timeout_ms` (give up waiting after this many milliseconds),
     `interaction` (`observe` or `auto_dismiss`) - monitored execution mode;
     omit for the legacy path
-  - Returns: `result`. `debug` keeps the existing text rendering of the RPC
-    value; `json` returns the value as JSON and reports a conversion error
-    for keys or binary values that JSON cannot represent
+  - Returns: `result`. Omitted format and `auto` return native JSON for
+    strings, numbers, booleans, arrays, nested objects and nil; when the RPC
+    value cannot be represented (for example binary values, invalid UTF-8,
+    non-string keys, non-finite floats or extension values), `auto` keeps the
+    Debug text and adds sibling `result_format: "debug"` and a finite
+    `fallback_reason` category without the original value. `debug` always
+    returns the Debug rendering; `json` is strict and reports a conversion
+    error for unrepresentable values. Unknown formats return `invalid_params`
+    before executing Lua, listing all three allowed values
   - Errors: a timeout only means the caller stopped waiting; the code may
     still be running and is never retried automatically. The error payload
     carries `error_type` (`timeout`, `connection_lost`, `conversion_error`
-    or `api_error`)
+    or `api_error`). Lua errors and timeouts never trigger format fallback
   - Monitored mode requires a finite `timeout_ms` between 1 and 600000. It
     preflights the editor baseline, refuses to send when an interactive prompt
     already exists or the baseline is unavailable (`status: "not_started"`),
     sends the Lua once, and returns `execution_id`, `revision`, `status`,
-    `elapsed_ms`, `editor`, `action` and available `result` or `error`. The
-    first return has a 2 second budget; the original call stays owned until
-    its own deadline and is never resubmitted. `auto_dismiss` additionally
-    requires local grants and target-side guarded consumption; otherwise it
-    observes and reports `manual_required`. Legacy clients that omit
-    `interaction` keep the old behavior and result format
+    `elapsed_ms`, `editor`, `action` and available `result` or `error`. Both
+    legacy and monitored execution use the same result conversion rules; in
+    monitored mode a `succeeded` auto fallback carries `result_format` and
+    `fallback_reason` at the same revision as `result`. Results over 1 MiB are
+    not retained, including fallback metadata, and report `result_too_large`
+    with the known `succeeded` status. The first return has a 2 second budget;
+    the original call stays owned until its own deadline and is never
+    resubmitted. `auto_dismiss` additionally requires local grants and
+    target-side guarded consumption; otherwise it observes and reports
+    `manual_required`. Omitting `interaction` keeps the legacy execution path;
+    omitting `format` selects `auto`. `interaction` belongs to `exec_lua`,
+    while `after_revision` and `wait_ms` belong to `execution_status`
 
 - **`execution_status`**: Read or wait for a monitored execution
   - Parameters: `connection_id` (string), optional `execution_id` (string),
@@ -321,9 +333,11 @@ older batches are evicted to release their indices.
     extends it
   - Omitting `execution_id` lists active and recent execution identifiers,
     elapsed and remaining time and status for the same connection and
-    generation in this MCP session
+    generation in this MCP session. List entries never include results,
+    `result_format` or `fallback_reason`
   - Unknown, expired, invalidated or cross-session identifiers return
-    `execution_unavailable`; no result is leaked and no Lua is replayed
+    `execution_unavailable`; no result is leaked and no Lua is replayed.
+    Invalidation clears retained results and fallback metadata together
 
 ## Diagnostics
 

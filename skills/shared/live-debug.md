@@ -2,10 +2,12 @@
 
 Use `debug_session` for a fault that already happened or flashes past before
 static probes, `debug_trace` or `debug_snapshot` can answer. It records a
-bounded copy of filtered events, redacted error metadata, approved normal-mode shortcut
-actions and, when explicitly granted, UI frames from one working Neovim
-instance. It does not pause the editor, replace a sandbox, execute arbitrary
-code or add a callback attribution mechanism.
+bounded copy of filtered events, redacted error metadata, approved normal-mode
+shortcut actions and, when explicitly granted, UI frames from one working
+Neovim instance. It does not pause the editor, replace a sandbox, execute
+arbitrary code or add a callback attribution mechanism. Follow
+`references/connection-safety.md` and the live capture consent rules in
+`references/connection-operations.md` before starting.
 
 ## Before starting
 

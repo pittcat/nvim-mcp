@@ -9,8 +9,10 @@ This skill answers one question: what does the LSP layer of the current buffer
 actually look like, and which of its parts explains the failure? It never
 starts a client and never formats a file.
 
-Read `references/connection-safety.md` first. For runtime variable snapshots
-or call tracing see `references/lua-runtime-debug.md`.
+Read `references/connection-safety.md` first. For remote hosts or connection
+operations read `references/connection-operations.md` before acting. For
+runtime variable snapshots or call tracing see
+`references/lua-runtime-debug.md`.
 
 ## Workflow
 

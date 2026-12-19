@@ -47,6 +47,27 @@ All notable changes to this project will be documented in this file.
 
 ### New Features
 
+- **Default `exec_lua` result format is now `auto`**: Omitted `format` and
+  explicit `auto` return native JSON for strings, numbers, booleans, arrays,
+  nested objects and nil. When a value cannot be converted (binary values,
+  invalid UTF-8, non-string keys, non-finite floats or extension values), the
+  response keeps the Debug text and adds sibling `result_format: "debug"` and a
+  finite `fallback_reason`. Explicit `debug` keeps the previous text output;
+  explicit `json` stays strict with `conversion_error`. Unknown formats fail
+  before Lua runs. Legacy and monitored executions share the conversion rules,
+  and monitored fallback metadata is returned at the same revision as the
+  result, excluded from list entries and cleared on invalidation.
+  - **Migration:** callers that parse Debug text should pass
+    `format: "debug"`; callers that require strict JSON or `conversion_error`
+    should pass `format: "json"`. Built-in queries for older servers should
+    keep an explicit `debug` or `json`. `format: "auto"` is independent of
+    `interaction: "auto_dismiss"`.
+- **Plugin diagnostics and repair workflows**: `nvim-debug` now loads a
+  short base guide with symptom-scoped references for plugin effective state,
+  connection operations, transient capture, prompts, UI evidence and scoped
+  runtime tracing. Authorized repair handoff and asynchronous plugin
+  completion guides are distributed with `nvim-debug`, `nvim-config-fix` and
+  `nvim-mcp` so diagnosis stays read-only and repairs require explicit scope.
 - **Configuration and Plugin Diagnostics**: Added `debug_*` tools for finding
   out which configuration is in effect and why a plugin misbehaves: read-only
   probes (environment, messages, keymaps, options, autocommands, commands,
@@ -55,8 +76,8 @@ All notable changes to this project will be documented in this file.
   experiment instances for replay, health checks, profiling and plugin
   bisection. Every answer labels its evidence as observed, inferred or
   unknown and is bounded in size.
-- **`exec_lua` Options**: Added an optional `format` (`debug` or `json`) and
-  `timeout_ms`. The default result format is unchanged.
+- **`exec_lua` Options**: Added an optional `format` (`auto`, `debug` or
+  `json`) and `timeout_ms`. The default result format is `auto`.
 
 ## v0.7.2 - 2025-12-03
 

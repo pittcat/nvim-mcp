@@ -47,6 +47,11 @@ expanded. The probe does not switch the current window.
 `loaded` requires the manager's loaded record. A same-named module cache is
 `module_cached`, not `loaded`. A missing directory is `not_installed`.
 
+When a plugin command exists but fails inside the plugin (for example a
+backend or dependency requirement), do not guess the runtime value from these
+static probes: after source review read `plugin-state.md` for the safe
+explicit-JSON field query and effective-state report.
+
 ## Syntax, Tree-sitter and highlights
 
 | Observation | Probe | Parameters to check |

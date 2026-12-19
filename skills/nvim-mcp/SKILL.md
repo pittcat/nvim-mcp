@@ -10,7 +10,11 @@ the user meant. It does not read or change buffer content beyond the
 identification fields returned by `debug_get_environment`.
 
 Read `references/connection-safety.md` first. It defines instance
-identification, the resource fallback and the read-only default.
+identification, the resource fallback and the read-only default. For remote
+hosts, Quickfix/review lists, review marks, temporary observation or live
+capture consent, read `references/connection-operations.md` before acting.
+For authorized repair handoff and asynchronous plugin completion read
+`references/authorized-repair.md` and `references/async-execution.md`.
 
 ## Workflow
 
@@ -106,14 +110,23 @@ Read `references/interaction-state.md` before running Lua that may wait on
 input. Preflight the pinned generation with `get_editor_state`; when a plugin
 call may pause, use monitored `exec_lua` with `interaction: "observe"` and a
 finite `timeout_ms`. The response carries `execution_id`, `revision` and
-`status`. Continue the same call with `execution_status` using
-`after_revision` and bounded `wait_ms` instead of resubmitting Lua. Treat a
-`result_unknown` outcome as unknown side effects and re-read state before any
-further write. When the server schema lacks these tools or fields, report the
-missing capability and avoid prompt-causing calls. Automatic dismissal needs
-the layered local grants in the reference; never request it implicitly, and
-never reuse an execution or connection identifier after session close,
-disconnect or generation replacement.
+`status`; `interaction` belongs to `exec_lua`, while `after_revision` and
+`wait_ms` belong to `execution_status`. Omitted or explicit `auto` format
+returns native JSON and falls back to Debug text with `result_format` and
+`fallback_reason` only when conversion fails; pass explicit `json` when a
+strict conversion error is required. Continue the same call with
+`execution_status` using `after_revision` and bounded `wait_ms` instead of
+resubmitting Lua. Treat a `result_unknown` outcome as unknown side effects and
+re-read state before any further write. A plugin callback or background task
+is separate evidence from a Lua return: follow `references/async-execution.md`
+and never announce completion from an early return or resend a write whose
+outcome is unknown. When the server schema lacks these tools or fields, report
+the missing capability and avoid prompt-causing calls. Automatic dismissal
+needs the layered local grants in the reference; never request it implicitly,
+and never reuse an execution or connection identifier after session close,
+disconnect or generation replacement. Real repairs after diagnosis need the
+explicit authorization and handoff contract in
+`references/authorized-repair.md`.
 
 ## Resources and subscriptions
 

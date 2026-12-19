@@ -15,7 +15,8 @@ operations once the plan has been reviewed and `debug_sandbox` was called
 with `confirm_trusted: true` and the matching `trust_digest`. The sandbox is not a
 permission boundary (it runs with the user's permissions), so confirm trust
 before running it, and never copy sandbox-only code into an `exec_lua` call
-on the working instance. See `references/connection-safety.md`.
+on the working instance. See `references/connection-safety.md`; for remote
+hosts or connection operations see `references/connection-operations.md`.
 
 # Offline use
 

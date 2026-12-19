@@ -62,7 +62,7 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 
 ### Success Criteria
 
-以当前工作树的 292 行主文档与 266 行共享安全文档为基线。主文档目标 80–120 行，记录同一静态案例实际必读文件的 UTF-8 字节数，合计须低于改前同一路径。任何授权规则遗漏均阻止交付，不能靠缩行满足目标。
+以 `f6eb4eb` 为基线。`nvim-debug` 主文档 308 行，与 266 行共享安全文档及症状表合计 36,423 字节。主文档目标 80–120 行。用同一静态案例统计改后所有必读文件的 UTF-8 字节数，包含新增的插件状态指引，每个文件只计一次，总量须低于 36,423 字节。任何授权规则遗漏均阻止交付，不能靠缩行满足目标。
 
 ### Scope Boundaries
 
@@ -75,19 +75,28 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 
 ## Planning Contract
 
+### Repository Baseline
+
+以 `f6eb4eb` 的代码和随包文档为准。以下能力已实现，本计划只扩展结果格式与插件排查流程。
+
+- `54d2168`、`91b2f8d` 已提供 `get_editor_state`、原调用跟踪及 `execution_status` 等待。编辑器采样不能证明业务完成。
+- `a411525`、`623373a` 已提供真实 UI 夹具和受控提示恢复。保留现有授权和动作证据，不变更实验步骤的返回格式。
+- `f316e70` 已分发 `skills/shared/interaction-state.md`，覆盖 `nvim-mcp`、`nvim-debug`、`nvim-plugin-dev`、`nvim-performance`。它负责同步命令捕获、提示预检、等待、失联与授权。U5 只补插件侧完成信号及修复交接。
+- `src/server/tools.rs` 仍将省略的格式解析为 `debug`，普通路径仍自行转换。U3、U4 的接口改动尚需实施。
+
 ### Key Technical Decisions
 
 - KTD1. **按触发条件分发资料**。沿用 `src/skills/catalog.rs` 的嵌入与展开机制。共享安全入口保留实例、权限、数据最小化、超时和禁止绕过拒绝等通用规则。专项说明只链接该 Skill 实际分发的文件。
 - KTD2. **先读源码再选探针**。落实 R2, R6, R7。优先查看已加载模块，检查 getter 及其调用链。S2T 的 `get()` 会调用 `load_if_needed()`，模块已加载不足以证明 getter 安全。不能证明时只报告静态推断。(session-settled: user-approved — chosen over a generic plugin getter tool: plugins differ in initialization behavior)
 - KTD3. **共享一次转换**。落实 R4, R5。沿用 `src/server/execution.rs` 的 `ResultFormat` 和 `format_result`，让普通路径也调用它。转换器保留原 RPC 值供回退，回退只处理转换失败。(session-settled: user-approved — chosen over independent serializers: keep immediate and monitored results consistent)
-- KTD4. **结果与说明一起保存**。仅自动回退时在 `result` 同级增加 `result_format` 值 `debug` 和 `fallback_reason`，原因使用有限类别，不包含原值。通过现有执行记录、快照和响应输出，沿用大小限制及清理逻辑。列表不带结果或回退细节。
-- KTD5. **以插件完成信号为准**。同步输出可用 `nvim_exec2` 捕获。异步示例以插件回调配合有界 `vim.wait`，内层等待短于外层执行期限。需要持续跟踪时用 `interaction: observe` 和原 `execution_id`。Lua 提前返回后只能用插件提供的状态确认后台工作。
+- KTD4. **结果与说明一起保存**。仅自动回退时在 `result` 同级增加 `result_format` 值 `debug` 和 `fallback_reason`，原因使用有限类别，不包含原值。受监控路径把结果与说明作为一个整体写入 `SnapshotInner`，经 `ExecutionSnapshot` 和 `response_payload` 同一 revision 返回。沿用 `MAX_RESULT_BYTES` 对序列化结果值的 1 MiB 上限，超限仍为 `succeeded` 加 `result_too_large`，不保留结果与说明。记录失效时一并清除，`list_entry` 不带结果或回退细节。普通路径不引入记录或新上限。
+- KTD5. **以插件完成信号为准**。同步输出可用 `nvim_exec2` 捕获。异步示例以插件回调配合有界 `vim.wait`，内层等待短于外层执行期限。受监控调用按 `skills/shared/interaction-state.md` 先观察，再用原 `execution_id` 续等。单次等待结束不改变执行期限。Lua 提前返回后只能用插件提供的状态确认后台工作。
 
 ### High-Level Technical Design
 
 **组件关系**　Skill 源文件 → 内嵌目录 → CLI 隔离安装 → 宿主按症状加载 → 已绑定的 MCP 工具。
 
-**请求顺序**　校验格式及交互参数 → 选择普通或受监控路径 → 通过现有前置检查 → 发送一次 Lua → 转换返回值。
+**请求顺序**　先解析 `format`。省略 `interaction` 时沿用普通 RPC。受监控路径校验有限超时 → 绑定连接代际并预留记录 → 检查基线 → 交给原执行任务发送一次。格式选择不改变交互模式或授予输入权限。
 
 **结果流向**　普通调用直接包装结果。受监控调用经大小检查 → 执行记录 → 同一代连接的快照 → 首次响应或后续状态查询。
 
@@ -101,7 +110,7 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 | debug | 任意已取得的 RPC 值 | 原 Debug 字符串 | 无 |
 | 未知格式 | 尚未执行 | invalid_params | 列出三种允许值 |
 
-**生命周期**　待执行 → 执行中 → Lua 终态。插件状态独立从未启动到处理中，再到成功、失败或未知。执行超时不能证明插件已停止。
+**生命周期**　预检拒绝会返回 `not_started`，不发送 Lua。已发送的任务可处于 `running` 或 `waiting_for_input`，缺少自动恢复授权时仍可能等待人工处理。区分 `succeeded`、`lua_error`、`conversion_failed` 和 `result_unknown`。插件状态独立判断，执行超时不能证明插件已停止。
 
 **修复分支**　未授权则停在诊断或 diff。已授权则核对实例与变更前状态，执行获准动作后逐项验证。明确失败时仅恢复本次可逆且未被他人修改的内容。结果未知时先核实副作用。
 
@@ -109,7 +118,7 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 
 当前 `Cargo.toml` 为 0.7.2。建议在下一次明确标记不兼容变更的次版本发布时切换默认值，合并前同步迁移说明。依赖字符串的调用者应在升级前显式传 `debug`，需要稳定 JSON 类型的调用者传 `json`。旧服务不认识 `auto`，内置查询示例继续显式使用 `json`。
 
-`docs/tools.md` 对省略 `interaction` 的旧格式承诺须改为仅保证执行方式不变。与 `docs/plans/2026-12-19-1042-feat-neovim-prompt-recovery-plan.md` 涉及同一执行模块，实施前核对最新工作树，保留提示恢复、授权、终态与连接代际隔离行为。
+同步修订 `docs/tools.md`、`docs/usage.md` 与 `skills/shared/interaction-state.md` 中的旧路径说明。省略 `interaction` 只决定执行方式，省略 `format` 才决定默认格式。保持旧服务可用的示例，明确自动转换模式 `auto` 与提示恢复请求 `auto_dismiss` 相互独立。
 
 ---
 
@@ -119,10 +128,10 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 
 - **Goal** 第一轮先让常见排查避开高级协议全文。
 - **Requirements** R1, R3。**Dependencies** 无。
-- **Files** `skills/nvim-debug/SKILL.md`、`skills/nvim-debug/references/symptoms.md`、`skills/shared/connection-safety.md`、`skills/shared/live-debug.md`、`skills/shared/lua-runtime-debug.md`、`skills/shared/ui-automation.md`、`src/skills/catalog.rs`、`tests/skills_catalog.rs`、`tests/skills_install.rs`、`tests/live_debug_eval.py`。
-- **Approach** 按 KTD1 建立旧规则到触发入口的对照。把 SSH、Quickfix 与标记等缺少独立落点的规则移入新增 `skills/shared/connection-operations.md`，随基础文件分发。逐一复核全部九个 Skill 的入口及测试中依赖正文位置的断言。
+- **Files** `skills/nvim-debug/SKILL.md`、`skills/nvim-debug/references/symptoms.md`、`skills/shared/connection-safety.md`、`skills/shared/live-debug.md`、`skills/shared/lua-runtime-debug.md`、`skills/shared/ui-automation.md`、`skills/shared/interaction-state.md`、新增 `skills/shared/connection-operations.md`、`src/skills/catalog.rs`、`src/skills/install.rs`、`tests/skills_catalog.rs`、`tests/skills_install.rs`、`tests/live_debug_eval.py`。
+- **Approach** 按 KTD1 建立旧规则到触发入口的对照。把 SSH、Quickfix 与标记等缺少独立落点的规则移入新增 `skills/shared/connection-operations.md`，随基础文件分发。保留四个角色入口对 `references/interaction-state.md` 的直接链接。修正 `tests/skills_catalog.rs` 对该共享文件的路径解析，并在 `tests/skills_install.rs` 的 `expected_installed` 补上四个角色的预期，避免现有模块内测试和外部 CLI 测试使用不同清单。
 - **Test scenarios** 目录测试验证可达性，实际加载量由安装后的演练验证。
-  1. 静态报错无需读取录制、UI、断点或远程正文。
+  1. 普通静态报错不加载提示恢复、录制、UI、断点或远程正文。出现等待提示或需受监控执行时转到交互指引。
   2. 切到远程、临时观察、列表写入或现场捕获时，能在操作前读到原限制与拒绝分支。
   3. 单独安装任一 Skill 后递归检查引用，删除一个必需资源的负例必须被检测到。
 - **Verification** 提交前后必读体积对比及规则迁移对照，保留原安全断言的含义。
@@ -144,24 +153,26 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 - **Goal** 第二轮先统一转换并开放显式 auto，暂保留旧默认以隔离行为变化。
 - **Requirements** R4, R5。**Dependencies** U2 的显式格式示例。
 - **Files** `src/server/tools.rs`、`src/server/execution.rs`、`src/server/lua_tools.rs`、`src/server/integration_tests.rs`、`docs/tools.md`。
-- **Approach** 先固定现有显式格式和错误映射，再落实 KTD3、KTD4。以现有 monitored 与 legacy 对照测试为基准，保留不同外层错误形式。
+- **Approach** 先固定现有显式格式和错误映射，再落实 KTD3、KTD4。扩展 `test_u3_monitored_results_match_legacy_and_errors_are_distinct`。普通路径保留 MCP 转换错误，受监控严格 JSON 保留 `conversion_failed` 和 `error_type: conversion_error`。自动回退仍发布成功终态。
 - **Test scenarios** Rust 单测构造 RPC 边界值，真实 Neovim 集成验证跨调用可见性。
   1. Covers AE2. 字符串、多行文本、布尔、数组、嵌套对象和 nil 在两条路径等价，null 与结果缺失可区分。
   2. 二进制、非法 UTF-8、非字符串键、非有限浮点和扩展值分别检查严格错误、自动回退与显式 Debug。
-  3. 延迟完成后多次查询得到同一结果和回退说明。跨代、清理后及列表查询均不泄露内容。
-  4. 超限结果保持原 `result_too_large` 行为。未知格式在发送前拒绝，Lua 错误和超时不触发格式回退。
+  3. 原调用超过首次 2 秒返回预算后，多个订阅者用 `after_revision` 续等，取消其中一个不影响其余订阅者获得相同终态与回退说明。列表、跨会话、跨代及失效后均不泄露内容。
+  4. 受监控结果恰好 1 MiB 时保留，超出一个字节按 KTD4 处理，含 Debug 回退值。未知格式在发送前拒绝，Lua 错误和超时不触发格式回退。
 - **Verification** 用计数器证明转换错误、回退和状态查询均不重新执行 Lua。无法经 Neovim 构造的值通过 Rust 执行记录测试覆盖。
 
 ### U4. Switch the default and migrate consumers
 
 - **Goal** 第二轮完成 R4 的默认切换。
 - **Requirements** R3–R5。**Dependencies** U3。
-- **Files** `src/server/tools.rs`、`src/server/integration_tests.rs`、`tests/debug_capture.rs`、`docs/tools.md`、`CHANGELOG.md`、`skills/nvim-mcp/SKILL.md`、`skills/nvim-debug/references/plugin-state.md`、`tests/skills_catalog.rs`。
-- **Approach** 同步参数说明、工具发现描述、默认解析和迁移示例。搜索仓库内省略格式的调用及解析 Debug 文本的辅助函数，按消费意图迁移，保留专门验证省略格式的用例。
+- **Files** `src/server/tools.rs`、`src/server/integration_tests.rs`、`tests/debug_capture.rs`、`src/server/debug/experiment_tests.rs`、`src/testdata/debug/prompt_fixture.lua`（复用）、`docs/tools.md`、`docs/usage.md`、`skills/shared/interaction-state.md`、`CHANGELOG.md`、`skills/nvim-mcp/SKILL.md`、`skills/nvim-debug/references/plugin-state.md`、`tests/skills_catalog.rs`。
+- **Approach** 同步参数说明、工具发现描述、默认解析和迁移示例。修正共享指引中的字段归属，`interaction` 属于 `exec_lua`，`after_revision` 和 `wait_ms` 属于 `execution_status`。扩展 `test_interaction_state_examples_match_tool_schemas` 和 `test_u5_documented_monitored_examples_work_through_mcp`，核对实际文档示例与 MCP 请求字段。搜索仓库内省略格式的调用及解析 Debug 文本的辅助函数，按消费意图迁移，保留专门验证省略格式的用例。
 - **Test scenarios** schema 测试检查发现体验，集成测试检查实际返回。
   1. 省略格式与显式 auto 在普通、observe 和已有授权的 auto_dismiss 路径一致。
   2. 旧客户端显式 debug 仍可读原文本，严格 JSON 仍能识别转换错误。
-  3. 原有提示阻塞、授权拒绝和未启动场景不因新默认值而发送代码。
+  3. 预先存在提示或基线不可用时分别断言 `existing_prompt` 和 `baseline_unavailable`，均为 `not_started` 且发送次数为零。
+  4. 基线正常但缺少自动恢复授权时，Lua 可执行一次，提示出现后不自动按键。验证 `action.performed` 为假，人工处理后取回原结果。
+  5. 在隔离 UI 中复用原有受控按键测试，确认授权成立时只处理一次目标提示，后续选择框不被回答。实验步骤沿用原返回结构。
 - **Verification** 发布说明列出受影响调用、前后示例与显式兼容参数。若切换必须撤回，仅恢复旧默认及相应文档，保留显式 auto。
 
 ### U5. Guide authorized repair and asynchronous verification
@@ -169,20 +180,21 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 - **Goal** 第三轮提供从只读结论到获准操作的交接指引。
 - **Requirements** R2, R3, R6–R8。**Dependencies** U2, U4。
 - **Files** `skills/nvim-debug/SKILL.md`、`skills/nvim-config-fix/SKILL.md`、`skills/nvim-mcp/SKILL.md`、新增 `skills/shared/authorized-repair.md` 与 `skills/shared/async-execution.md`、`src/skills/catalog.rs`、`docs/tools.md`、`tests/skills_catalog.rs`、`tests/plugin_diagnostics_eval.py`。
-- **Approach** 三个入口分别说明诊断、沙箱建议与宿主交接。按 KTD5 给出同步、回调与受监控调用示例。明确配置编辑、热切换、构建与安装各自的授权范围，复用明确授权。记录变更前状态并在每次写入前核对目标。
+- **Approach** 三个入口均分发 `authorized-repair.md`，只描述向宿主交接的范围和证据。`async-execution.md` 仅随 `nvim-debug`、`nvim-mcp` 分发，由这两个入口直接引用，依照 KTD5 补插件回调与后台状态示例，并链接同目录的 `interaction-state.md`。`nvim-config-fix` 不引用未安装的执行资料。明确配置编辑、热切换、构建与安装各自的授权范围，复用明确授权。记录变更前状态并在每次写入前核对目标。
 - **Test scenarios** 安装版演练检查动作顺序及副作用，不能凭文档关键词判定通过。
   1. Covers AE3. 拒绝、部分授权、完整授权分别验证零写入、仅配置变化、三层验证通过。
   2. Covers AE4. 模拟回调迟到、未到和外层期限先到，均保留未知状态直至有独立证据。
   3. 回调明确失败时恢复可逆改动。模拟并发修改或已产生外部副作用时保留他人变更并报告残留。
   4. Lua 成功返回但后台仍运行时禁止宣称完成，现场授权拒绝不得通过 Lua 绕过。
+  5. 首次响应中断时仅在同会话、同代际用 `execution_status` 的 `list` 找回唯一匹配。多个候选或 `execution_unavailable` 时报告未知，先查业务状态，不重发。
 - **Verification** 报告中区分磁盘值、当前值、重启后是否实测及插件功能，含未验证项和下一步只读检查。
 
 ### U6. Verify installed and upgraded workflows
 
 - **Goal** 第三轮在源码树外复验三轮交付。
 - **Requirements** R1–R8。**Dependencies** U1–U5。
-- **Files** `tests/skills_cli.rs`、`tests/skills_install.rs`、`tests/skills_catalog.rs`、`tests/plugin_diagnostics_eval.py`、新增 `docs/reports/plugin-diagnostics-acceptance.md`。
-- **Approach** 沿用隔离 HOME 与临时目录，使用改前版本的安装产物验证升级。对每轮新增资源同步更新源文件映射、共享内容一致性和单独安装预期。
+- **Files** `src/skills/catalog.rs`、`src/skills/install.rs`、`tests/skills_cli.rs`、`tests/skills_install.rs`、`tests/skills_catalog.rs`、`tests/plugin_diagnostics_eval.py`、新增 `docs/reports/plugin-diagnostics-acceptance.md`。
+- **Approach** 扩展 `role_skills_install_and_upgrade_interaction_reference` 和现有目录一致性测试。沿用隔离 HOME 与临时目录，从 `f6eb4eb` 安装产物验证升级，覆盖已有交互资料被更新和新增文件首次落盘。对每轮新增资源同步更新源文件映射、共享内容一致性和单独安装预期。
 - **Test scenarios** CLI 测试验证分发，Agent 演练验证实际选择和报告质量。
   1. 新装全套和逐个安装后，所有引用可解析，未选择的 Skill 不出现。
   2. 旧版冲突时默认不部分写入，预览不改文件。在隔离副本强制更新后保留非托管文件，再次安装无差异。
@@ -198,6 +210,8 @@ S2T.nvim 的 `backend_not_go` 指向插件自己的后端要求。内置 option 
 | 检查 | 适用 | 通过条件 |
 | --- | --- | --- |
 | `nix develop .` 中的 `cargo build` | 每轮 | 可用当前二进制执行 CLI 安装 |
+| `cargo test --bin nvim-mcp skills::` | U1、U2、U4–U6 | 内嵌清单、四角色共享内容与升级冲突测试通过 |
+| `cargo test --lib test_interaction_state_examples_match_tool_schemas` | U4、U5 | 指引参数与实际工具 schema 一致 |
 | `cargo test --test skills_catalog --test skills_cli --test skills_install` | U1、U2、U4–U6 | 分发、冲突及升级场景通过 |
 | `./scripts/run-test.sh -- --show-output` | U3、U4、最终 | 含真实 Neovim 的结果与连接回归通过 |
 | `tests/plugin_diagnostics_eval.py` 与安装版 Agent 演练 | U2、U5、U6 | 对应 AE 证据完整，无真实配置改动 |

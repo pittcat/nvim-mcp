@@ -75,32 +75,76 @@ fn find(items: &[Value], predicate: impl Fn(&Value) -> bool) -> &Value {
 }
 
 // =============================================================================
-// U1: exec_lua compatibility
+// U1/U3/U4: exec_lua format compatibility and default auto
 // =============================================================================
 
 #[tokio::test]
 #[traced_test]
-async fn test_exec_lua_keeps_debug_format_and_adds_json() -> TestResult {
+async fn test_exec_lua_default_auto_preserves_explicit_formats() -> TestResult {
     let live = live("NONE").await;
 
-    let old = call(
+    // Omitted format and explicit auto both return native JSON.
+    let omitted = call(
         &live.service,
         "exec_lua",
         json!({ "connection_id": live.id, "code": "return { a = 1 }" }),
     )
     .await?;
-    let rendered = old["result"].as_str().unwrap();
-    assert!(rendered.starts_with("Map("), "{rendered}");
+    assert_eq!(omitted["result"], json!({ "a": 1 }), "{omitted}");
+    assert!(omitted.get("result_format").is_none(), "{omitted}");
+    assert!(omitted.get("fallback_reason").is_none(), "{omitted}");
+    let automatic = call(
+        &live.service,
+        "exec_lua",
+        json!({ "connection_id": live.id, "code": "return { a = 1 }", "format": "auto" }),
+    )
+    .await?;
+    assert_eq!(automatic, omitted);
 
-    let new = call(
+    // Explicit debug keeps the legacy Debug rendering.
+    let debug = call(
+        &live.service,
+        "exec_lua",
+        json!({ "connection_id": live.id, "code": "return { a = 1 }", "format": "debug" }),
+    )
+    .await?;
+    let rendered = debug["result"].as_str().unwrap();
+    assert!(rendered.starts_with("Map("), "{rendered}");
+    assert!(debug.get("result_format").is_none(), "{debug}");
+
+    let strict = call(
         &live.service,
         "exec_lua",
         json!({ "connection_id": live.id, "code": "return { a = 1 }", "format": "json" }),
     )
     .await?;
-    assert_eq!(new["result"], json!({ "a": 1 }));
+    assert_eq!(strict["result"], json!({ "a": 1 }));
 
-    // A key that cannot be represented is a conversion error, not a value.
+    // Auto falls back to Debug text with a finite reason; strict JSON errors.
+    let fallback_code =
+        "vim.g.lua_format_fallback = (vim.g.lua_format_fallback or 0) + 1; return string.char(255)";
+    let fallback = call(
+        &live.service,
+        "exec_lua",
+        json!({ "connection_id": live.id, "code": fallback_code }),
+    )
+    .await?;
+    assert!(
+        fallback["result"]
+            .as_str()
+            .is_some_and(|text| text.contains("Utf8String")),
+        "{fallback}"
+    );
+    assert_eq!(fallback["result_format"], json!("debug"), "{fallback}");
+    assert_eq!(
+        fallback["fallback_reason"],
+        json!("invalid_utf8"),
+        "{fallback}"
+    );
+    assert!(
+        !fallback.to_string().contains("lua_format_fallback ="),
+        "{fallback}"
+    );
     let bad = call(
         &live.service,
         "exec_lua",
@@ -115,6 +159,17 @@ async fn test_exec_lua_keeps_debug_format_and_adds_json() -> TestResult {
         ),
         Ok(value) => panic!("expected a conversion error, got {value}"),
     }
+    let count = call(
+        &live.service,
+        "exec_lua",
+        json!({ "connection_id": live.id, "code": "return vim.g.lua_format_fallback", "format": "json" }),
+    )
+    .await?;
+    assert_eq!(
+        count["result"],
+        json!(1),
+        "fallback/conversion must not resend Lua"
+    );
 
     // An explicit timeout is reported as such and is not retried.
     let slow = call(
@@ -129,13 +184,24 @@ async fn test_exec_lua_keeps_debug_format_and_adds_json() -> TestResult {
     .await;
     assert!(slow.unwrap_err().contains("imeout"), "expected a timeout");
 
+    // Unknown formats are rejected before Lua executes and list all options.
     let unknown = call(
         &live.service,
         "exec_lua",
-        json!({ "connection_id": live.id, "code": "return 1", "format": "xml" }),
+        json!({ "connection_id": live.id, "code": "vim.g.lua_format_bad = true", "format": "xml" }),
     )
-    .await;
-    assert!(unknown.is_err());
+    .await
+    .expect_err("unknown format");
+    assert!(unknown.contains("auto"), "{unknown}");
+    assert!(unknown.contains("debug"), "{unknown}");
+    assert!(unknown.contains("json"), "{unknown}");
+    let marker = call(
+        &live.service,
+        "exec_lua",
+        json!({ "connection_id": live.id, "code": "return vim.g.lua_format_bad == nil", "format": "json" }),
+    )
+    .await?;
+    assert_eq!(marker["result"], json!(true));
     Ok(())
 }
 

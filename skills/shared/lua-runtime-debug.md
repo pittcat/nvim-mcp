@@ -2,8 +2,9 @@
 
 This guide covers the P1 runtime tools for narrowing a fault to actual Lua
 code: scoped call tracing, non-blocking line breakpoint snapshots, frozen
-stack reads and confirmed replay. It complements `live-debug.md`; static
-probes and `debug_trace` still come first when they answer the question.
+stack reads and confirmed replay. It complements the live-capture guide when
+that reference is distributed; static probes and `debug_trace` still come first
+when they answer the question.
 
 ## Advertise only implemented capabilities
 

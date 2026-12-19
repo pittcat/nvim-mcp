@@ -11,10 +11,10 @@ and when automatic Enter is allowed.
 Inspect the actual tool schema before using a newer capability.
 
 - `get_editor_state` and `execution_status` must be advertised together with
-  `exec_lua` fields `interaction`, `after_revision` and `wait_ms`. If the
-  server is older, report the missing capability. Use a bounded legacy
-  `exec_lua` only when the call is read-only or safe to time out, and never
-  assume that a timeout means the code stopped.
+  the `exec_lua` field `interaction` plus the `execution_status` fields
+  `after_revision` and `wait_ms`. If the server is older, report the missing
+  capability. Use a bounded legacy `exec_lua` only when the call is read-only
+  or safe to time out, and never assume that a timeout means the code stopped.
 - `debug_sandbox` steps advertise `auto_dismiss` only when the server supports
   guarded experiment recovery. An older server rejects the field; do not
   emulate it with `keys` steps.
@@ -59,8 +59,10 @@ Prefer a call that cannot enter a native prompt:
    `status: "not_started"` and `error_type: "existing_prompt"` or
    `"baseline_unavailable"` before sending Lua.
 4. **Start with observation.** Call `exec_lua` with a finite `timeout_ms`
-   (1–600000), `interaction: "observe"` and the desired `format`. Do not use
-   `execution_id` as a connection identifier.
+   (1–600000), `interaction: "observe"` and the desired `format` (omitted or
+   `auto` returns native JSON, falling back to Debug text with metadata only
+   when the value cannot be converted). Do not use `execution_id` as a
+   connection identifier.
 5. **Read the response.** The first response has a 2 second budget and carries
    `execution_id`, `revision`, `status`, `elapsed_ms`, `editor`, `action` and
    `result` or `error` when available. `waiting_for_input` means a confirmed
@@ -165,19 +167,27 @@ global message options to avoid them.
 
 ## Result, timeout and session rules
 
-- `succeeded` returns the original result formatted exactly as legacy
-  `exec_lua` (`debug` or `json`). Results over 1 MiB are not retained and
-  report `error_type: "result_too_large"` with the known `succeeded` status.
+- `succeeded` returns the original result formatted with the same rules as
+  legacy `exec_lua`: omitted or `auto` returns native JSON and, only when the
+  value cannot be converted, Debug text with sibling `result_format: "debug"`
+  and a finite `fallback_reason`; explicit `debug` returns Debug text; explicit
+  `json` is strict. Results over 1 MiB are not retained, including fallback
+  metadata, and report `error_type: "result_too_large"` with the known
+  `succeeded` status.
 - `lua_error` reports a Lua failure; `conversion_failed` reports a value that
-  JSON cannot represent; `result_unknown` means the original deadline or the
-  connection ended before the result arrived. The code may still be running;
-  re-read editor state or the plugin's own state before any further change.
-  Never automatically retry a timed-out write.
+  explicit `json` cannot represent; `result_unknown` means the original
+  deadline or the connection ended before the result arrived. The code may
+  still be running; re-read editor state or the plugin's own state before any
+  further change. Never automatically retry a timed-out write. A Lua return,
+  a plugin callback and final business state are separate evidence: a return
+  does not prove background work completed.
 - Each session keeps at most 16 execution records; terminal records expire
   after 5 minutes. Unknown, expired, cross-session, invalidated or
   cross-connection identifiers return `execution_unavailable` without
   returning cached results. Disconnect, replacement, session close and
-  experiment destruction revoke pending actions and clear retained output.
+  experiment destruction revoke pending actions and clear retained output,
+  including result format/fallback metadata. `action: "list"` entries never
+  include results or fallback details.
 - Cancelling a status wait removes only that subscriber. Cancelling the
   initial monitored `exec_lua` request revokes automatic permission while the
   original Lua is already owned by the session and may still finish.

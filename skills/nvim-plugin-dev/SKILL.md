@@ -10,7 +10,9 @@ server. The working instance is not modified. The sandbox runs with the
 current user's permissions, so process isolation is not permission isolation.
 
 Read `references/connection-safety.md` first, especially the trusted
-configuration rule. For open-ended discovery and anomaly minimization read
+configuration rule. For remote hosts, quickfix/review lists, review marks or
+temporary observation read `references/connection-operations.md` before
+acting. For open-ended discovery and anomaly minimization read
 `references/exploration.md`; for screen/floating-window assertions read
 `references/ui-testing.md`; for transient live captures and runtime call or
 breakpoint evidence read `references/live-debug.md` and

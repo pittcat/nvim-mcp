@@ -96,6 +96,37 @@ fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
             PathBuf::from("references/connection-safety.md"),
             source_root().join("shared").join("connection-safety.md"),
         ));
+        files.push((
+            PathBuf::from("references/connection-operations.md"),
+            source_root()
+                .join("shared")
+                .join("connection-operations.md"),
+        ));
+    }
+    if [
+        "nvim-mcp",
+        "nvim-debug",
+        "nvim-plugin-dev",
+        "nvim-performance",
+    ]
+    .contains(&skill)
+    {
+        files.push((
+            PathBuf::from("references/interaction-state.md"),
+            source_root().join("shared").join("interaction-state.md"),
+        ));
+    }
+    if ["nvim-mcp", "nvim-debug", "nvim-config-fix"].contains(&skill) {
+        files.push((
+            PathBuf::from("references/authorized-repair.md"),
+            source_root().join("shared").join("authorized-repair.md"),
+        ));
+    }
+    if ["nvim-mcp", "nvim-debug"].contains(&skill) {
+        files.push((
+            PathBuf::from("references/async-execution.md"),
+            source_root().join("shared").join("async-execution.md"),
+        ));
     }
     if ["nvim-debug", "nvim-plugin-dev"].contains(&skill) {
         files.push((
@@ -626,6 +657,93 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
         );
         if skill == "nvim-debug" {
             assert!(skill_dir.join("references").join("symptoms.md").is_file());
+            assert!(
+                skill_dir
+                    .join("references")
+                    .join("plugin-state.md")
+                    .is_file(),
+                "nvim-debug lacks plugin-state reference"
+            );
+            assert!(
+                skill_dir
+                    .join("references")
+                    .join("authorized-repair.md")
+                    .is_file(),
+                "nvim-debug lacks authorized-repair reference"
+            );
+            assert!(
+                skill_dir
+                    .join("references")
+                    .join("async-execution.md")
+                    .is_file(),
+                "nvim-debug lacks async-execution reference"
+            );
+        }
+        assert!(
+            skill_dir
+                .join("references")
+                .join("connection-operations.md")
+                .is_file(),
+            "{skill} lacks connection-operations reference"
+        );
+        if [
+            "nvim-mcp",
+            "nvim-debug",
+            "nvim-plugin-dev",
+            "nvim-performance",
+        ]
+        .contains(&skill)
+        {
+            assert!(
+                skill_dir
+                    .join("references")
+                    .join("interaction-state.md")
+                    .is_file(),
+                "{skill} lacks interaction-state reference"
+            );
+        } else {
+            assert!(
+                !skill_dir
+                    .join("references")
+                    .join("interaction-state.md")
+                    .exists(),
+                "{skill} should not install interaction-state"
+            );
+        }
+        if ["nvim-mcp", "nvim-debug", "nvim-config-fix"].contains(&skill) {
+            assert!(
+                skill_dir
+                    .join("references")
+                    .join("authorized-repair.md")
+                    .is_file(),
+                "{skill} lacks authorized-repair reference"
+            );
+        } else {
+            assert!(
+                !skill_dir
+                    .join("references")
+                    .join("authorized-repair.md")
+                    .exists(),
+                "{skill} should not install authorized-repair"
+            );
+        }
+        let has_async = ["nvim-mcp", "nvim-debug"].contains(&skill);
+        assert_eq!(
+            skill_dir
+                .join("references")
+                .join("async-execution.md")
+                .is_file(),
+            has_async,
+            "{skill} async-execution installation"
+        );
+        assert_eq!(
+            skill_md.contains("references/async-execution.md"),
+            has_async,
+            "{skill} async-execution reference"
+        );
+        if skill == "nvim-config-fix" {
+            assert!(!skill_md.contains("references/interaction-state.md"));
+            assert!(!skill_md.contains("references/async-execution.md"));
         }
         let has_live_debug = ["nvim-debug", "nvim-plugin-dev"].contains(&skill);
         assert_eq!(
@@ -688,5 +806,76 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec![skill.to_string()]);
+    }
+}
+
+fn reference_paths_in(text: &str) -> Vec<String> {
+    let pattern = regex::Regex::new(r"(?:references/)?[A-Za-z0-9_.-]+\.md").unwrap();
+    pattern
+        .find_iter(text)
+        .map(|found| found.as_str().to_string())
+        .filter(|token| token != "SKILL.md")
+        .collect()
+}
+
+fn missing_references(skill_dir: &Path) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut stack = vec![skill_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            for relative in reference_paths_in(&text) {
+                // `references/...` is skill-root relative; bare shared names
+                // resolve inside the installed `references/` directory.
+                let exists = if relative.starts_with("references/") {
+                    skill_dir.join(&relative).is_file()
+                } else {
+                    skill_dir.join("references").join(&relative).is_file()
+                        || skill_dir.join(&relative).is_file()
+                };
+                if !exists {
+                    missing.push(format!("{} -> {relative}", path.display()));
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing
+}
+
+#[test]
+fn every_installed_skill_has_resolvable_markdown_references_and_detects_a_missing_one() {
+    for skill in NEW_SKILLS {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("installed refs skills");
+        assert_ok(&install(&target, &[skill]));
+        let skill_dir = target.join(skill);
+        let missing = missing_references(&skill_dir);
+        assert!(
+            missing.is_empty(),
+            "{skill} has missing references: {missing:?}"
+        );
+
+        // Negative case: deleting a required resource must be detected.
+        let required = if skill == "nvim-debug" {
+            "references/plugin-state.md"
+        } else {
+            "references/connection-safety.md"
+        };
+        let removed = skill_dir.join(required);
+        fs::remove_file(&removed).unwrap();
+        let missing = missing_references(&skill_dir);
+        assert!(
+            missing.iter().any(|entry| entry.contains(required)),
+            "{skill} did not detect removed {required}: {missing:?}"
+        );
     }
 }

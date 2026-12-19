@@ -5728,6 +5728,24 @@ mod monitored_execution_tests {
             .await
     }
 
+    async fn exec_default(
+        server: &NeovimMcpServer,
+        connection_id: &str,
+        code: &str,
+        timeout_ms: u64,
+        interaction: &str,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        server
+            .exec_lua(Parameters(ExecuteLuaRequest {
+                connection_id: connection_id.to_string(),
+                code: code.to_string(),
+                format: None,
+                timeout_ms: Some(timeout_ms),
+                interaction: Some(interaction.to_string()),
+            }))
+            .await
+    }
+
     async fn legacy(
         server: &NeovimMcpServer,
         connection_id: &str,
@@ -5780,7 +5798,38 @@ mod monitored_execution_tests {
         assert!(monitored["elapsed_ms"].as_u64().is_some());
         assert!(monitored.get("action").is_some());
 
+        // Omitted format and explicit auto match for monitored observation.
         let json_code = "return {ok=true, n=7}";
+        let omitted = payload(
+            exec_default(&server, &connection_id, json_code, 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        let explicit_auto = payload(
+            exec(&server, &connection_id, json_code, "auto", 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(omitted["status"], "succeeded", "{omitted}");
+        assert_eq!(
+            omitted["result"],
+            serde_json::json!({"ok": true, "n": 7}),
+            "{omitted}"
+        );
+        assert_eq!(omitted["result"], explicit_auto["result"]);
+        assert!(omitted.get("result_format").is_none());
+        assert!(explicit_auto.get("result_format").is_none());
+
+        // nil is present as null; a missing result key is distinct.
+        let nil_result = payload(
+            exec_default(&server, &connection_id, "return nil", 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(nil_result["status"], "succeeded", "{nil_result}");
+        assert_eq!(nil_result["result"], serde_json::Value::Null);
+        assert!(nil_result.get("error").is_none());
+
         let old_json = payload(
             legacy(&server, &connection_id, json_code, "json")
                 .await
@@ -5818,12 +5867,14 @@ mod monitored_execution_tests {
                 .contains("u3_boom")
         );
         assert!(lua_error.get("result").is_none());
+        assert!(lua_error.get("result_format").is_none());
+        assert!(lua_error.get("fallback_reason").is_none());
 
         let conversion = payload(
             exec(
                 &server,
                 &connection_id,
-                "return string.char(255)",
+                "vim.g.u3_strict_count = (vim.g.u3_strict_count or 0) + 1; return string.char(255)",
                 "json",
                 5_000,
                 "observe",
@@ -5833,6 +5884,64 @@ mod monitored_execution_tests {
         );
         assert_eq!(conversion["status"], "conversion_failed", "{conversion}");
         assert_eq!(conversion["error_type"], "conversion_error");
+        assert!(conversion.get("result").is_none());
+        let strict_count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_strict_count",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            strict_count["result"], 1,
+            "conversion must not re-execute Lua"
+        );
+
+        // Automatic fallback keeps Debug text plus metadata at the same
+        // revision, and status queries never re-execute the original Lua.
+        let fallback_code =
+            "vim.g.u3_fallback_count = (vim.g.u3_fallback_count or 0) + 1; return string.char(255)";
+        let fallback = payload(
+            exec_default(&server, &connection_id, fallback_code, 5_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(fallback["status"], "succeeded", "{fallback}");
+        assert!(fallback["result"].is_string(), "{fallback}");
+        assert_eq!(fallback["result_format"], "debug", "{fallback}");
+        assert_eq!(fallback["fallback_reason"], "invalid_utf8", "{fallback}");
+        let fallback_id = fallback["execution_id"].as_str().unwrap().to_string();
+        let fallback_read = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(fallback_id),
+                    action: Some("observe".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(fallback_read["result"], fallback["result"]);
+        assert_eq!(fallback_read["result_format"], "debug");
+        assert_eq!(fallback_read["fallback_reason"], "invalid_utf8");
+        let fallback_count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_fallback_count",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(fallback_count["result"], 1);
 
         // Timeout marks the result unknown and never resubmits; the side
         // effect happened once.
@@ -5852,6 +5961,8 @@ mod monitored_execution_tests {
         assert_eq!(timed["status"], "result_unknown", "{timed}");
         assert_eq!(timed["error_type"], "timeout");
         assert!(timed.get("result").is_none());
+        assert!(timed.get("result_format").is_none());
+        assert!(timed.get("fallback_reason").is_none());
         tokio::time::sleep(Duration::from_millis(500)).await;
         let count = payload(
             legacy(
@@ -5907,8 +6018,26 @@ mod monitored_execution_tests {
         assert!(ids.contains(&timeout_id.as_str()), "{listed}");
         assert!(ids.iter().all(|id| *id != "exec-0"));
 
-        // Results over the 1 MiB cap are dropped with the known outcome kept.
-        let too_large_code = "return string.rep('x', 1024 * 1024 + 100)";
+        // A serialized result exactly at the 1 MiB cap is retained; one
+        // byte over drops the result and all fallback metadata.
+        let exact_code = "return string.rep('x', 1024 * 1024 - 2)";
+        let exact = payload(
+            exec(
+                &server,
+                &connection_id,
+                exact_code,
+                "json",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(exact["status"], "succeeded", "{exact}");
+        assert_eq!(exact["result"].as_str().unwrap().len(), 1024 * 1024 - 2);
+        assert!(exact.get("error_type").is_none());
+
+        let too_large_code = "return string.rep('x', 1024 * 1024 - 1)";
         let too_large = payload(
             exec(
                 &server,
@@ -5924,7 +6053,31 @@ mod monitored_execution_tests {
         assert_eq!(too_large["status"], "succeeded", "{too_large}");
         assert_eq!(too_large["error_type"], "result_too_large");
         assert!(too_large.get("result").is_none());
+        assert!(too_large.get("result_format").is_none());
+        assert!(too_large.get("fallback_reason").is_none());
         assert_eq!(too_large["error"]["status"], "succeeded");
+
+        // The same limit and metadata clearing apply to a Debug fallback.
+        let large_fallback_code = "return string.rep(string.char(255), 400000)";
+        let large_fallback = payload(
+            exec_default(
+                &server,
+                &connection_id,
+                large_fallback_code,
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(large_fallback["status"], "succeeded", "{large_fallback}");
+        assert_eq!(
+            large_fallback["error_type"], "result_too_large",
+            "{large_fallback}"
+        );
+        assert!(large_fallback.get("result").is_none());
+        assert!(large_fallback.get("result_format").is_none());
+        assert!(large_fallback.get("fallback_reason").is_none());
     }
 
     #[tokio::test]
@@ -6160,6 +6313,88 @@ mod monitored_execution_tests {
             .unwrap(),
         );
         assert_eq!(count["result"], 1);
+
+        // Several subscribers receive the same terminal auto fallback and its
+        // metadata; cancelling one wait does not remove the others.
+        let fallback_code = "vim.g.u3_wait_fallback = (vim.g.u3_wait_fallback or 0) + 1; vim.wait(2300, function() return false end); return string.char(255)";
+        let initial = payload(
+            exec_default(&server, &connection_id, fallback_code, 6_000, "observe")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(initial["status"], "running", "{initial}");
+        let fallback_id = initial["execution_id"].as_str().unwrap().to_string();
+        let revision = initial["revision"].as_u64().unwrap();
+        let cancelled = tokio::spawn({
+            let server = server.clone();
+            let connection_id = connection_id.clone();
+            let fallback_id = fallback_id.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_millis(80),
+                    status(
+                        &server,
+                        ExecutionStatusRequest {
+                            connection_id,
+                            execution_id: Some(fallback_id),
+                            action: Some("wait".to_string()),
+                            after_revision: Some(revision),
+                            wait_ms: Some(5_000),
+                        },
+                    ),
+                )
+                .await
+            }
+        });
+        let waited = status(
+            &server,
+            ExecutionStatusRequest {
+                connection_id: connection_id.clone(),
+                execution_id: Some(fallback_id.clone()),
+                action: Some("wait".to_string()),
+                after_revision: Some(revision),
+                wait_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            cancelled.await.unwrap().is_err(),
+            "cancelled waiter must end"
+        );
+        let waited = payload(waited);
+        assert_eq!(waited["status"], "succeeded", "{waited}");
+        assert_eq!(waited["result_format"], "debug", "{waited}");
+        assert_eq!(waited["fallback_reason"], "invalid_utf8", "{waited}");
+        let follow_up = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: Some(fallback_id),
+                    action: Some("observe".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(follow_up["revision"], waited["revision"]);
+        assert_eq!(follow_up["result"], waited["result"]);
+        assert_eq!(follow_up["result_format"], "debug");
+        assert_eq!(follow_up["fallback_reason"], "invalid_utf8");
+        let wait_fallback_count = payload(
+            legacy(
+                &server,
+                &connection_id,
+                "return vim.g.u3_wait_fallback",
+                "json",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(wait_fallback_count["result"], 1);
     }
 
     #[tokio::test]
@@ -6185,6 +6420,40 @@ mod monitored_execution_tests {
         );
         assert_eq!(result["status"], "succeeded");
         let execution_id = result["execution_id"].as_str().unwrap().to_string();
+        let fallback = payload(
+            exec_default(
+                &server,
+                &connection_id,
+                "return string.char(255) .. 'u3-secret'",
+                5_000,
+                "observe",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(fallback["status"], "succeeded");
+        assert_eq!(fallback["result_format"], "debug");
+        assert_eq!(fallback["fallback_reason"], "invalid_utf8");
+        let fallback_id = fallback["execution_id"].as_str().unwrap().to_string();
+        let listed = payload(
+            status(
+                &server,
+                ExecutionStatusRequest {
+                    connection_id: connection_id.clone(),
+                    execution_id: None,
+                    action: Some("list".to_string()),
+                    after_revision: None,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        for entry in listed["executions"].as_array().unwrap() {
+            assert!(entry.get("result").is_none(), "{entry}");
+            assert!(entry.get("result_format").is_none(), "{entry}");
+            assert!(entry.get("fallback_reason").is_none(), "{entry}");
+        }
 
         // Another HTTP session cannot read the ID or the result.
         let other = server.server_for_http_session();
@@ -6229,6 +6498,27 @@ mod monitored_execution_tests {
         assert!(
             !data.to_string().contains("u3-secret"),
             "result leaked after invalidation: {data}"
+        );
+        assert!(data.get("result").is_none());
+        assert!(data.get("result_format").is_none());
+        assert!(data.get("fallback_reason").is_none());
+        let stale_fallback = status(
+            &server,
+            ExecutionStatusRequest {
+                connection_id: connection_id.clone(),
+                execution_id: Some(fallback_id),
+                action: Some("observe".to_string()),
+                after_revision: None,
+                wait_ms: None,
+            },
+        )
+        .await
+        .expect_err("invalidated fallback execution must fail");
+        let data = stale_fallback.data.expect("structured error");
+        assert_eq!(data["error_type"], "execution_unavailable");
+        assert!(
+            !data.to_string().contains("u3-secret"),
+            "fallback metadata leaked after invalidation: {data}"
         );
 
         // Invalid timeout and interaction values fail before sending.
@@ -6295,19 +6585,44 @@ async fn test_u5_documented_monitored_examples_work_through_mcp()
     );
     assert_eq!(state["execution"], Value::Null);
 
-    let exec = service
+    // Run the actual request examples from the installed skill reference.
+    // Define the placeholder plugin so the documented code executes unchanged.
+    let setup = service
         .call_tool(call_tool_req(
             "exec_lua",
             Some({
                 let mut args = Map::new();
                 args.insert("connection_id".to_string(), json!(connection_id));
-                args.insert("code".to_string(), json!("return {ok = true}"));
+                args.insert(
+                    "code".to_string(),
+                    json!("my_plugin = { safe_probe = function() return { ok = true } end }; return true"),
+                );
                 args.insert("format".to_string(), json!("json"));
-                args.insert("timeout_ms".to_string(), json!(30_000));
-                args.insert("interaction".to_string(), json!("observe"));
                 args
             }),
         ))
+        .await?;
+    assert_eq!(setup.content.len(), 1);
+    fn documented_arguments(doc: &str, tool: &str) -> serde_json::Map<String, Value> {
+        for block in doc.split("```json\n").skip(1) {
+            let Some((body, _)) = block.split_once("```") else {
+                continue;
+            };
+            let example: Value = serde_json::from_str(body).expect("example JSON");
+            if example["name"] == tool {
+                return example["arguments"]
+                    .as_object()
+                    .expect("arguments object")
+                    .clone();
+            }
+        }
+        panic!("document lacks {tool} example");
+    }
+    let doc = include_str!("../../skills/shared/interaction-state.md");
+    let mut exec_args = documented_arguments(doc, "exec_lua");
+    exec_args.insert("connection_id".to_string(), json!(connection_id));
+    let exec = service
+        .call_tool(call_tool_req("exec_lua", Some(exec_args)))
         .await?;
     let exec: Value = serde_json::from_str(
         exec.content
@@ -6322,19 +6637,12 @@ async fn test_u5_documented_monitored_examples_work_through_mcp()
     let execution_id = exec["execution_id"].as_str().unwrap().to_string();
     let revision = exec["revision"].as_u64().unwrap();
 
+    let mut status_args = documented_arguments(doc, "execution_status");
+    status_args.insert("connection_id".to_string(), json!(connection_id));
+    status_args.insert("execution_id".to_string(), json!(execution_id));
+    status_args.insert("after_revision".to_string(), json!(revision));
     let status = service
-        .call_tool(call_tool_req(
-            "execution_status",
-            Some({
-                let mut args = Map::new();
-                args.insert("connection_id".to_string(), json!(connection_id));
-                args.insert("execution_id".to_string(), json!(execution_id));
-                args.insert("action".to_string(), json!("wait"));
-                args.insert("after_revision".to_string(), json!(revision));
-                args.insert("wait_ms".to_string(), json!(10_000));
-                args
-            }),
-        ))
+        .call_tool(call_tool_req("execution_status", Some(status_args)))
         .await?;
     let status: Value = serde_json::from_str(
         status

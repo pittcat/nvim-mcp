@@ -9020,11 +9020,21 @@ mod u4_prompt_tests {
         timeout_ms: u64,
         interaction: &str,
     ) -> Result<Value, rmcp::ErrorData> {
+        exec_with_format(server, code, None, timeout_ms, interaction).await
+    }
+
+    async fn exec_with_format(
+        server: &NeovimMcpServer,
+        code: &str,
+        format: Option<&str>,
+        timeout_ms: u64,
+        interaction: &str,
+    ) -> Result<Value, rmcp::ErrorData> {
         server
             .exec_lua(Parameters(ExecuteLuaRequest {
                 connection_id: "u4-conn".to_string(),
                 code: code.to_string(),
-                format: Some("json".to_string()),
+                format: format.map(str::to_string),
                 timeout_ms: Some(timeout_ms),
                 interaction: Some(interaction.to_string()),
             }))
@@ -9173,9 +9183,10 @@ mod u4_prompt_tests {
         let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
             .with_prompt_recovery(true);
         server.install_client("u4-conn", Arc::new(sandbox.client().clone()));
-        let result = exec(
+        let result = exec_with_format(
             &server,
             "return _G.PromptFixture.update()",
+            Some("auto"),
             3_000,
             "auto_dismiss",
         )
@@ -9243,7 +9254,7 @@ mod u4_prompt_tests {
                 .exec_lua(Parameters(ExecuteLuaRequest {
                     connection_id: "u4-conn".to_string(),
                     code: "return _G.PromptFixture.update()".to_string(),
-                    format: Some("json".to_string()),
+                    format: None,
                     timeout_ms: Some(4_000),
                     interaction: Some("auto_dismiss".to_string()),
                 }))

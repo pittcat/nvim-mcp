@@ -129,7 +129,7 @@ Management subcommands print their result and exit; they never start the
 server.
 
 ```bash
-# Eight names and their purpose
+# List the nine skill names and their purposes
 nvim-mcp skills list
 
 # Install all entries into a Codex skills directory
@@ -217,7 +217,13 @@ path instead of guessing from connection noise or retrying the update:
 2. Call `exec_lua` with a finite `timeout_ms` (1–600000) and
    `interaction: "observe"`. Omit `interaction` only for the legacy behavior.
    The first response returns within 2 seconds with `execution_id`,
-   `revision`, `status` and the latest editor evidence.
+   `revision`, `status` and the latest editor evidence. `format` defaults to
+   `auto`: native JSON is returned when the value is representable, and the
+   Debug text is kept with sibling `result_format: "debug"` and
+   `fallback_reason` when conversion fails. Pass explicit `json` when a strict
+   conversion error is required, or `debug` for the legacy text rendering.
+   `interaction` belongs to `exec_lua`; `after_revision` and `wait_ms` belong
+   to `execution_status`.
 3. Continue the same call with `execution_status` using `after_revision` and
    `wait_ms` (maximum 30000). Waiting never extends the original deadline and
    never resubmits Lua. If the initial request was interrupted before you
@@ -226,7 +232,10 @@ path instead of guessing from connection noise or retrying the update:
 4. After the prompt is handled by the user, the waiter returns the original
    `result` or `error`. A timeout or connection loss returns `result_unknown`:
    the Lua code may still run, so re-read the editor or plugin state before
-   any further write. Never retry a timed-out write automatically.
+   any further write. Never retry a timed-out write automatically. A Lua
+   return is not proof that a plugin callback or background install finished;
+   confirm with the plugin's own state or a bounded callback wait before
+   reporting success.
 
 Prompt recovery is off by default. Guarded automatic Enter needs all of:
 the server started with `--allow-prompt-auto-dismiss` or
@@ -243,6 +252,23 @@ confirmation, password, input, override, auth and selection prompts are never
 answered automatically, and global message options are never changed.
 See `skills/shared/interaction-state.md` for the full evidence and refusal
 contract.
+
+### Upgrading callers that relied on the old default
+
+The default `exec_lua` result format changed from `debug` to `auto`:
+
+- Callers that parse Debug text should pass `format: "debug"` explicitly.
+- Callers that require strict JSON and expect `conversion_error` for
+  unrepresentable values should pass `format: "json"`.
+- Clients that send the same request to an older server should keep explicit
+  `format: "json"` (or `"debug"`) in their built-in queries; `auto` is
+  understood by this server only.
+- `format: "auto"` (automatic result conversion) is unrelated to
+  `interaction: "auto_dismiss"` (guarded prompt recovery).
+
+The bundled skills now include symptom-scoped plugin-state guidance,
+authorized repair handoff and asynchronous completion rules; reinstall them
+with `nvim-mcp skills install` after upgrading.
 
 ## HTTP Server Transport
 

@@ -9,7 +9,9 @@ This skill reads the live buffer, not the file on disk. Unsaved changes only
 appear when the buffer is read by ID.
 
 Read `references/connection-safety.md` first. It defines instance selection,
-the read-only default and the resource fallback.
+the read-only default and the resource fallback. For quickfix/review lists,
+review marks, remote hosts or temporary observation read
+`references/connection-operations.md` before acting.
 
 ## One-call snapshot
 

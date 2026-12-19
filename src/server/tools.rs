@@ -19,8 +19,8 @@ use super::collaboration::{
 use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_all_targets};
 use super::execution::{
     ExecutionStatus, ExecutionTask, INITIAL_RETURN_BUDGET, InitialRequestGuard, InteractionMode,
-    MAX_TIMEOUT_MS, PROBE_BUDGET, ResultFormat, execution_unavailable, spawn_execution,
-    wait_for_execution,
+    MAX_TIMEOUT_MS, PROBE_BUDGET, ResultFormat, execution_unavailable, format_result,
+    spawn_execution, wait_for_execution,
 };
 use super::lua_tools;
 use crate::{
@@ -139,9 +139,10 @@ pub struct ExecuteLuaRequest {
     pub connection_id: String,
     /// Lua code to execute in Neovim
     pub code: String,
-    /// Result format: `debug` (default, the Debug rendering of the RPC value)
-    /// or `json`. JSON reports a type error for keys or binary values that
-    /// cannot be represented.
+    /// Result format: `auto` (default) returns native JSON and falls back to
+    /// Debug text with `result_format: "debug"` and `fallback_reason` when
+    /// the RPC value cannot be represented; `debug` keeps the Debug rendering;
+    /// `json` reports a conversion error for values JSON cannot represent.
     #[serde(default)]
     pub format: Option<String>,
     /// Give up waiting after this many milliseconds. A timeout does not mean
@@ -894,7 +895,7 @@ impl NeovimMcpServer {
     }
 
     #[tool(
-        description = "Execute Lua code; omit interaction for the legacy path, or pass observe/auto_dismiss with a finite timeout_ms to monitor editor waiting, keep the original call owned, and retrieve its original result without resubmitting"
+        description = "Execute Lua code; result format defaults to auto (native JSON, falling back to Debug text with result_format and fallback_reason when not representable; debug and json keep explicit behavior); omit interaction for the legacy path, or pass observe/auto_dismiss with a finite timeout_ms to monitor editor waiting, keep the original call owned, and retrieve its original result without resubmitting"
     )]
     #[instrument(skip_all)]
     pub async fn exec_lua(
@@ -908,17 +909,13 @@ impl NeovimMcpServer {
         }): Parameters<ExecuteLuaRequest>,
     ) -> Result<CallToolResult, McpError> {
         let context_id = connection_context_id(&connection_id, "exec_lua");
-        let format_name = format.as_deref().unwrap_or("debug");
-        let result_format = match format_name {
-            "debug" => ResultFormat::Debug,
-            "json" => ResultFormat::Json,
-            other => {
-                return Err(McpError::invalid_params(
-                    format!("unknown format '{other}'; use 'debug' or 'json'"),
-                    None,
-                ));
-            }
-        };
+        let format_name = format.as_deref().unwrap_or("auto");
+        let result_format = ResultFormat::parse(format_name).ok_or_else(|| {
+            McpError::invalid_params(
+                format!("unknown format '{format_name}'; use 'auto', 'debug' or 'json'"),
+                None,
+            )
+        })?;
         if let Some(interaction) = interaction {
             return self
                 .exec_lua_monitored(
@@ -943,14 +940,15 @@ impl NeovimMcpServer {
         crate::server::debug::recording::drain_for_exec_lua(self, &connection_id, &client).await;
         tracing::debug!(context_id = %context_id, "Lua executed successfully");
 
-        let payload = if format_name == "json" {
-            let json_result = lua_tools::convert_nvim_value_to_json(result).map_err(|e| {
-                McpError::from(crate::neovim::NeovimError::Conversion(e.to_string()))
-            })?;
-            serde_json::json!({ "result": json_result })
-        } else {
-            serde_json::json!({ "result": format!("{:?}", result) })
-        };
+        let formatted = format_result(&result, result_format)
+            .map_err(|message| McpError::from(crate::neovim::NeovimError::Conversion(message)))?;
+        let mut payload = serde_json::json!({ "result": formatted.value });
+        if let Some(result_format) = formatted.result_format {
+            payload["result_format"] = serde_json::json!(result_format);
+        }
+        if let Some(fallback_reason) = formatted.fallback_reason {
+            payload["fallback_reason"] = serde_json::json!(fallback_reason);
+        }
         Ok(CallToolResult::success(vec![Content::json(payload)?]))
     }
 
@@ -1734,6 +1732,13 @@ mod tests {
             "clean",
             "bisect",
             "references/connection-safety.md",
+            "references/connection-operations.md",
+            "references/authorized-repair.md",
+            "references/async-execution.md",
+            "references/plugin-state.md",
+            "result_format",
+            "fallback_reason",
+            "load_if_needed()",
             "nvim-config-fix",
             "nvim-plugin-dev",
             "nvim-performance",
@@ -2277,6 +2282,16 @@ mod tests {
 
     struct EditorStateStub {
         behavior: ModeBehavior,
+        executed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EditorStateStub {
+        fn new(behavior: ModeBehavior) -> Self {
+            Self {
+                behavior,
+                executed: Default::default(),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2303,6 +2318,8 @@ mod tests {
             &self,
             _code: &str,
         ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            self.executed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rmpv::Value::Nil)
         }
 
@@ -2311,6 +2328,8 @@ mod tests {
             _code: &str,
             _args: Vec<rmpv::Value>,
         ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            self.executed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rmpv::Value::Nil)
         }
 
@@ -2320,6 +2339,8 @@ mod tests {
             _args: Vec<rmpv::Value>,
             _timeout: std::time::Duration,
         ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            self.executed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match &self.behavior {
                 ModeBehavior::Mode(_, Some(clues)) => Ok(rmpv::Value::from(clues.to_string())),
                 ModeBehavior::Mode(_, None) => Err(crate::neovim::NeovimError::Api(
@@ -2406,22 +2427,20 @@ mod tests {
         let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
         server.install_client(
             "observed",
-            Arc::new(EditorStateStub {
-                behavior: ModeBehavior::Mode(
-                    EditorMode {
-                        mode: "r".to_string(),
-                        blocking: false,
-                    },
-                    Some(serde_json::json!({
-                        "floating_windows": 0,
-                        "floating": [],
-                        "cmdline_type": "",
-                        "cmdline_visible": false,
-                        "current_window": 1000,
-                        "tabpage": 1
-                    })),
-                ),
-            }),
+            Arc::new(EditorStateStub::new(ModeBehavior::Mode(
+                EditorMode {
+                    mode: "r".to_string(),
+                    blocking: false,
+                },
+                Some(serde_json::json!({
+                    "floating_windows": 0,
+                    "floating": [],
+                    "cmdline_type": "",
+                    "cmdline_visible": false,
+                    "current_window": 1000,
+                    "tabpage": 1
+                })),
+            ))),
         );
         let result = server
             .get_editor_state(Parameters(ConnectionRequest {
@@ -2450,15 +2469,13 @@ mod tests {
         // An unknown mode is preserved verbatim and never treated as a prompt.
         server.install_client(
             "custom",
-            Arc::new(EditorStateStub {
-                behavior: ModeBehavior::Mode(
-                    EditorMode {
-                        mode: "zq".to_string(),
-                        blocking: true,
-                    },
-                    None,
-                ),
-            }),
+            Arc::new(EditorStateStub::new(ModeBehavior::Mode(
+                EditorMode {
+                    mode: "zq".to_string(),
+                    blocking: true,
+                },
+                None,
+            ))),
         );
         let custom = server
             .get_editor_state(Parameters(ConnectionRequest {
@@ -2479,9 +2496,7 @@ mod tests {
         // Timeout is an unknown observation, not a failed connection.
         server.install_client(
             "timeout",
-            Arc::new(EditorStateStub {
-                behavior: ModeBehavior::Timeout,
-            }),
+            Arc::new(EditorStateStub::new(ModeBehavior::Timeout)),
         );
         let timed = server
             .get_editor_state(Parameters(ConnectionRequest {
@@ -2500,7 +2515,7 @@ mod tests {
             ("lost", ModeBehavior::ConnectionLost, "connection_lost"),
             ("api", ModeBehavior::ApiError, "api_error"),
         ] {
-            server.install_client(connection_id, Arc::new(EditorStateStub { behavior }));
+            server.install_client(connection_id, Arc::new(EditorStateStub::new(behavior)));
             let error = server
                 .get_editor_state(Parameters(ConnectionRequest {
                     connection_id: connection_id.to_string(),
@@ -2544,18 +2559,15 @@ mod tests {
     #[tokio::test]
     async fn test_monitored_exec_preflight_refuses_existing_prompt_and_unavailable_baseline() {
         let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
-        server.install_client(
-            "prompt",
-            Arc::new(EditorStateStub {
-                behavior: ModeBehavior::Mode(
-                    EditorMode {
-                        mode: "r".to_string(),
-                        blocking: false,
-                    },
-                    None,
-                ),
-            }),
-        );
+        let prompt_stub = EditorStateStub::new(ModeBehavior::Mode(
+            EditorMode {
+                mode: "r".to_string(),
+                blocking: false,
+            },
+            None,
+        ));
+        let prompt_sends = Arc::clone(&prompt_stub.executed);
+        server.install_client("prompt", Arc::new(prompt_stub));
         let refused = server
             .exec_lua(Parameters(ExecuteLuaRequest {
                 connection_id: "prompt".to_string(),
@@ -2571,6 +2583,11 @@ mod tests {
         assert_eq!(data["status"], "not_started");
         assert_eq!(data["reason"], "existing_prompt");
         assert_eq!(data["editor"]["mode"], "r");
+        assert_eq!(
+            prompt_sends.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "preflight refusal must not send Lua"
+        );
         let listed = server
             .execution_status(Parameters(ExecutionStatusRequest {
                 connection_id: "prompt".to_string(),
@@ -2585,12 +2602,9 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(listed["executions"], serde_json::json!([]));
 
-        server.install_client(
-            "timeout",
-            Arc::new(EditorStateStub {
-                behavior: ModeBehavior::Timeout,
-            }),
-        );
+        let timeout_stub = EditorStateStub::new(ModeBehavior::Timeout);
+        let timeout_sends = Arc::clone(&timeout_stub.executed);
+        server.install_client("timeout", Arc::new(timeout_stub));
         let unavailable = server
             .exec_lua(Parameters(ExecuteLuaRequest {
                 connection_id: "timeout".to_string(),
@@ -2605,11 +2619,29 @@ mod tests {
         assert_eq!(data["error_type"], "baseline_unavailable");
         assert_eq!(data["status"], "not_started");
         assert_eq!(data["reason"], "baseline_unavailable");
+        assert_eq!(
+            timeout_sends.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unavailable baseline must not send Lua"
+        );
+    }
+
+    fn fenced_json_examples(doc: &str) -> Vec<serde_json::Value> {
+        doc.split("```json\n")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("```").map(|(block, _)| block))
+            .map(|block| {
+                serde_json::from_str(block).unwrap_or_else(|error| {
+                    panic!("invalid JSON documentation example: {error}: {block}")
+                })
+            })
+            .collect()
     }
 
     #[test]
     fn test_interaction_state_examples_match_tool_schemas() {
         let doc = include_str!("../../skills/shared/interaction-state.md");
+        let async_doc = include_str!("../../skills/shared/async-execution.md");
         assert!(doc.contains("\"name\": \"exec_lua\""));
         assert!(doc.contains("\"name\": \"execution_status\""));
         let router = build_tool_router();
@@ -2649,38 +2681,71 @@ mod tests {
                     "{name} schema lacks documented parameter {field}"
                 );
             }
-        }
-        let exec: ExecuteLuaRequest = serde_json::from_value(serde_json::json!({
-            "connection_id": "abc1234",
-            "code": "return my_plugin.safe_probe()",
-            "format": "json",
-            "timeout_ms": 30000,
-            "interaction": "observe"
-        }))
-        .expect("documented exec_lua example deserializes");
-        assert_eq!(exec.interaction.as_deref(), Some("observe"));
-        let status: ExecutionStatusRequest = serde_json::from_value(serde_json::json!({
-            "connection_id": "abc1234",
-            "execution_id": "exec-4",
-            "action": "wait",
-            "after_revision": 2,
-            "wait_ms": 10000
-        }))
-        .expect("documented execution_status example deserializes");
-        assert_eq!(status.wait_ms, Some(10000));
-        let step: crate::server::debug::replay::Step = serde_json::from_value(serde_json::json!({
-            "type": "lua",
-            "code": "return my_plugin.update()",
-            "auto_dismiss": true
-        }))
-        .expect("documented step example deserializes");
-        assert!(matches!(
-            step,
-            crate::server::debug::replay::Step::Lua {
-                auto_dismiss: Some(true),
-                ..
+            if name == "exec_lua" {
+                assert!(properties.contains_key("interaction"));
+                assert!(!properties.contains_key("after_revision"));
+                assert!(!properties.contains_key("wait_ms"));
             }
-        ));
+            if name == "execution_status" {
+                assert!(!properties.contains_key("interaction"));
+                assert!(properties.contains_key("after_revision"));
+                assert!(properties.contains_key("wait_ms"));
+            }
+        }
+        for (label, document) in [("interaction-state", doc), ("async-execution", async_doc)] {
+            let examples = fenced_json_examples(document);
+            assert!(!examples.is_empty(), "{label} lacks JSON examples");
+            for example in examples {
+                match example.get("name").and_then(|name| name.as_str()) {
+                    Some("exec_lua") => {
+                        let arguments = example["arguments"].clone();
+                        let exec: ExecuteLuaRequest = serde_json::from_value(arguments)
+                            .unwrap_or_else(|error| {
+                                panic!("{label} exec_lua example does not deserialize: {error}")
+                            });
+                        assert!(
+                            exec.timeout_ms.is_some(),
+                            "{label} exec_lua example timeout"
+                        );
+                    }
+                    Some("execution_status") => {
+                        let arguments = example["arguments"].clone();
+                        let status: ExecutionStatusRequest = serde_json::from_value(arguments)
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "{label} execution_status example does not deserialize: {error}"
+                                )
+                            });
+                        assert!(status.execution_id.is_some());
+                        assert!(status.wait_ms.is_some());
+                    }
+                    Some("get_editor_state") => {
+                        let arguments = example["arguments"].clone();
+                        let request: ConnectionRequest = serde_json::from_value(arguments)
+                            .unwrap_or_else(|error| {
+                                panic!("{label} get_editor_state example: {error}")
+                            });
+                        assert!(!request.connection_id.is_empty());
+                    }
+                    Some(other) => panic!("{label} documents unknown tool example {other}"),
+                    None => {
+                        let step: crate::server::debug::replay::Step =
+                            serde_json::from_value(example.clone()).unwrap_or_else(|error| {
+                                panic!("{label} step example does not deserialize: {error}")
+                            });
+                        assert!(matches!(
+                            step,
+                            crate::server::debug::replay::Step::Lua {
+                                auto_dismiss: Some(true),
+                                ..
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(doc.contains("omitted or"));
+        assert!(doc.contains("`auto` returns native JSON"));
     }
 
     #[test]

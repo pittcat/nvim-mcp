@@ -22,6 +22,12 @@ const LUA_RUNTIME_DEBUG: &str = include_str!("../../skills/shared/lua-runtime-de
 const LUA_RUNTIME_DEBUG_PATH: &str = "references/lua-runtime-debug.md";
 const INTERACTION_STATE: &str = include_str!("../../skills/shared/interaction-state.md");
 const INTERACTION_STATE_PATH: &str = "references/interaction-state.md";
+const CONNECTION_OPERATIONS: &str = include_str!("../../skills/shared/connection-operations.md");
+const CONNECTION_OPERATIONS_PATH: &str = "references/connection-operations.md";
+const AUTHORIZED_REPAIR: &str = include_str!("../../skills/shared/authorized-repair.md");
+const AUTHORIZED_REPAIR_PATH: &str = "references/authorized-repair.md";
+const ASYNC_EXECUTION: &str = include_str!("../../skills/shared/async-execution.md");
+const ASYNC_EXECUTION_PATH: &str = "references/async-execution.md";
 
 pub const SKILLS: &[Skill] = &[
     Skill {
@@ -44,6 +50,18 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: UI_AUTOMATION_PATH,
                 contents: UI_AUTOMATION,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
+            SkillFile {
+                relative_path: AUTHORIZED_REPAIR_PATH,
+                contents: AUTHORIZED_REPAIR,
+            },
+            SkillFile {
+                relative_path: ASYNC_EXECUTION_PATH,
+                contents: ASYNC_EXECUTION,
+            },
         ],
     },
     Skill {
@@ -58,6 +76,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
         ],
     },
     Skill {
@@ -71,6 +93,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: "references/symptoms.md",
                 contents: include_str!("../../skills/nvim-debug/references/symptoms.md"),
+            },
+            SkillFile {
+                relative_path: "references/plugin-state.md",
+                contents: include_str!("../../skills/nvim-debug/references/plugin-state.md"),
             },
             SkillFile {
                 relative_path: LIVE_DEBUG_PATH,
@@ -91,6 +117,18 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: UI_AUTOMATION_PATH,
                 contents: UI_AUTOMATION,
+            },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
+            SkillFile {
+                relative_path: AUTHORIZED_REPAIR_PATH,
+                contents: AUTHORIZED_REPAIR,
+            },
+            SkillFile {
+                relative_path: ASYNC_EXECUTION_PATH,
+                contents: ASYNC_EXECUTION,
             },
         ],
     },
@@ -150,6 +188,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: UI_AUTOMATION_PATH,
                 contents: UI_AUTOMATION,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
         ],
     },
     Skill {
@@ -172,6 +214,14 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: UI_AUTOMATION_PATH,
                 contents: UI_AUTOMATION,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
+            SkillFile {
+                relative_path: AUTHORIZED_REPAIR_PATH,
+                contents: AUTHORIZED_REPAIR,
+            },
         ],
     },
     Skill {
@@ -189,6 +239,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
             },
         ],
     },
@@ -212,6 +266,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
         ],
     },
     Skill {
@@ -234,6 +292,10 @@ pub const SKILLS: &[Skill] = &[
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
         ],
     },
     Skill {
@@ -251,6 +313,10 @@ pub const SKILLS: &[Skill] = &[
             SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
             },
         ],
     },
@@ -414,6 +480,158 @@ mod tests {
             assert!(shared.contents.contains("auto_dismiss"));
         }
         assert!(reference.expect("reference present").contains("draft"));
+    }
+
+    #[test]
+    fn connection_operations_is_distributed_to_every_skill() {
+        for skill in SKILLS {
+            let operations = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "references/connection-operations.md")
+                .unwrap_or_else(|| panic!("{} lacks connection-operations", skill.name));
+            assert!(operations.contents.contains("Remote hosts over SSH"));
+            assert!(operations.contents.contains("Quickfix and review lists"));
+            assert!(operations.contents.contains("Review marks"));
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            assert!(
+                skill_md.contains("references/connection-operations.md"),
+                "{} SKILL.md must point to connection operations",
+                skill.name
+            );
+        }
+    }
+
+    #[test]
+    fn repair_async_and_plugin_state_references_follow_role_matrix() {
+        for name in ["nvim-mcp", "nvim-debug", "nvim-config-fix"] {
+            let skill = SKILLS.iter().find(|skill| skill.name == name).unwrap();
+            let repair = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "references/authorized-repair.md")
+                .unwrap_or_else(|| panic!("{name} lacks authorized-repair"));
+            assert!(repair.contents.contains("nvim-config-fix"));
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            assert!(
+                skill_md.contains("references/authorized-repair.md"),
+                "{name} SKILL.md must point to authorized-repair"
+            );
+        }
+        for name in ["nvim-mcp", "nvim-debug"] {
+            let skill = SKILLS.iter().find(|skill| skill.name == name).unwrap();
+            let async_guide = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "references/async-execution.md")
+                .unwrap_or_else(|| panic!("{name} lacks async-execution"));
+            assert!(async_guide.contents.contains("interaction-state.md"));
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            assert!(
+                skill_md.contains("references/async-execution.md"),
+                "{name} SKILL.md must point to async-execution"
+            );
+        }
+        for skill in SKILLS {
+            let has_async = skill
+                .files
+                .iter()
+                .any(|file| file.relative_path == "references/async-execution.md");
+            assert_eq!(
+                has_async,
+                matches!(skill.name, "nvim-mcp" | "nvim-debug"),
+                "{} async-execution distribution",
+                skill.name
+            );
+            let has_repair = skill
+                .files
+                .iter()
+                .any(|file| file.relative_path == "references/authorized-repair.md");
+            assert_eq!(
+                has_repair,
+                matches!(skill.name, "nvim-mcp" | "nvim-debug" | "nvim-config-fix"),
+                "{} authorized-repair distribution",
+                skill.name
+            );
+            let skill_md = skill
+                .files
+                .iter()
+                .find(|file| file.relative_path == "SKILL.md")
+                .unwrap()
+                .contents;
+            if skill.name == "nvim-config-fix" {
+                assert!(!skill_md.contains("references/async-execution.md"));
+                assert!(!skill_md.contains("references/interaction-state.md"));
+            }
+        }
+        let debug = SKILLS
+            .iter()
+            .find(|skill| skill.name == "nvim-debug")
+            .unwrap();
+        let plugin_state = debug
+            .files
+            .iter()
+            .find(|file| file.relative_path == "references/plugin-state.md")
+            .expect("nvim-debug ships plugin-state");
+        for needle in ["observed", "inferred", "unknown", "format", "timeout_ms"] {
+            assert!(plugin_state.contents.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn static_diagnostic_loading_stays_below_baseline() {
+        let debug = SKILLS
+            .iter()
+            .find(|skill| skill.name == "nvim-debug")
+            .unwrap();
+        let skill_md = debug
+            .files
+            .iter()
+            .find(|file| file.relative_path == "SKILL.md")
+            .unwrap();
+        let lines = skill_md.contents.lines().count();
+        assert!(
+            (80..=120).contains(&lines),
+            "nvim-debug SKILL.md has {lines} lines; expected 80-120"
+        );
+        let required = [
+            "SKILL.md",
+            "references/connection-safety.md",
+            "references/symptoms.md",
+            "references/plugin-state.md",
+            "references/connection-operations.md",
+        ];
+        let total: usize = required
+            .iter()
+            .map(|path| {
+                debug
+                    .files
+                    .iter()
+                    .find(|file| file.relative_path == *path)
+                    .unwrap_or_else(|| panic!("missing {path}"))
+                    .contents
+                    .len()
+            })
+            .sum();
+        assert!(
+            total < 36_423,
+            "static diagnostic loading is {total} bytes; baseline is 36,423"
+        );
     }
 
     #[test]

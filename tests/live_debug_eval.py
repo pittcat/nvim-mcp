@@ -381,9 +381,37 @@ def check_artifacts() -> None:
         "Remote and runtime capability checks" in nvim_mcp,
         "nvim-mcp skill lacks remote/capability guidance",
     )
+    operations = (SKILLS / "shared" / "connection-operations.md").read_text(encoding="utf-8")
+    require(
+        "Live capture consent" in operations,
+        "connection-operations lacks live capture consent",
+    )
+    require(
+        "Remote hosts over SSH" in operations,
+        "connection-operations lacks remote SSH rules",
+    )
     safety = (SKILLS / "shared" / "connection-safety.md").read_text(encoding="utf-8")
-    require("Live capture consent" in safety, "connection-safety lacks live capture consent")
-    require("Remote hosts over SSH" in safety, "connection-safety lacks remote SSH rules")
+    require("debug_session" in safety, "connection-safety lacks live capture capability rule")
+    require(
+        "references/connection-operations.md" in safety,
+        "connection-safety does not point to connection operations",
+    )
+    repair = (SKILLS / "shared" / "authorized-repair.md").read_text(encoding="utf-8")
+    async_guide = (SKILLS / "shared" / "async-execution.md").read_text(encoding="utf-8")
+    require("nvim-config-fix" in repair, "authorized-repair lacks handoff roles")
+    require("interaction-state.md" in async_guide, "async-execution does not link interaction-state")
+    require(
+        "references/authorized-repair.md" in nvim_debug,
+        "nvim-debug does not reference authorized-repair",
+    )
+    require(
+        "references/async-execution.md" in nvim_debug,
+        "nvim-debug does not reference async-execution",
+    )
+    require(
+        "references/connection-operations.md" in nvim_debug,
+        "nvim-debug does not reference connection-operations",
+    )
     ui = (SKILLS / "shared" / "ui-automation.md").read_text(encoding="utf-8")
     require("Live capture UI scope" in ui, "ui-automation lacks live capture scope")
     # P1 guidance still must not promise an interactive DAP pause.
