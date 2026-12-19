@@ -3,14 +3,14 @@
 
 #![allow(clippy::await_holding_lock)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rmcp::serde_json::{Value, json};
 use tracing_test::traced_test;
 
 use super::profile::{ProfileOptions, run_profile};
 use super::replay::Step;
-use super::sandbox::{Sandbox, SandboxMode, SandboxSpec, copy_tree};
+use super::sandbox::{Sandbox, SandboxMode, SandboxSpec, UiBackend, copy_tree};
 use super::test_support::*;
 
 async fn create(service: &Mcp, arguments: Value) -> Result<Value, ToolError> {
@@ -8539,6 +8539,420 @@ async fn test_p2_u6_cancel_after_spawn_before_registration_reaps_child() -> Test
         private_dirs()?,
         dirs_before,
         "cancelled launch leaked its private directory"
+    );
+    Ok(())
+}
+
+// =============================================================================
+// U1: guarded prompt recovery in a real persistent UI
+// =============================================================================
+
+const PROMPT_IDENTITY_LUA: &str = r#"
+local mode = vim.api.nvim_get_mode()
+return {
+    mode = mode.mode,
+    blocking = mode.blocking,
+    mode1 = vim.fn.mode(1),
+    statusmsg = tostring(vim.v.statusmsg or ""),
+    window = vim.api.nvim_get_current_win(),
+    buffer = vim.api.nvim_get_current_buf(),
+    prompt_sequence = _G.PromptFixture.snapshot().prompt_sequence,
+}
+"#;
+
+const PROMPT_GUARD_CONSUME_LUA: &str = r#"
+local params = vim.json.decode(...)
+local expected = params.expected or {}
+local function read()
+    local mode = vim.api.nvim_get_mode()
+    return {
+        mode = mode.mode,
+        blocking = mode.blocking,
+        mode1 = vim.fn.mode(1),
+        statusmsg = tostring(vim.v.statusmsg or ""),
+        window = vim.api.nvim_get_current_win(),
+        buffer = vim.api.nvim_get_current_buf(),
+        prompt_sequence = _G.PromptFixture.snapshot().prompt_sequence,
+    }
+end
+local current = read()
+for _, key in ipairs({
+    "mode",
+    "blocking",
+    "mode1",
+    "statusmsg",
+    "window",
+    "buffer",
+    "prompt_sequence",
+}) do
+    if current[key] ~= expected[key] then
+        return {
+            performed = false,
+            reason = "prompt_changed",
+            current = current,
+            expected = expected,
+        }
+    end
+end
+if current.mode ~= "r" then
+    return { performed = false, reason = "not_hit_enter", current = current }
+end
+local again = read()
+if again.mode ~= current.mode
+    or again.blocking ~= current.blocking
+    or again.prompt_sequence ~= current.prompt_sequence
+    or again.statusmsg ~= current.statusmsg
+then
+    return {
+        performed = false,
+        reason = "prompt_changed_during_check",
+        current = again,
+    }
+end
+vim.api.nvim_input("\r")
+return { performed = true, sent = "\r", identity = current }
+"#;
+
+async fn prompt_sandbox(token: &str) -> Result<Sandbox, Box<dyn std::error::Error>> {
+    let config = token_dir(token);
+    let fixture_path = fixture("debug/prompt_fixture.lua");
+    std::fs::write(
+        config.path().join("init.lua"),
+        format!(
+            "package.loaded['prompt_fixture'] = dofile({fixture_path:?})\n_G.PromptFixture = require('prompt_fixture')\n"
+        ),
+    )?;
+    let spec = SandboxSpec {
+        mode: Some(SandboxMode::UserConfig),
+        config_path: Some(config.path().to_path_buf()),
+        ui_backend: Some(UiBackend::Persistent),
+        cols: Some(80),
+        rows: Some(24),
+        ..Default::default()
+    };
+    Sandbox::create(token, &spec, &Default::default())
+        .await
+        .map_err(|error| format!("sandbox did not start: {error}").into())
+}
+
+async fn prompt_identity(sandbox: &Sandbox) -> Result<Value, String> {
+    sandbox
+        .eval(PROMPT_IDENTITY_LUA, &json!({}), Duration::from_secs(2))
+        .await
+}
+
+async fn wait_for_prompt_mode(sandbox: &Sandbox, wanted: &str) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last;
+    loop {
+        match prompt_identity(sandbox).await {
+            Ok(state) => {
+                if state["mode"] == wanted {
+                    return Ok(state);
+                }
+                last = state;
+            }
+            Err(error) => {
+                last = json!({ "probe_error": error });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "mode {wanted} was not observed within 5s; last state: {last}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn prompt_guard_consume(sandbox: &Sandbox, expected: &Value) -> Result<Value, String> {
+    sandbox
+        .eval(
+            PROMPT_GUARD_CONSUME_LUA,
+            &json!({ "expected": expected }),
+            Duration::from_secs(2),
+        )
+        .await
+}
+
+async fn prompt_snapshot(sandbox: &Sandbox) -> Result<Value, String> {
+    sandbox
+        .eval(
+            "return _G.PromptFixture.snapshot()",
+            &json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+}
+
+async fn prompt_input(sandbox: &Sandbox, keys: &str) -> Result<Value, String> {
+    sandbox
+        .eval(
+            "local params = vim.json.decode(...); vim.api.nvim_input(params.keys); return { sent = params.keys }",
+            &json!({ "keys": keys }),
+            Duration::from_secs(2),
+        )
+        .await
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_u1_prompt_fixture_manual_release_preserves_single_effect() -> TestResult {
+    let _serial = serial();
+    let dirs_before = private_dirs()?;
+    let sandbox = prompt_sandbox("prompt-manual").await?;
+
+    // Proof of the controlled UI boundary: exactly one external UI, the
+    // default one-line command area and no terminal attached to the sandbox.
+    let boundary = sandbox
+        .eval(
+            r#"
+local channels = vim.api.nvim_list_chans()
+local rpc = 0
+for _, channel in ipairs(channels) do
+    if channel.rpc then
+        rpc = rpc + 1
+    end
+end
+return {
+    ui_count = #vim.api.nvim_list_uis(),
+    rpc_channels = rpc,
+    cmdheight = vim.o.cmdheight,
+    terminal_buffers = #vim.tbl_filter(function(buf)
+        return vim.bo[buf].buftype == "terminal"
+    end, vim.api.nvim_list_bufs()),
+}
+"#,
+            &json!({}),
+            Duration::from_secs(2),
+        )
+        .await?;
+    assert_eq!(boundary["ui_count"], json!(1), "{boundary}");
+    assert_eq!(boundary["cmdheight"], json!(1), "{boundary}");
+    assert_eq!(boundary["terminal_buffers"], json!(0), "{boundary}");
+
+    let started = Instant::now();
+    let (rpc, observed) = tokio::join!(
+        async {
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.update()",
+                    &json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+        },
+        async {
+            let identity = wait_for_prompt_mode(&sandbox, "r").await?;
+            let prompt_at = started.elapsed();
+            let during = prompt_snapshot(&sandbox).await?;
+            let output_at = started.elapsed();
+            prompt_input(&sandbox, "\r").await?;
+            Ok::<_, String>((identity, during, prompt_at, output_at))
+        }
+    );
+    let returned_at = started.elapsed();
+
+    let (identity, during, prompt_at, output_at) = observed?;
+    let value = rpc?;
+    assert_eq!(value, json!(1), "the Lua call returns its own result");
+    assert_eq!(identity["mode"], json!("r"), "{identity}");
+    assert_eq!(identity["blocking"], json!(false), "{identity}");
+    // The side effect was visible while the original RPC was still pending.
+    assert_eq!(during["updates"], json!(1), "{during}");
+    assert!(prompt_at <= output_at && output_at <= returned_at);
+    // The prompt is gone and no input leaked into a later prompt.
+    let after = wait_for_prompt_mode(&sandbox, "n").await?;
+    assert_eq!(after["prompt_sequence"], json!(1), "{after}");
+    assert_eq!(prompt_snapshot(&sandbox).await?["updates"], json!(1));
+    drop(sandbox);
+    assert!(private_dirs()? <= dirs_before, "private directories leaked");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_u1_guarded_dismissal_consumes_once_and_leaves_next_selector_empty() -> TestResult {
+    let _serial = serial();
+    let sandbox = prompt_sandbox("prompt-auto").await?;
+
+    let (rpc, dismissed) = tokio::join!(
+        async {
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.update()",
+                    &json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+        },
+        async {
+            let first = wait_for_prompt_mode(&sandbox, "r").await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let confirmation = prompt_identity(&sandbox).await?;
+            assert_eq!(confirmation["mode"], json!("r"), "{confirmation}");
+            assert_eq!(
+                confirmation["prompt_sequence"], first["prompt_sequence"],
+                "the prompt must remain the same one"
+            );
+            prompt_guard_consume(&sandbox, &confirmation).await
+        }
+    );
+    assert_eq!(rpc?, json!(1));
+    let action = dismissed?;
+    assert_eq!(action["performed"], json!(true), "{action}");
+    assert_eq!(action["sent"], json!("\r"), "{action}");
+    assert_eq!(action["identity"]["mode"], json!("r"), "{action}");
+    wait_for_prompt_mode(&sandbox, "n").await?;
+
+    // The very next confirmation selector must stay unanswered: the guarded
+    // action is consumed once and never answers a new prompt.
+    sandbox
+        .eval(
+            "return _G.PromptFixture.schedule_confirm(50)",
+            &json!({}),
+            Duration::from_secs(2),
+        )
+        .await?;
+    let selector = wait_for_prompt_mode(&sandbox, "r?").await?;
+    assert_eq!(selector["mode"], json!("r?"), "{selector}");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let snapshot = prompt_snapshot(&sandbox).await?;
+    assert_eq!(snapshot["confirms"], json!(1), "{snapshot}");
+    assert!(
+        snapshot["confirm_choice"].is_null(),
+        "the selector must remain unselected: {snapshot}"
+    );
+    // Clean up the open selector without choosing an option.
+    prompt_input(&sandbox, "\u{1b}").await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let final_snapshot = prompt_snapshot(&sandbox).await?;
+    assert_eq!(
+        final_snapshot["updates"],
+        json!(1),
+        "the update must have run exactly once: {final_snapshot}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_u1_stale_guarded_action_refuses_manual_second_and_switched_prompts() -> TestResult {
+    let _serial = serial();
+    let sandbox = prompt_sandbox("prompt-stale").await?;
+
+    // Case 1: manual Enter arrives before the guarded action.
+    let (rpc, stale) = tokio::join!(
+        async {
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.update()",
+                    &json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+        },
+        async {
+            let first = wait_for_prompt_mode(&sandbox, "r").await?;
+            prompt_input(&sandbox, "\r").await?;
+            wait_for_prompt_mode(&sandbox, "n").await?;
+            let result = prompt_guard_consume(&sandbox, &first).await?;
+            Ok::<_, String>((first, result))
+        }
+    );
+    assert_eq!(rpc?, json!(1));
+    let (first_identity, rejected) = stale?;
+    assert_eq!(rejected["performed"], json!(false), "{rejected}");
+    assert_eq!(rejected["reason"], json!("prompt_changed"), "{rejected}");
+    assert_eq!(prompt_snapshot(&sandbox).await?["updates"], json!(1));
+
+    // Case 2: a second prompt with the same fixture text appears before the
+    // stale action runs; the prompt sequence rejects the old identity.
+    let (rpc, second) = tokio::join!(
+        async {
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.message()",
+                    &json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+        },
+        async {
+            let second = wait_for_prompt_mode(&sandbox, "r").await?;
+            assert_ne!(
+                second["prompt_sequence"], first_identity["prompt_sequence"],
+                "second prompt must have a new sequence"
+            );
+            let result = prompt_guard_consume(&sandbox, &first_identity).await?;
+            assert_eq!(result["performed"], json!(false), "{result}");
+            assert_eq!(result["reason"], json!("prompt_changed"), "{result}");
+            // The second prompt is still waiting; release it manually.
+            prompt_input(&sandbox, "\r").await?;
+            Ok::<_, String>(())
+        }
+    );
+    rpc?;
+    second?;
+    wait_for_prompt_mode(&sandbox, "n").await?;
+
+    // Case 3: a scheduled confirmation selector replaces a verified candidate
+    // while the guarded decision is in flight.
+    let (rpc, switched) = tokio::join!(
+        async {
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.update()",
+                    &json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+        },
+        async {
+            let candidate = wait_for_prompt_mode(&sandbox, "r").await?;
+            sandbox
+                .eval(
+                    "return _G.PromptFixture.schedule_confirm(80)",
+                    &json!({}),
+                    Duration::from_secs(2),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let current = prompt_identity(&sandbox).await?;
+            let result = prompt_guard_consume(&sandbox, &candidate).await?;
+            assert_eq!(result["performed"], json!(false), "{result}");
+            assert_eq!(result["reason"], json!("prompt_changed"), "{result}");
+            assert_eq!(current["mode"], json!("r?"), "{current}");
+            // The confirmation selector has received no automatic choice.
+            let unanswered = prompt_snapshot(&sandbox).await?;
+            assert_eq!(unanswered["confirms"], json!(1), "{unanswered}");
+            assert!(
+                unanswered["confirm_choice"].is_null(),
+                "the selector must stay unanswered: {unanswered}"
+            );
+            // Cancel the selector, then release any remaining hit-enter prompt.
+            prompt_input(&sandbox, "\u{1b}").await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if prompt_identity(&sandbox).await?["mode"] == json!("r") {
+                prompt_input(&sandbox, "\r").await?;
+            }
+            Ok::<_, String>(())
+        }
+    );
+    assert_eq!(rpc?, json!(2), "the original update result is preserved");
+    switched?;
+    wait_for_prompt_mode(&sandbox, "n").await?;
+    let final_snapshot = prompt_snapshot(&sandbox).await?;
+    assert_eq!(final_snapshot["updates"], json!(2), "{final_snapshot}");
+    assert_ne!(
+        final_snapshot["confirm_choice"],
+        json!(1),
+        "the selector must not receive an automatic Yes: {final_snapshot}"
+    );
+    assert_ne!(
+        final_snapshot["confirm_choice"],
+        json!(2),
+        "the selector must not receive an automatic No: {final_snapshot}"
     );
     Ok(())
 }
