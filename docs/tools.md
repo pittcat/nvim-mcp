@@ -105,6 +105,18 @@ an error indicating the connection was not found.
 All tools below require a `connection_id` parameter from the connection
 establishment phase:
 
+- **`get_editor_state`**: Observe the editor mode without executing Lua or sending input
+  - Parameters: `connection_id` (string)
+  - Uses one coalesced fast `nvim_get_mode` request with a 200 ms budget and
+    appends best-effort read-only window metadata
+  - Returns separate `connection`, `probe`, `editor`, `windows` and `evidence`
+    sections with `observed`, `inferred` and `unknown` labels and a sample time
+  - `r` is reported as a hit-enter candidate only; `rm` (pager), `r?` (confirm)
+    and `c` (command line) are never auto-answered, and no execution is
+    attributed without an `execution_id`
+  - A probe timeout returns `probe.status: "timeout"` and an unknown editor
+    state; a lost connection returns `connection_lost`
+
 ### Navigation and Positioning
 
 - **`navigate`**: Navigate to a specific position in the current buffer or open

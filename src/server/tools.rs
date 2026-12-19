@@ -679,6 +679,149 @@ impl NeovimMcpServer {
         Ok(CallToolResult::success(vec![Content::json(report)?]))
     }
 
+    #[tool(
+        description = "Observe the editor mode with a coalesced fast nvim_get_mode probe (200 ms budget) and optional window metadata; reports observed, inferred and unknown evidence and never sends input or attributes the prompt to an execution"
+    )]
+    #[instrument(skip_all)]
+    pub async fn get_editor_state(
+        &self,
+        Parameters(ConnectionRequest { connection_id }): Parameters<ConnectionRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let context_id = connection_context_id(&connection_id, "get_editor_state");
+        let pinned = self.get_connection_pinned(&connection_id)?;
+        let budget = std::time::Duration::from_millis(200);
+        let mode_result = pinned.client.get_editor_mode(budget).await;
+        let sampled_at_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+
+        let mut observed = Vec::new();
+        let mut inferred = Vec::new();
+        let mut unknown = Vec::new();
+        let mut warnings = Vec::new();
+        let (probe_status, editor) = match mode_result {
+            Ok(mode) => {
+                observed.push("nvim_get_mode");
+                let interpretation = interpret_editor_mode(&mode.mode, mode.blocking);
+                inferred.push("mode_interpretation");
+                (
+                    "observed",
+                    serde_json::json!({
+                        "status": "observed",
+                        "raw": {
+                            "mode": mode.mode,
+                            "blocking": mode.blocking,
+                        },
+                        "interpretation": interpretation,
+                    }),
+                )
+            }
+            Err(crate::neovim::NeovimError::Timeout(message)) => {
+                unknown.push("editor_mode");
+                warnings.push(message.clone());
+                (
+                    "timeout",
+                    serde_json::json!({
+                        "status": "unknown",
+                        "raw": null,
+                        "interpretation": {
+                            "kind": "unknown",
+                            "observed_mode": null,
+                            "blocking": null,
+                            "requires_user_input": null,
+                            "auto_dismiss_candidate": false,
+                            "source": "unknown",
+                            "reason": message,
+                        },
+                    }),
+                )
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let kind = error.kind();
+                let data = serde_json::json!({
+                    "error_type": kind,
+                    "connection_id": connection_id,
+                    "generation": pinned.generation,
+                    "source": "nvim_get_mode",
+                    "observed": observed,
+                    "inferred": inferred,
+                    "unknown": ["editor_mode"],
+                });
+                return Err(match error {
+                    crate::neovim::NeovimError::Connection(_) => {
+                        McpError::invalid_request(message, Some(data))
+                    }
+                    _ => McpError::internal_error(message, Some(data)),
+                });
+            }
+        };
+
+        // Optional metadata clue. Failure only marks the clue unknown; it
+        // never changes the fast mode evidence or blocks the fast path.
+        let windows = match pinned
+            .client
+            .execute_lua_bounded(
+                EDITOR_WINDOW_CLUES_LUA,
+                Vec::new(),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+        {
+            Ok(value) => match editor_window_clues(&value) {
+                Some(clues) => {
+                    observed.push("window_metadata");
+                    clues
+                }
+                None => {
+                    unknown.push("window_metadata");
+                    serde_json::json!({
+                        "status": "unknown",
+                        "reason": "window metadata response was not recognized",
+                        "source": "unknown",
+                    })
+                }
+            },
+            Err(error) => {
+                unknown.push("window_metadata");
+                serde_json::json!({
+                    "status": "unknown",
+                    "reason": error.kind(),
+                    "source": "unknown",
+                })
+            }
+        };
+
+        let target = pinned.client.target().or_else(|| {
+            self.connection_snapshot(&connection_id)
+                .and_then(|snapshot| snapshot.target)
+        });
+        let payload = serde_json::json!({
+            "connection": {
+                "connection_id": connection_id,
+                "generation": pinned.generation,
+                "target": target,
+                "state": "connected",
+                "source": "observed",
+            },
+            "probe": {
+                "source": "nvim_get_mode",
+                "status": probe_status,
+                "budget_ms": 200,
+                "sampled_at_ms": sampled_at_ms,
+            },
+            "editor": editor,
+            "windows": windows,
+            "execution": null,
+            "evidence": {
+                "observed": observed,
+                "inferred": inferred,
+                "unknown": unknown,
+            },
+            "warnings": warnings,
+        });
+        tracing::debug!(context_id = %context_id, "Editor state sampled: {}", probe_status);
+        Ok(CallToolResult::success(vec![Content::json(payload)?]))
+    }
+
     #[tool(description = "List all open buffers")]
     #[instrument(skip_all)]
     pub async fn list_buffers(
@@ -935,6 +1078,115 @@ impl NeovimMcpServer {
     }
 }
 
+const EDITOR_WINDOW_CLUES_LUA: &str = r#"
+local floating = {}
+for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local ok, config = pcall(vim.api.nvim_win_get_config, win)
+    if ok and config.relative ~= nil and config.relative ~= "" then
+        table.insert(floating, { window = win, relative = config.relative })
+    end
+end
+local cmdline_type = vim.fn.getcmdtype()
+return vim.json.encode({
+    floating_windows = #floating,
+    floating = floating,
+    cmdline_type = cmdline_type,
+    cmdline_visible = cmdline_type ~= "",
+    current_window = vim.api.nvim_get_current_win(),
+    tabpage = vim.api.nvim_get_current_tabpage(),
+})
+"#;
+
+/// Interpret a raw `nvim_get_mode` result without guessing prompt ownership.
+pub(crate) fn interpret_editor_mode(mode: &str, blocking: bool) -> serde_json::Value {
+    let (kind, requires_user_input, reason) = match mode {
+        "r" => (
+            "hit_enter_candidate",
+            true,
+            "a native hit-enter prompt candidate; ownership is not established by this probe",
+        ),
+        "rm" => (
+            "pager",
+            true,
+            "a native pager prompt; always handed to the user",
+        ),
+        "r?" => (
+            "confirm",
+            true,
+            "a native confirmation selector; always handed to the user",
+        ),
+        "c" => (
+            "command_line",
+            true,
+            "the command line may be interactive; this is only a clue",
+        ),
+        "n" | "no" | "nov" | "noV" | "noC" | "nt" | "ntT" | "niI" | "niR" | "niV" | "i" | "ic"
+        | "ix" | "R" | "Rv" | "v" | "V" | "\x16" | "s" | "S" | "\x13" | "t" => (
+            "no_native_prompt",
+            false,
+            "no native hit-enter prompt observed",
+        ),
+        _ => (
+            "unknown_mode",
+            false,
+            "mode string preserved without guessing interaction",
+        ),
+    };
+    serde_json::json!({
+        "kind": kind,
+        "observed_mode": mode,
+        "blocking": blocking,
+        "requires_user_input": requires_user_input,
+        "auto_dismiss_candidate": mode == "r",
+        "source": "observed",
+        "basis": "nvim_get_mode",
+        "reason": reason,
+    })
+}
+
+fn editor_window_clues(value: &rmpv::Value) -> Option<serde_json::Value> {
+    let text = value.as_str()?;
+    let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = parsed.as_object()?;
+    let floating_windows = object.get("floating_windows")?.as_u64()?;
+    let cmdline_visible = object.get("cmdline_visible")?.as_bool()?;
+    let cmdline_type = object
+        .get("cmdline_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let current_window = object
+        .get("current_window")
+        .and_then(|value| value.as_u64());
+    let tabpage = object.get("tabpage").and_then(|value| value.as_u64());
+    let mut floating = Vec::new();
+    if let Some(items) = object.get("floating").and_then(|value| value.as_array()) {
+        for item in items.iter().take(16) {
+            let Some(window) = item.get("window").and_then(|value| value.as_u64()) else {
+                continue;
+            };
+            let relative = item
+                .get("relative")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            floating.push(serde_json::json!({
+                "window": window,
+                "relative": relative,
+            }));
+        }
+    }
+    Some(serde_json::json!({
+        "status": "observed",
+        "floating_windows": floating_windows,
+        "floating": floating,
+        "cmdline_visible": cmdline_visible,
+        "cmdline_type": cmdline_type,
+        "current_window": current_window,
+        "tabpage": tabpage,
+        "source": "observed",
+        "basis": "nvim_list_wins, nvim_win_get_config and getcmdtype metadata",
+    }))
+}
+
 /// Build tool router for NeovimMcpServer
 pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
     let mut router = NeovimMcpServer::tool_router();
@@ -945,6 +1197,7 @@ pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::neovim::EditorMode;
 
     #[test]
     fn skills_only_name_existing_tools_and_parameters() {
@@ -1689,6 +1942,279 @@ mod tests {
             block.push('\n');
         }
         assert!(examples >= 1, "setup guide has no read example");
+    }
+
+    enum ModeBehavior {
+        Mode(EditorMode, Option<serde_json::Value>),
+        Timeout,
+        ConnectionLost,
+        ApiError,
+    }
+
+    struct EditorStateStub {
+        behavior: ModeBehavior,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::neovim::NeovimClientTrait for EditorStateStub {
+        fn target(&self) -> Option<String> {
+            Some("/tmp/editor-state-stub.sock".to_string())
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn disconnect(&self) -> Result<String, crate::neovim::NeovimError> {
+            Ok("disconnected".to_string())
+        }
+
+        async fn get_buffers(
+            &self,
+        ) -> Result<Vec<crate::neovim::client::BufferInfo>, crate::neovim::NeovimError> {
+            Ok(Vec::new())
+        }
+
+        async fn execute_lua(
+            &self,
+            _code: &str,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            Ok(rmpv::Value::Nil)
+        }
+
+        async fn execute_lua_with_args(
+            &self,
+            _code: &str,
+            _args: Vec<rmpv::Value>,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            Ok(rmpv::Value::Nil)
+        }
+
+        async fn execute_lua_bounded(
+            &self,
+            _code: &str,
+            _args: Vec<rmpv::Value>,
+            _timeout: std::time::Duration,
+        ) -> Result<rmpv::Value, crate::neovim::NeovimError> {
+            match &self.behavior {
+                ModeBehavior::Mode(_, Some(clues)) => Ok(rmpv::Value::from(clues.to_string())),
+                ModeBehavior::Mode(_, None) => Err(crate::neovim::NeovimError::Api(
+                    "window metadata unavailable".to_string(),
+                )),
+                ModeBehavior::Timeout => Err(crate::neovim::NeovimError::Timeout(
+                    "window probe timed out".to_string(),
+                )),
+                ModeBehavior::ConnectionLost | ModeBehavior::ApiError => Err(
+                    crate::neovim::NeovimError::Connection("window channel lost".to_string()),
+                ),
+            }
+        }
+
+        async fn get_editor_mode(
+            &self,
+            _budget: std::time::Duration,
+        ) -> Result<crate::neovim::EditorMode, crate::neovim::NeovimError> {
+            match &self.behavior {
+                ModeBehavior::Mode(mode, _) => Ok(mode.clone()),
+                ModeBehavior::Timeout => Err(crate::neovim::NeovimError::Timeout(
+                    "mode probe did not answer within 200 ms".to_string(),
+                )),
+                ModeBehavior::ConnectionLost => Err(crate::neovim::NeovimError::Connection(
+                    "Neovim connection lost".to_string(),
+                )),
+                ModeBehavior::ApiError => Err(crate::neovim::NeovimError::Api(
+                    "nvim_get_mode failed".to_string(),
+                )),
+            }
+        }
+
+        async fn wait_for_notification(
+            &self,
+            notification_name: &str,
+            _timeout_ms: u64,
+        ) -> Result<crate::neovim::client::Notification, crate::neovim::NeovimError> {
+            Ok(crate::neovim::client::Notification {
+                name: notification_name.to_string(),
+                args: Vec::new(),
+                timestamp: std::time::SystemTime::now(),
+            })
+        }
+
+        async fn navigate(
+            &self,
+            _document: crate::neovim::DocumentIdentifier,
+            _position: crate::neovim::Position,
+        ) -> Result<crate::neovim::client::NavigateResult, crate::neovim::NeovimError> {
+            Err(crate::neovim::NeovimError::Api("stub".to_string()))
+        }
+
+        async fn read_document(
+            &self,
+            _document: crate::neovim::DocumentIdentifier,
+            _start: i64,
+            _end: i64,
+        ) -> Result<String, crate::neovim::NeovimError> {
+            Ok(String::new())
+        }
+    }
+
+    fn editor_state_payload(result: &CallToolResult) -> serde_json::Value {
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .expect("text content");
+        serde_json::from_str(&text).expect("JSON payload")
+    }
+
+    #[tokio::test]
+    async fn test_get_editor_state_reports_observed_timeout_and_error_separately() {
+        let router = build_tool_router();
+        assert!(
+            router
+                .list_all()
+                .iter()
+                .any(|tool| tool.name == "get_editor_state"),
+            "get_editor_state must be registered as a static tool"
+        );
+
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        server.install_client(
+            "observed",
+            Arc::new(EditorStateStub {
+                behavior: ModeBehavior::Mode(
+                    EditorMode {
+                        mode: "r".to_string(),
+                        blocking: false,
+                    },
+                    Some(serde_json::json!({
+                        "floating_windows": 0,
+                        "floating": [],
+                        "cmdline_type": "",
+                        "cmdline_visible": false,
+                        "current_window": 1000,
+                        "tabpage": 1
+                    })),
+                ),
+            }),
+        );
+        let result = server
+            .get_editor_state(Parameters(ConnectionRequest {
+                connection_id: "observed".to_string(),
+            }))
+            .await
+            .unwrap();
+        let payload = editor_state_payload(&result);
+        assert_eq!(payload["probe"]["status"], "observed");
+        assert_eq!(
+            payload["editor"]["interpretation"]["kind"],
+            "hit_enter_candidate"
+        );
+        assert_eq!(
+            payload["editor"]["interpretation"]["auto_dismiss_candidate"],
+            true
+        );
+        assert_eq!(payload["editor"]["interpretation"]["observed_mode"], "r");
+        assert_eq!(payload["windows"]["status"], "observed");
+        assert_eq!(payload["execution"], serde_json::Value::Null);
+        assert_eq!(
+            payload["evidence"]["observed"],
+            serde_json::json!(["nvim_get_mode", "window_metadata"])
+        );
+
+        // An unknown mode is preserved verbatim and never treated as a prompt.
+        server.install_client(
+            "custom",
+            Arc::new(EditorStateStub {
+                behavior: ModeBehavior::Mode(
+                    EditorMode {
+                        mode: "zq".to_string(),
+                        blocking: true,
+                    },
+                    None,
+                ),
+            }),
+        );
+        let custom = server
+            .get_editor_state(Parameters(ConnectionRequest {
+                connection_id: "custom".to_string(),
+            }))
+            .await
+            .unwrap();
+        let payload = editor_state_payload(&custom);
+        assert_eq!(payload["editor"]["raw"]["mode"], "zq");
+        assert_eq!(payload["editor"]["interpretation"]["kind"], "unknown_mode");
+        assert_eq!(
+            payload["editor"]["interpretation"]["auto_dismiss_candidate"],
+            false
+        );
+        assert_eq!(payload["windows"]["status"], "unknown");
+        assert_eq!(payload["probe"]["status"], "observed");
+
+        // Timeout is an unknown observation, not a failed connection.
+        server.install_client(
+            "timeout",
+            Arc::new(EditorStateStub {
+                behavior: ModeBehavior::Timeout,
+            }),
+        );
+        let timed = server
+            .get_editor_state(Parameters(ConnectionRequest {
+                connection_id: "timeout".to_string(),
+            }))
+            .await
+            .unwrap();
+        let payload = editor_state_payload(&timed);
+        assert_eq!(payload["probe"]["status"], "timeout");
+        assert_eq!(payload["editor"]["status"], "unknown");
+        assert_eq!(payload["editor"]["interpretation"]["kind"], "unknown");
+        assert_eq!(payload["connection"]["state"], "connected");
+
+        // Lost connection and API failure map to distinct error kinds.
+        for (connection_id, behavior, expected) in [
+            ("lost", ModeBehavior::ConnectionLost, "connection_lost"),
+            ("api", ModeBehavior::ApiError, "api_error"),
+        ] {
+            server.install_client(connection_id, Arc::new(EditorStateStub { behavior }));
+            let error = server
+                .get_editor_state(Parameters(ConnectionRequest {
+                    connection_id: connection_id.to_string(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data.get("error_type")),
+                Some(&serde_json::json!(expected)),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data.get("source")),
+                Some(&serde_json::json!("nvim_get_mode"))
+            );
+        }
+    }
+
+    #[test]
+    fn test_editor_mode_interpretation_table() {
+        for (mode, kind) in [
+            ("r", "hit_enter_candidate"),
+            ("rm", "pager"),
+            ("r?", "confirm"),
+            ("c", "command_line"),
+            ("n", "no_native_prompt"),
+            ("i", "no_native_prompt"),
+            ("unknown-style", "unknown_mode"),
+        ] {
+            let interpretation = interpret_editor_mode(mode, false);
+            assert_eq!(interpretation["kind"], kind, "{mode}");
+            assert_eq!(interpretation["observed_mode"], mode);
+            assert_eq!(
+                interpretation["auto_dismiss_candidate"],
+                mode == "r",
+                "{mode}"
+            );
+        }
     }
 
     #[test]

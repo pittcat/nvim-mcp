@@ -2164,3 +2164,118 @@ async fn test_read_document_empty_chinese_and_unsaved_buffers() {
         );
     }
 }
+
+// =============================================================================
+// Fast editor mode probe (U2)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_fast_mode_probe_answers_while_lua_call_is_pending() {
+    use std::time::Duration;
+
+    let ipc_path = generate_random_ipc_path();
+    let (client, _guard) = setup_auto_connected_client_ipc(&ipc_path).await;
+
+    let pending_client = client.clone();
+    let pending = tokio::spawn(async move {
+        pending_client
+            .execute_lua_bounded(
+                "vim.wait(400, function() return false end); return 'slow'",
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mode = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.get_editor_mode(Duration::from_millis(200)),
+    )
+    .await
+    .expect("fast probe must be bounded")
+    .expect("fast probe must answer while the Lua call is pending");
+    assert_eq!(mode.mode, "n", "{mode:?}");
+    assert!(!mode.blocking, "{mode:?}");
+
+    let slow = pending.await.expect("pending task");
+    assert_eq!(slow.expect("pending call").as_str(), Some("slow"));
+}
+
+#[tokio::test]
+#[traced_test]
+#[cfg(any(unix, windows))]
+async fn test_fast_mode_probe_timeout_does_not_break_later_probe_or_hide_disconnect() {
+    use std::time::Duration;
+
+    let ipc_path = generate_random_ipc_path();
+    let child = setup_neovim_instance_ipc(&ipc_path).await;
+    let mut guard = NeovimIpcGuard::new(child, ipc_path.clone());
+    let mut client = NeovimClient::default();
+    client
+        .connect_path(&ipc_path)
+        .await
+        .expect("connect to instance");
+
+    // A synchronous busy loop blocks the Neovim event loop, so the mode probe
+    // cannot answer within the budget.
+    let busy_client = client.clone();
+    let busy = tokio::spawn(async move {
+        busy_client
+            .execute_lua_bounded(
+                "local t = vim.uv.hrtime(); while vim.uv.hrtime() - t < 450e6 do end; return 'done'",
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for attempt in 0..2 {
+        let error = client
+            .get_editor_mode(Duration::from_millis(50))
+            .await
+            .expect_err("probe must time out while the loop is blocked");
+        assert_eq!(error.kind(), "timeout", "attempt {attempt}: {error}");
+    }
+    let busy_result = busy.await.expect("busy task");
+    assert_eq!(busy_result.expect("busy call").as_str(), Some("done"));
+
+    // Once the late reply arrives, the next probe is a fresh fast request.
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.get_editor_mode(Duration::from_millis(200)),
+    )
+    .await
+    .expect("recovered probe bounded")
+    .expect("probe answers after the late reply");
+    assert_eq!(recovered.mode, "n");
+
+    // Disconnect while a probe is pending reports connection loss, not a new
+    // incorrect mode sample.
+    let busy_client = client.clone();
+    let busy = tokio::spawn(async move {
+        busy_client
+            .execute_lua_bounded(
+                "local t = vim.uv.hrtime(); while vim.uv.hrtime() - t < 400e6 do end; return 'done'",
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _timed_out = client
+        .get_editor_mode(Duration::from_millis(40))
+        .await
+        .expect_err("probe must time out before the peer closes");
+    guard.kill().expect("close peer");
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.get_editor_mode(Duration::from_millis(500)),
+    )
+    .await
+    .expect("disconnect must resolve the pending probe")
+    .expect_err("closed peer must not produce a mode sample");
+    assert_eq!(error.kind(), "connection_lost", "{error}");
+    let _ = busy.await;
+}

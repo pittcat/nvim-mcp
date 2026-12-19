@@ -64,6 +64,16 @@ pub trait NeovimClientTrait: Sync + Send {
         timeout: Duration,
     ) -> Result<Value, NeovimError>;
 
+    /// Read the editor mode with a short budget through a coalesced fast
+    /// request (`nvim_get_mode`). While one probe is pending, later callers
+    /// share it instead of issuing additional RPCs.
+    async fn get_editor_mode(&self, budget: Duration) -> Result<EditorMode, NeovimError> {
+        let _ = budget;
+        Err(NeovimError::Api(
+            "this client does not support fast editor mode probes".to_string(),
+        ))
+    }
+
     /// Wait for a specific notification with timeout
     async fn wait_for_notification(
         &self,
@@ -179,6 +189,17 @@ impl EventTracker {
     pub fn subscribe(&self) -> broadcast::Receiver<NeovimEvent> {
         self.sender.subscribe()
     }
+}
+
+/// Result of the fast `nvim_get_mode` call.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema, Default,
+)]
+pub struct EditorMode {
+    /// Raw Neovim mode string, preserved verbatim.
+    pub mode: String,
+    /// Whether the current mode blocks further input until answered.
+    pub blocking: bool,
 }
 
 /// Notification tracking structure
@@ -725,6 +746,29 @@ where
     event_tracker: StdMutex<Option<EventTracker>>,
     channel_id: StdMutex<Option<u64>>,
     disconnected: AtomicBool,
+    mode_probe: StdMutex<Option<Arc<ModeProbe>>>,
+}
+
+#[derive(Clone)]
+enum ModeProbeOutcome {
+    Ok(EditorMode),
+    Connection(String),
+    Api(String),
+}
+
+impl ModeProbeOutcome {
+    fn into_result(self) -> Result<EditorMode, NeovimError> {
+        match self {
+            ModeProbeOutcome::Ok(mode) => Ok(mode),
+            ModeProbeOutcome::Connection(message) => Err(NeovimError::Connection(message)),
+            ModeProbeOutcome::Api(message) => Err(NeovimError::Api(message)),
+        }
+    }
+}
+
+struct ModeProbe {
+    outcome: StdMutex<Option<ModeProbeOutcome>>,
+    notify: tokio::sync::Notify,
 }
 
 impl<T> Drop for ClientInner<T>
@@ -765,6 +809,7 @@ where
                 event_tracker: StdMutex::new(None),
                 channel_id: StdMutex::new(None),
                 disconnected: AtomicBool::new(false),
+                mode_probe: StdMutex::new(None),
             }),
             config: NeovimClientConfig::default(),
         }
@@ -821,6 +866,68 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = channel_id;
         self.disconnected.store(false, Ordering::SeqCst);
+    }
+
+    /// Complete a pending mode probe exactly once and release the slot.
+    fn finish_mode_probe(&self, probe: &Arc<ModeProbe>, outcome: ModeProbeOutcome) {
+        let mut guard = probe
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(outcome);
+        }
+        drop(guard);
+        probe.notify.notify_waiters();
+        let mut slot = self
+            .mode_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, probe))
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn parse_mode_value(value: &Value) -> Result<EditorMode, String> {
+    let entries = value
+        .as_map()
+        .ok_or_else(|| "nvim_get_mode did not return a map".to_string())?;
+    let mut mode = None;
+    let mut blocking = None;
+    for (key, value) in entries {
+        match key.as_str() {
+            Some("mode") => {
+                mode = value.as_str().map(str::to_string);
+            }
+            Some("blocking") => {
+                blocking = value.as_bool();
+            }
+            _ => {}
+        }
+    }
+    let mode = mode.ok_or_else(|| "nvim_get_mode response has no mode".to_string())?;
+    let blocking = blocking.ok_or_else(|| "nvim_get_mode response has no blocking".to_string())?;
+    Ok(EditorMode { mode, blocking })
+}
+
+async fn run_mode_probe<T>(connection: NeovimConnection<T>) -> ModeProbeOutcome
+where
+    T: AsyncWrite + Send + 'static,
+{
+    match connection.nvim.call("nvim_get_mode", Vec::new()).await {
+        Ok(Ok(value)) => match parse_mode_value(&value) {
+            Ok(mode) => ModeProbeOutcome::Ok(mode),
+            Err(message) => ModeProbeOutcome::Api(message),
+        },
+        Ok(Err(value)) => ModeProbeOutcome::Api(format!("nvim_get_mode failed: {value:?}")),
+        Err(error) if error.is_channel_closed() => {
+            ModeProbeOutcome::Connection(format!("Neovim connection lost: {error}"))
+        }
+        Err(error) => ModeProbeOutcome::Api(format!("nvim_get_mode failed: {error}")),
     }
 }
 
@@ -1208,6 +1315,21 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         self.inner.disconnected.store(true, Ordering::SeqCst);
+        if let Some(probe) = self
+            .inner
+            .mode_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            self.inner.finish_mode_probe(
+                &probe,
+                ModeProbeOutcome::Connection(
+                    "Neovim connection was disconnected while the mode probe was pending"
+                        .to_string(),
+                ),
+            );
+        }
 
         if let Some(connection) = connection {
             let target = connection.target().to_string();
@@ -1311,6 +1433,60 @@ where
         timeout: Duration,
     ) -> Result<Value, NeovimError> {
         self.exec_lua_inner(code, args, Some(timeout)).await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_editor_mode(&self, budget: Duration) -> Result<EditorMode, NeovimError> {
+        let connection = self.connection()?;
+        if connection.io_handler.is_finished() {
+            return Err(NeovimError::Connection(
+                "Neovim connection lost before the mode probe was sent".to_string(),
+            ));
+        }
+        let probe = {
+            let mut slot = self
+                .inner
+                .mode_probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                Arc::clone(existing)
+            } else {
+                let probe = Arc::new(ModeProbe {
+                    outcome: StdMutex::new(None),
+                    notify: tokio::sync::Notify::new(),
+                });
+                *slot = Some(Arc::clone(&probe));
+                let inner = Arc::clone(&self.inner);
+                let task_probe = Arc::clone(&probe);
+                tokio::spawn(async move {
+                    let outcome = run_mode_probe(connection).await;
+                    inner.finish_mode_probe(&task_probe, outcome);
+                });
+                probe
+            }
+        };
+        let wait = async {
+            loop {
+                let notified = probe.notify.notified();
+                if let Some(outcome) = probe
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                {
+                    return outcome.into_result();
+                }
+                notified.await;
+            }
+        };
+        match timeout(budget, wait).await {
+            Ok(result) => result,
+            Err(_) => Err(NeovimError::Timeout(format!(
+                "mode probe did not answer within {} ms; the pending probe is shared until its reply arrives",
+                budget.as_millis()
+            ))),
+        }
     }
 
     #[instrument(skip_all)]
@@ -1510,6 +1686,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_mode_value_preserves_unknown_modes() {
+        let value = Value::Map(vec![
+            (Value::from("mode"), Value::from("zy")),
+            (Value::from("blocking"), Value::from(false)),
+        ]);
+        assert_eq!(
+            parse_mode_value(&value).unwrap(),
+            EditorMode {
+                mode: "zy".to_string(),
+                blocking: false,
+            }
+        );
+        let blocking = Value::Map(vec![
+            (Value::from("mode"), Value::from("r")),
+            (Value::from("blocking"), Value::from(true)),
+        ]);
+        assert_eq!(
+            parse_mode_value(&blocking).unwrap(),
+            EditorMode {
+                mode: "r".to_string(),
+                blocking: true,
+            }
+        );
+        assert!(parse_mode_value(&Value::Nil).is_err());
+        assert!(
+            parse_mode_value(&Value::Map(vec![(Value::from("mode"), Value::from("r"))])).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_editor_mode_without_connection_reports_connection_error() {
+        let client = NeovimClient::<Connection>::default();
+        let error = client
+            .get_editor_mode(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NeovimError::Connection(_)), "{error:?}");
+    }
 
     #[tokio::test]
     async fn test_notification_tracker_basic() {
