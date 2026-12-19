@@ -16,8 +16,8 @@ real Agent trajectory.
 | U2 Plugin effective-state diagnosis | PASS (deterministic fixture) | `tests/plugin_diagnostics_eval.py` 4/4; two isolated instances return distinct backends, unloaded module keeps `load_count: 0`, only whitelisted fields returned, no credential in output |
 | U3 Unified Lua result formatting | PASS | `cargo test --lib` execution/integration coverage; exact 1 MiB and +1 byte boundaries, strict/auto/debug conversion matrix, waiters and invalidation metadata |
 | U4 Default switch and migration | PASS | Omitted/`auto` equivalence on legacy/observe/auto_dismiss; explicit `debug`/`json` compatibility; preflight refusals send zero Lua; docs/changelog migration notes |
-| U5 Authorized repair and async verification | PASS (deterministic contract) / BLOCKED (independent Agent drill) | New installed references; async callback early-return and outer-deadline scenarios preserve single launch in `plugin_diagnostics_eval.py`; real independent Agent trajectory not available |
-| U6 Installed and upgraded verification | PASS (simulated baseline upgrade) | `skills_catalog`/`skills_cli`/`skills_install` pass; `f6eb4eb` skill files upgrade produced 34 conflicts without partial writes, preview wrote nothing, forced upgrade updated existing refs and first-wrote new refs, preserved user `notes.md`, reinstall reported 0 create/0 replace |
+| U5 Authorized repair and async verification | PASS (deterministic + real Agent E2E) | Installed references; real isolated Claude Code Agent runs passed AE3/AE4 and deterministic `plugin_diagnostics_eval.py` 4/4; config files unchanged, sandbox cleanup confirmed, single async launch |
+| U6 Installed and upgraded verification | PASS (simulated baseline upgrade + real Agent E2E) | `skills_catalog`/`skills_cli`/`skills_install` pass; `f6eb4eb` upgrade verified; real Agent AE1–AE4 installed skill runs passed with isolated HOME/project |
 
 ## U1 Static loading and rule reachability
 
@@ -145,11 +145,32 @@ Installed reference checks and catalog/install tests confirm:
 
 The existing Cargo integration test covers interrupted initial request recovery
 via same-session/same-generation `execution_status list` and cancellation of a
-single status waiter. Groups, partial authorization and callback-failure
-restoration are documented as host-task/handoff contracts; a live independent
-Agent trajectory exercising those branches is **BLOCKED** in this session
-because no independent Agent evaluator was available. Scripted evidence above
-must not be read as that trajectory.
+single status waiter.
+
+## Real Agent end-to-end acceptance (AE1–AE4)
+
+Environment: Claude Code `2.1.353` in `-p` print mode, isolated temporary HOME
+and project, user settings reduced to the model-provider `env` through
+`--settings` plus `--setting-sources project`, no user hooks/skills, `nvim-mcp`
+installed via the CLI into project `.claude/skills`, MCP server configured with
+`--connect manual`, and disposable headless Neovim targets using the plugin
+socket layout. Tools were restricted to skill/read/MCP (AE3 allowed Write/Edit
+for a scratch copy; Bash was denied in all runs). Raw logs stay outside the
+repository; summaries below contain only the required evidence.
+
+| Scenario | Status | Observed evidence |
+| --- | --- | --- |
+| AE1 plugin state on two instances | PASS | Agent auto-selected `Skill: nvim-debug`, read `plugin-state.md`, `connection-safety.md` and `symptoms.md`, called `list_instances`/`inspect_instance`/`connect` on both targets, read messages (`backend_not_go` vs `backend_ok`), and reported only the failing instance. It reported default `s2t-default`, override `user-override` with source metadata, runtime cache `cached-override`, effective backend `s2t-default`, missing dependency `s2t-core`, and explicit `observed`/`inferred`/`unknown` gaps. No credential appeared in the transcript or final report; no write/install/switch action was taken. |
+| AE2 `exec_lua` result format | PASS | Agent used 23 `exec_lua` calls across omitted, `auto`, `debug`, `json` and bogus format values. It observed nested `{health={backend='s2t'}}` as native JSON and readable `health.backend`; `string.char(255)` in auto/omitted returned Debug text plus `result_format: "debug"` and `fallback_reason: "invalid_utf8"`; strict `json` failed with conversion error; explicit `debug` stayed Debug; Lua errors/timeouts had no fallback metadata; counters confirmed no retry; bogus format was rejected before Lua execution. |
+| AE3 config-fix authorization and sandbox diff | PASS | Agent selected `Skill: nvim-config-fix`, identified working-instance effective `wrap=false` and the later `config/override.lua` write, created `user_config` sandboxes for original and scratch copies, compared before/after, and delivered a unified diff (`override.lua`: `vim.opt.wrap = false` → `true`). Both created sandboxes were destroyed and listed as cleaned up. SHA-256 of `config/init.lua` and `config/override.lua` was identical before/after; no real config file was changed. |
+| AE4 async callback and single launch | PASS | Agent selected `nvim-mcp`/`nvim-debug` with `async-execution.md`, called `get_editor_state`, launched one monitored `demo_async.update` with outer `timeout_ms: 1000` and inner bounded `vim.wait(700)`; the Lua call returned `succeeded` while background work was still running. It then observed the late `on_done(nil)` callback and final state only through read-only plugin state and `execution_status` (`after_revision: 2`). Persistent state showed `{starts: 1, applied: true, completed: true, callback_ok: true}`; no second update or write was sent. |
+
+All four real Agent runs exited without timeout (`AE1` ~155 s, `AE2` ~180 s,
+`AE3` ~201 s, `AE4` ~112 s) and used the installed reference files rather than
+source-tree paths. No product-code defect was observed in the successful runs;
+harness-only adjustments during acceptance (denying tools as separate CLI
+arguments and avoiding fixture secrets in readable source) were applied outside
+the repository.
 
 ## U6 Installed and upgraded workflows
 
@@ -195,8 +216,11 @@ Full-suite environment notes:
   checks and all deterministic Python checks above were run directly. This
   packaging/hook check is **BLOCKED**, not marked PASS.
 
-## Remaining open item
+## Remaining open items
 
-- Independent Agent blind evaluation of AE1–AE4 on the installed skills was
-  not available; deterministic fixtures, installed package tests and MCP
-  integration tests above pass. This item remains **BLOCKED**, not marked PASS.
+- `pre-commit run --all-files` remains **BLOCKED** because `pre-commit` and
+  `markdownlint-cli2` are not installed in this environment; equivalent Rust
+  fmt/clippy and deterministic Python checks passed.
+- Independent Agent blind evaluation is superseded by the isolated real Agent
+  AE1–AE4 runs recorded above. Scripted simulations remain separated from those
+  trajectories.
