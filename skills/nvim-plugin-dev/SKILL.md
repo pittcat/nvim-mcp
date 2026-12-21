@@ -283,6 +283,46 @@ automatic dismissal.
   not be created.
 
 
+## Minimal reproduction and permanent regression
+
+When a failing behavior is already captured as a complete step sequence (or a
+gap-free `debug_session` draft reviewed by the user), use
+`debug_reduce_repro` before writing a regression test:
+
+1. Call `action: "plan"` with `source` (`recording` with `session_id` and
+   `draft_hash`, or `independent` with complete `steps`), the confirmed
+   `experiment_id` (or a reviewed `spec` with `confirm_trusted` and
+   `trust_digest`), optional `control_steps`, `policy` and `budget`. `plan`
+   is read-only and returns `plan_id`, `plan_digest`, `locked_steps`,
+   `allowed_groups` and the resolved budget. Review the allowed groups,
+   dependencies and output preview before starting.
+2. Call `action: "start"` with `confirm: true`, `plan_id` and `plan_digest`.
+   Changing steps, policy, budget, configuration files or draft content after
+   planning requires a new plan; old confirmations return
+   `confirmation_required` or `configuration_changed`. Each trial creates a
+   fresh sandbox and XDG directory. Never treat an unreviewed shell, network,
+   external write or hardware action as a step; planning rejects those.
+3. Poll `action: "status"` with `job_id`; `action: "cancel"` is idempotent and
+   releases the active child. Locked/observation steps and dependency edges
+   are never deleted. A deletion is accepted only when two fresh trials keep
+   the frozen signature; a different assertion, location, actual value or
+   exception is OTHER, never SAME, and mixed results are FLAKY. Budget
+   exhaustion returns `best_so_far`/unfinished work, never a proven result.
+4. `action: "export"` returns a redacted patch with the generated
+   `tests/test_*.lua`, `minimal_init.lua` and `run_regression.lua` (plus
+   `extra_tests` variants), and a versioned record usable by trace viewer.
+   Without `write: true` nothing is written. Writing requires `project_root`
+   and an `output_dir` inside it, preserves existing entry files, refuses
+   symlink escapes and never overwrites user-edited files (it reports
+   `write_conflict` with the patch and conflict paths).
+
+The generated regression runs offline with no MCP server:
+`nvim --headless -u NONE -i NONE -n -l tests/run_regression.lua` with local
+`NVIM_PLUGIN_DEPS`. It exits 0 on pass, 1 when the expected assertion fails,
+3 when blocked (missing dependency/plugin outside project) and 4 for invalid
+test input. Review the generated patch before committing; claim a fix only
+after the original, fixed and reverted trees produce matching results.
+
 ## UI-driven plugin verification
 
 After the baseline tests, verify visible plugin behavior with complete screen

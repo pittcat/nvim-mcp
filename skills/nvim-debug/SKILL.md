@@ -91,6 +91,7 @@ The named reference holds the full contract. Key requirements:
 - **Observation and UI:** `debug_trace` proves an event fired, not the callback;
   `debug_snapshot` compares states. Prefer isolated UI experiments with waits,
   diffs and assertions; `debug_ui` needs its own explicit target/scope prompt.
+- **Minimization and regression:** after a draft is gap-free or the user supplies a complete reviewed step sequence, `debug_reduce_repro` can minimize it with fresh isolated trials. Run `plan` first, then `start` with `plan_id`, `plan_digest` and `confirm: true`; never reuse a stale confirmation. Gaps, invalid trials, OTHER failures and FLAKY results are not proof of the same fault; export previews a patch, and writing requires `project_root`.
 - **Lists and marks:** read without changing the editor; publish only on
   request and only when advertised, otherwise return copyable text. Review
   marks never edit source or buffer text.

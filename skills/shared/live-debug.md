@@ -259,3 +259,19 @@ destroy the experiment and report cleanup. Compare an original failing version,
 a candidate fixed version and a reverted version on the same scenario rather
 than treating one passing run as proof. Legacy `debug_reproduce_issue` calls
 without `draft` keep the original response shape and validation path.
+
+
+## Gap-free drafts as reduction input
+
+A reviewed gap-free draft can seed `debug_reduce_repro` with `source:
+"recording"`, `session_id`, `draft_hash`, the draft's exact `steps` and a
+confirmed `experiment_id` (or reviewed `spec` with `confirm_trusted` and
+`trust_digest`). Pass the executing experiment's `trust_digest` as
+`config_digest` when binding the reviewed configuration; `capture_config_digest`
+contains the capture environment and is not a substitute. Any gap keeps the
+draft refused with `draft_gaps_blocked` and launches no trial; a missing,
+expired, cleared or revoked session returns `draft_not_found`,
+`authorization_expired`/`session_closed` or `draft_invalidated`. Planning is
+read-only; starting reduction requires a fresh `plan_id`, `plan_digest` and
+`confirm: true`, and changing the draft, configuration, policy or budget
+requires a new plan.

@@ -394,7 +394,8 @@ three classes:
   time: `debug_trace` and `debug_snapshot`.
 - **Runs configuration** executes a copy of a configuration in a Neovim
   instance owned by the server: `debug_sandbox`, `debug_reproduce_issue`,
-  `debug_check_health`, `debug_profile`, `debug_bisect_plugins`. The working
+  `debug_check_health`, `debug_profile`, `debug_bisect_plugins`,
+  `debug_reduce_repro`. The working
   instance is not modified. Authorized live observation/input on a working
   instance is a separate explicit flow through `debug_ui`, but the copied configuration runs with the
   current user's permissions.
@@ -760,6 +761,51 @@ markers. Truncated responses never claim to be complete.
     shape. The response includes a `draft` verification block only when a
     draft was supplied; a run that times out still reports the failed step
     index/status and never replays uncertain input
+
+- **`debug_reduce_repro`**: Minimize a stable failure and generate an offline
+  mini.test regression
+  - Parameters: `action` (`plan`, `start`, `status`, `cancel`, `export`),
+    `source` (recording or independent), `session_id`, `draft_hash`,
+    `steps`, `control_steps`, `experiment_id`, `spec`, `policy` (`groups`,
+    `locked_steps`, `depends_on`), `budget` (`max_launches` default 120,
+    `max_total_ms` default 300000, `step_timeout_ms` default 10000),
+    `plan_id`, `plan_digest`, `confirm`, `config_digest`, `confirm_trusted`,
+    `trust_digest`, `job_id`, `project_root`, `output_dir`, `write`,
+    `test_name`, `plugin_module`, `extra_tests`
+  - Returns for `plan`: server-side `plan_id`/`plan_digest`, `draft_hash`
+    (recording source), `config_digest` (executing experiment `trust_digest`),
+    `input_digest`, `locked_steps`, `allowed_groups`, normalized budget and
+    output preview; planning is read-only and no sandbox starts. `start`
+    requires `confirm: true` with both plan identifiers, re-verifies the
+    confirmed configuration/dependencies/draft and returns a `job_id`
+    (`duplicate_start: true` with the original id for repeated starts);
+    changed steps, policy, budget, configuration content or draft return
+    `confirmation_required`/`configuration_changed`/`draft_changed`.
+  - Trial semantics: each trial uses a fresh sandbox and private XDG. Baseline
+    must reproduce the frozen signature 3/3 and a supplied control must pass
+    3/3. Only two fresh trials with the identical signature remove a group;
+    different assertions, locations, actual values or exceptions are `other`,
+    unrelated timeouts/invalid plans are `invalid`, startup/policy failures are
+    `blocked`, and mixed results mark the job `flaky`. Locked observation steps
+    and dependency edges (including `step:N` frame references) are never
+    deleted; frame references are remapped when earlier steps are removed.
+    Deletion is reported per group for 1-minimality under the declared groups
+    (not a global shortest claim), and the final sequence is re-verified 3/3.
+    Steps that invoke shells, network tools, external writes or hardware are
+    rejected at planning with `rejected_side_effect` before any launch.
+  - Lifecycle and export: `status`/`cancel`/`export` are bound to the creating
+    MCP session and reject other sessions with `job_not_found`. Budgets are
+    charged per real launch (including failed launches) and by wall time;
+    exhaustion returns `budget_exhausted` with partial records and unfinished
+    groups; cancellation is idempotent and reaps children/snapshots. `export`
+    previews a redacted patch and a versioned v1 record (`record`) by default;
+    `write: true` requires `project_root` and an `output_dir` inside it,
+    preserves existing entry files, refuses symlink escapes, is idempotent for
+    identical output and returns `write_conflict` with the patch/conflict paths
+    instead of overwriting user edits. Generated files use project-relative
+    paths and run offline via `nvim --headless -u NONE -i NONE -n -l
+    tests/run_regression.lua` (exit 0 pass, 1 expected assertion failure,
+    3 blocked environment, 4 invalid test input).
 
 - **`debug_session`**: Consent-gated live capture session for transient editor
   faults

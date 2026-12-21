@@ -58,3 +58,17 @@ The steps are available in `debug_reproduce_issue` and `debug_sandbox`
    findings even when the open-state screen looked correct.
 5. If resize or redrawing makes a frame stale, take a new baseline frame
    instead of asserting against the old one.
+
+
+## Floating windows, completion signals and async callbacks
+
+- Assert floating windows by their own probe/state (`floats` geometry,
+  `screen_assert` float fields or an isolated Lua read of window config and
+  buffer filetype) rather than inferring them from main-grid text.
+- Wait for the plugin's real completion signal (including a per-round counter)
+  with a bounded deadline, then take the independent float/state observation.
+  A fixed sleep or wait timeout is not evidence that a close completed.
+- After closing a floating window, exercise any deferred callback and assert
+  it does not touch an invalid window/buffer or raise an asynchronous error.
+  A guarded callback in the fixed version must produce no errors; record the
+  completion signal and error count in the test evidence.

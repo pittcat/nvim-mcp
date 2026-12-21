@@ -106,3 +106,47 @@ fixed pass and reverted failure counts as proof. Destroy every experiment and
 record its cleanup receipt. Read `references/live-debug.md` and
 `references/lua-runtime-debug.md` when those references are installed with
 this skill.
+
+
+## 6. Minimization and generated permanent tests
+
+For a stable failure, `debug_reduce_repro` (`plan` → `start` → `status` →
+`cancel`/`export`) performs dependency-aware reduction and publishes a
+portable mini.test regression. The plan is read-only and binds the reviewed
+steps, confirmed experiment configuration, policy, budget, draft hash and
+input manifest into `plan_digest`; `start` requires the matching `plan_id`,
+`plan_digest` and `confirm: true`. Any change after planning needs a new
+plan (`confirmation_required` or `configuration_changed`). Recorded drafts
+with gaps stay blocked; the executing experiment's `trust_digest` is the
+`config_digest` to bind, never the capture digest.
+
+Each trial runs in a fresh sandbox with its own XDG. The frozen signature
+must repeat 3/3 in the baseline, the normal control 3/3 passes, and the
+final reduced sequence repeats 3/3 before the result is `proven`. Only two
+fresh trials with the frozen signature delete a group; deletion is checked
+group by group for 1-minimality under the declared groups (not a global
+shortest claim). A different assertion, location, actual value or exception
+is OTHER; mixed results are FLAKY; static dependency violations are INVALID;
+broken startup/authorization is BLOCKED. Budget exhaustion and cancellation
+return partial records with unfinished items, never `proven`.
+
+`export` previews the patch by default. With `write: true` and an authorized
+`project_root`/`output_dir`, it creates `tests/minimal_init.lua`,
+`tests/run_regression.lua` and the generated `tests/test_*.lua` (plus
+declared control/extra variants), preserving existing entry files and
+refusing symlink escapes or user-modified targets (`write_conflict`, no
+overwrites). Run the exported test offline:
+
+```bash
+NVIM_PLUGIN_DEPS="/path/to/mini.nvim" \
+  nvim --headless -u NONE -i NONE -n -l tests/run_regression.lua
+```
+
+The runner reports structured `case_id`, `assertion_id`, `expected`,
+`actual`, signals and cleanup status; exit 0 means pass, 1 means the expected
+assertion failed, 3 means BLOCKED (missing dependency or plugin outside the
+tree) and 4 means invalid test input (syntax, tautology, zero discovered
+cases or missing/mismatched baseline digest). Never refresh a baseline
+screenshot automatically. For a fix proof, run the identical generated test
+files against original, fixed and reverted copies and compare hashes before
+and after.

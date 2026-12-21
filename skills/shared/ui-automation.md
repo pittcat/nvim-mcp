@@ -259,3 +259,15 @@ simulated image or a full-screen grab. Report missing glyph coverage instead
 of treating a valid PNG as a visual pass. Image metadata and default logs do
 not contain PNG bytes, absolute paths or screen text; read bytes explicitly
 with `read_image` only in the owning session.
+
+
+## Regression evidence for UI faults
+
+When a UI fault is minimized into a permanent regression, assert the plugin's
+own completion signal with a bounded deadline and then read the independent
+window/floating state; do not substitute main-grid text for floating-window
+evidence. Generated mini.test files from `debug_reduce_repro export` use
+explicit sizes, real input keys and fail-able assertions, and run offline with
+`NVIM_PLUGIN_DEPS`. A missing capability (for example unavailable cursor or
+floating geometry on a terminal backend) must be reported as missing, never
+reconstructed from text.

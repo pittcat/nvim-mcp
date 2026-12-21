@@ -19,9 +19,9 @@ use crate::{
         debug::session::DebugSession,
         diagnosis::DiagnosisCache,
         execution::ExecutionRegistry,
-        reduction::ReductionRegistry,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
+        reduction::ReductionRegistry,
         subscriptions::SubscriptionManager,
     },
 };

@@ -2051,6 +2051,16 @@ mod tests {
             "path_outside_scope",
             "restricted_reason",
             "revision_invalidated",
+            "locked_steps",
+            "allowed_groups",
+            "best_so_far",
+            "write_conflict",
+            "minimal_init.lua",
+            "run_regression.lua",
+            "regression_result.json",
+            "NVIM_MCP_RESULT_PATH",
+            "NVIM_PLUGIN_DEPS",
+            "NVIM_PLUGIN_ROOT",
         ]
         .into_iter()
         .collect();

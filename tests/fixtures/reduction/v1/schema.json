@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nvim-mcp.local/schemas/reduction-record-v1.json",
+  "title": "nvim-mcp reduction record v1",
+  "description": "Versioned manifest emitted by debug_reduce_repro export for offline review and plan 03 trace import. The wrapper binds the manifest through manifest_digest (SHA-256 of compact sorted-key JSON of manifest).",
+  "type": "object",
+  "required": ["manifest_digest", "manifest"],
+  "properties": {
+    "manifest_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "manifest": {"$ref": "#/$defs/manifest"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "trial": {
+      "type": "object",
+      "required": ["trial_id", "kind", "signature", "report", "message", "elapsed_ms", "pid", "cleanup_ok", "cleanup", "cache", "reached_target", "step_ids"],
+      "properties": {
+        "trial_id": {"type": "string", "minLength": 1},
+        "kind": {"type": "string", "enum": ["same", "other", "pass", "invalid", "blocked", "cancelled", "budget"]},
+        "signature": {"type": ["object", "null"]},
+        "report": {"type": ["object", "null"]},
+        "message": {"type": ["string", "null"]},
+        "elapsed_ms": {"type": "integer", "minimum": 0},
+        "pid": {"type": ["integer", "null"]},
+        "cleanup_ok": {"type": "boolean"},
+        "cleanup": {"type": "object"},
+        "cache": {"type": "boolean"},
+        "reached_target": {"type": "boolean"},
+        "step_ids": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "deletion": {
+      "type": "object",
+      "required": ["group_id", "step_ids", "dependency_reason", "static_valid", "trials", "decision", "detail"],
+      "properties": {
+        "group_id": {"type": "string", "minLength": 1},
+        "step_ids": {"type": "array", "items": {"type": "string"}},
+        "dependency_reason": {"type": ["object", "array", "null"]},
+        "static_valid": {"type": "boolean"},
+        "trials": {"type": "array", "items": {"$ref": "#/$defs/trial"}},
+        "decision": {"type": "string", "enum": ["both_same", "excluded", "flaky", "invalid", "blocked", "unproven", "accepted", "static_invalid"]},
+        "detail": {"type": ["string", "null"]}
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "required": ["schema_version", "manifest_version", "run_id", "producer", "environment", "plan", "budget", "result", "mapping", "trials", "baseline_signature", "minimality", "cleanup", "redaction"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "manifest_version": {"const": 1},
+        "run_id": {"type": "string", "minLength": 1},
+        "producer": {
+          "type": "object",
+          "required": ["name", "version", "tool"],
+          "properties": {
+            "name": {"type": "string"},
+            "version": {"type": "string"},
+            "tool": {"type": "string"}
+          }
+        },
+        "environment": {
+          "type": "object",
+          "required": ["os", "arch", "backend", "rows", "cols"],
+          "properties": {
+            "os": {"type": "string"},
+            "arch": {"type": "string"},
+            "backend": {"type": "string"},
+            "rows": {"type": "integer"},
+            "cols": {"type": "integer"}
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": ["plan_id", "plan_digest", "config_digest", "input_digest", "source", "policy", "created_ms"],
+          "properties": {
+            "plan_id": {"type": "string"},
+            "plan_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "config_digest": {"type": "string"},
+            "input_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "source": {"type": "string", "enum": ["recording", "independent"]},
+            "policy": {"type": "object"},
+            "created_ms": {"type": "integer"}
+          }
+        },
+        "budget": {
+          "type": "object",
+          "required": ["max_launches", "max_total_ms", "step_timeout_ms"],
+          "properties": {
+            "max_launches": {"type": "integer", "minimum": 1},
+            "max_total_ms": {"type": "integer", "minimum": 100},
+            "step_timeout_ms": {"type": "integer", "minimum": 100}
+          }
+        },
+        "result": {
+          "type": "object",
+          "required": ["status", "proven", "original_steps", "final_steps", "fixed_steps", "deletions", "baseline_signature", "baseline_trials", "control_trials", "final_validation", "minimality", "budget_exhausted", "flaky", "cleanup_ok", "cache", "unfinished", "error"],
+          "properties": {
+            "status": {"type": "string", "enum": ["proven", "unproven", "flaky", "budget_exhausted", "cancelled", "failed", "authorization_lost"]},
+            "proven": {"type": "boolean"},
+            "deletions": {"type": "array", "items": {"$ref": "#/$defs/deletion"}},
+            "baseline_trials": {"type": "array", "items": {"$ref": "#/$defs/trial"}},
+            "control_trials": {"type": "array", "items": {"$ref": "#/$defs/trial"}},
+            "final_validation": {"type": "array", "items": {"$ref": "#/$defs/trial"}},
+            "minimality": {"type": "object"},
+            "budget_exhausted": {"type": "boolean"},
+            "flaky": {"type": "boolean"},
+            "cleanup_ok": {"type": "boolean"},
+            "cache": {
+              "type": "object",
+              "required": ["hits", "misses"],
+              "properties": {"hits": {"type": "integer", "minimum": 0}, "misses": {"type": "integer", "minimum": 0}}
+            },
+            "unfinished": {"type": "array", "items": {"type": "string"}},
+            "error": {"type": ["string", "null"]}
+          }
+        },
+        "mapping": {
+          "type": "object",
+          "required": ["original_step_ids", "final_step_ids", "fixed_step_ids", "removed_step_ids"],
+          "properties": {
+            "original_step_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "final_step_ids": {"type": "array", "items": {"type": "string"}},
+            "fixed_step_ids": {"type": "array", "items": {"type": "string"}},
+            "removed_step_ids": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "trials": {"type": "array", "items": {"$ref": "#/$defs/trial"}},
+        "baseline_signature": {"type": ["object", "null"]},
+        "minimality": {"type": "object"},
+        "cleanup": {
+          "type": "object",
+          "required": ["ok"],
+          "properties": {"ok": {"type": "boolean"}}
+        },
+        "redaction": {
+          "type": "object",
+          "required": ["policy"],
+          "properties": {"policy": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

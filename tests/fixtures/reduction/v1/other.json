@@ -1,0 +1,4093 @@
+{
+  "manifest": {
+    "baseline_signature": {
+      "actual": 2,
+      "checkpoint": "assert_float_closed",
+      "expected": 0,
+      "kind": "assertion",
+      "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+      "step_kind": "assert"
+    },
+    "budget": {
+      "max_launches": 120,
+      "max_total_ms": 300000,
+      "step_timeout_ms": 10000
+    },
+    "cleanup": {
+      "ok": true
+    },
+    "environment": {
+      "arch": "x86_64",
+      "backend": "persistent",
+      "cols": 100,
+      "os": "linux",
+      "rows": 30
+    },
+    "manifest_version": 1,
+    "mapping": {
+      "final_step_ids": [
+        "resize",
+        "open_picker",
+        "type_zh",
+        "extra_value",
+        "escape",
+        "wait_done",
+        "assert_float_closed"
+      ],
+      "fixed_step_ids": [
+        "wait_done",
+        "assert_float_closed"
+      ],
+      "original_step_ids": [
+        "resize",
+        "open_picker",
+        "type_zh",
+        "extra_value",
+        "escape",
+        "wait_done",
+        "assert_float_closed"
+      ],
+      "removed_step_ids": []
+    },
+    "minimality": {
+      "accepted_groups": 0,
+      "basis": "per-group 1-minimal under the current groups; this is not a claim of a global shortest sequence",
+      "checked_groups": [
+        {
+          "decision": "unproven",
+          "group_id": "resize",
+          "static_valid": true
+        },
+        {
+          "decision": "static_invalid",
+          "group_id": "open_picker",
+          "static_valid": false
+        },
+        {
+          "decision": "unproven",
+          "group_id": "type_zh",
+          "static_valid": true
+        },
+        {
+          "decision": "unproven",
+          "group_id": "extra_value",
+          "static_valid": true
+        },
+        {
+          "decision": "static_invalid",
+          "group_id": "escape",
+          "static_valid": false
+        }
+      ],
+      "global_minimal": false,
+      "status": "unproven"
+    },
+    "plan": {
+      "config_digest": "0bfe1d59da2e72315e0424282cbd9d4aa48935c29043e03b0ebe2d0fc5e21673",
+      "created_ms": 6533,
+      "input_digest": "197d48e19ccfb48e03948e92c5dc66e625e14013cff615ca02663102c3bc45ff",
+      "plan_digest": "3cf4be5c9797d37e6941a5540ba879e224e54f0f3c97b3c8980b9a288d0616e5",
+      "plan_id": "plan-b9e19a62-2",
+      "policy": {
+        "depends_on": {
+          "escape": [
+            "open_picker"
+          ],
+          "type_zh": [
+            "open_picker"
+          ],
+          "wait_done": [
+            "escape"
+          ]
+        },
+        "groups": [],
+        "locked_steps": [
+          "wait_done",
+          "assert_float_closed"
+        ]
+      },
+      "source": "independent"
+    },
+    "producer": {
+      "name": "nvim-mcp",
+      "tool": "debug_reduce_repro",
+      "version": "0.7.2"
+    },
+    "redaction": {
+      "policy": "paths and signatures normalized; no credentials recorded"
+    },
+    "result": {
+      "baseline_signature": {
+        "actual": 2,
+        "checkpoint": "assert_float_closed",
+        "expected": 0,
+        "kind": "assertion",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "step_kind": "assert"
+      },
+      "baseline_trials": [
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 70,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750889,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 1,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t1-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 24,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t1"
+        },
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 76,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750891,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 1,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t2-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 25,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t2"
+        },
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 114,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750894,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 2,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t3-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 3,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 24,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t3"
+        }
+      ],
+      "budget_exhausted": false,
+      "cache": {
+        "hits": 0,
+        "misses": 5
+      },
+      "cleanup_ok": true,
+      "control_trials": [],
+      "deletions": [
+        {
+          "decision": "unproven",
+          "dependency_reason": null,
+          "detail": null,
+          "group_id": "resize",
+          "static_valid": true,
+          "step_ids": [
+            "resize"
+          ],
+          "trials": [
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 107,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750922,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 2,
+                    "index": 0,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 1,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "/中文",
+                      "mode": "input",
+                      "sent": "/中文"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 2,
+                    "kind": "lua",
+                    "result": {
+                      "count": 0
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 23,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "open_picker",
+                "type_zh",
+                "extra_value",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t14"
+            },
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 109,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750926,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 2,
+                    "index": 0,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 1,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "/中文",
+                      "mode": "input",
+                      "sent": "/中文"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 2,
+                    "kind": "lua",
+                    "result": {
+                      "count": 0
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 25,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 1,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "open_picker",
+                "type_zh",
+                "extra_value",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t15"
+            }
+          ]
+        },
+        {
+          "decision": "static_invalid",
+          "dependency_reason": [
+            {
+              "missing_dependency": "open_picker",
+              "retained_step": "type_zh"
+            },
+            {
+              "missing_dependency": "open_picker",
+              "retained_step": "escape"
+            }
+          ],
+          "detail": "a retained step depends on this group; deletion is statically invalid",
+          "group_id": "open_picker",
+          "static_valid": false,
+          "step_ids": [
+            "open_picker"
+          ],
+          "trials": []
+        },
+        {
+          "decision": "unproven",
+          "dependency_reason": null,
+          "detail": null,
+          "group_id": "type_zh",
+          "static_valid": true,
+          "step_ids": [
+            "type_zh"
+          ],
+          "trials": [
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 90,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750929,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 1,
+                    "index": 0,
+                    "kind": "resize",
+                    "result": {
+                      "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                      "columns_source": "grid",
+                      "cursor": {
+                        "col": 0,
+                        "row": 0
+                      },
+                      "cursor_available": true,
+                      "frame_id": "b9e19a62:t16-job-b9e19a62-2:g1:f4",
+                      "generation": 1,
+                      "height": 20,
+                      "lines": [
+                        "",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "[No Name]                     0,0-1          All",
+                        ""
+                      ],
+                      "mode": "",
+                      "page": {
+                        "cursor": 0,
+                        "limit": 20,
+                        "next_cursor": null,
+                        "returned": 20,
+                        "total": 20,
+                        "truncated_line": false
+                      },
+                      "requested": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "resized": true,
+                      "seq": 4,
+                      "size": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "source": "observed",
+                      "width": 48
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 3,
+                    "index": 1,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 1,
+                    "index": 2,
+                    "kind": "lua",
+                    "result": {
+                      "count": 0
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "resize",
+                "open_picker",
+                "extra_value",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t16"
+            },
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 88,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750932,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 2,
+                    "index": 0,
+                    "kind": "resize",
+                    "result": {
+                      "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                      "columns_source": "grid",
+                      "cursor": {
+                        "col": 0,
+                        "row": 0
+                      },
+                      "cursor_available": true,
+                      "frame_id": "b9e19a62:t17-job-b9e19a62-2:g1:f4",
+                      "generation": 1,
+                      "height": 20,
+                      "lines": [
+                        "",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "[No Name]                     0,0-1          All",
+                        ""
+                      ],
+                      "mode": "",
+                      "page": {
+                        "cursor": 0,
+                        "limit": 20,
+                        "next_cursor": null,
+                        "returned": 20,
+                        "total": 20,
+                        "truncated_line": false
+                      },
+                      "requested": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "resized": true,
+                      "seq": 4,
+                      "size": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "source": "observed",
+                      "width": 48
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 2,
+                    "index": 1,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 2,
+                    "kind": "lua",
+                    "result": {
+                      "count": 0
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "resize",
+                "open_picker",
+                "extra_value",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t17"
+            }
+          ]
+        },
+        {
+          "decision": "unproven",
+          "dependency_reason": null,
+          "detail": null,
+          "group_id": "extra_value",
+          "static_valid": true,
+          "step_ids": [
+            "extra_value"
+          ],
+          "trials": [
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 79,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750934,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 1,
+                    "index": 0,
+                    "kind": "resize",
+                    "result": {
+                      "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                      "columns_source": "grid",
+                      "cursor": {
+                        "col": 0,
+                        "row": 0
+                      },
+                      "cursor_available": true,
+                      "frame_id": "b9e19a62:t18-job-b9e19a62-2:g1:f4",
+                      "generation": 1,
+                      "height": 20,
+                      "lines": [
+                        "",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "[No Name]                     0,0-1          All",
+                        ""
+                      ],
+                      "mode": "",
+                      "page": {
+                        "cursor": 0,
+                        "limit": 20,
+                        "next_cursor": null,
+                        "returned": 20,
+                        "total": 20,
+                        "truncated_line": false
+                      },
+                      "requested": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "resized": true,
+                      "seq": 4,
+                      "size": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "source": "observed",
+                      "width": 48
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 1,
+                    "index": 1,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 2,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "/中文",
+                      "mode": "input",
+                      "sent": "/中文"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 25,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 1,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "resize",
+                "open_picker",
+                "type_zh",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t18"
+            },
+            {
+              "cache": false,
+              "cleanup": {
+                "directory_removed": true,
+                "notes": [],
+                "process_reaped": true
+              },
+              "cleanup_ok": true,
+              "elapsed_ms": 110,
+              "kind": "other",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "pid": 3750937,
+              "reached_target": false,
+              "report": {
+                "completed": false,
+                "failed_index": 5,
+                "messages": [],
+                "steps": [
+                  {
+                    "duration_ms": 1,
+                    "index": 0,
+                    "kind": "resize",
+                    "result": {
+                      "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                      "columns_source": "grid",
+                      "cursor": {
+                        "col": 0,
+                        "row": 0
+                      },
+                      "cursor_available": true,
+                      "frame_id": "b9e19a62:t19-job-b9e19a62-2:g1:f4",
+                      "generation": 1,
+                      "height": 20,
+                      "lines": [
+                        "",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "~",
+                        "[No Name]                     0,0-1          All",
+                        ""
+                      ],
+                      "mode": "",
+                      "page": {
+                        "cursor": 0,
+                        "limit": 20,
+                        "next_cursor": null,
+                        "returned": 20,
+                        "total": 20,
+                        "truncated_line": false
+                      },
+                      "requested": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "resized": true,
+                      "seq": 4,
+                      "size": {
+                        "height": 20,
+                        "width": 48
+                      },
+                      "source": "observed",
+                      "width": 48
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 2,
+                    "index": 1,
+                    "kind": "command",
+                    "result": {
+                      "executed": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 2,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "/中文",
+                      "mode": "input",
+                      "sent": "/中文"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 0,
+                    "index": 3,
+                    "kind": "keys",
+                    "result": {
+                      "keys": "<Esc>",
+                      "mode": "input",
+                      "sent": "<Esc>"
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 25,
+                    "index": 4,
+                    "kind": "wait",
+                    "result": {
+                      "last": true,
+                      "satisfied": true
+                    },
+                    "status": "ok"
+                  },
+                  {
+                    "duration_ms": 1,
+                    "index": 5,
+                    "kind": "assert",
+                    "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                    "result": {
+                      "actual": 1,
+                      "expected": 0
+                    },
+                    "status": "failed"
+                  }
+                ]
+              },
+              "signature": {
+                "actual": 1,
+                "checkpoint": "assert_float_closed",
+                "expected": 0,
+                "kind": "assertion",
+                "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+                "step_kind": "assert"
+              },
+              "step_ids": [
+                "resize",
+                "open_picker",
+                "type_zh",
+                "escape",
+                "wait_done",
+                "assert_float_closed"
+              ],
+              "trial_id": "t19"
+            }
+          ]
+        },
+        {
+          "decision": "static_invalid",
+          "dependency_reason": [
+            {
+              "missing_dependency": "escape",
+              "retained_step": "wait_done"
+            }
+          ],
+          "detail": "a retained step depends on this group; deletion is statically invalid",
+          "group_id": "escape",
+          "static_valid": false,
+          "step_ids": [
+            "escape"
+          ],
+          "trials": []
+        }
+      ],
+      "error": "minimality proof has an unproven group",
+      "final_steps": [
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "resize",
+          "locked": false,
+          "original_index": 0,
+          "removable": true,
+          "step": {
+            "cols": null,
+            "height": 20,
+            "rows": null,
+            "type": "resize",
+            "width": 48
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "open_picker",
+          "locked": false,
+          "original_index": 1,
+          "removable": true,
+          "step": {
+            "command": "lua require('reduction_picker').open()",
+            "type": "command"
+          }
+        },
+        {
+          "depends_on": [
+            "open_picker"
+          ],
+          "group": null,
+          "id": "type_zh",
+          "locked": false,
+          "original_index": 2,
+          "removable": true,
+          "step": {
+            "keys": "/中文",
+            "mode": "input",
+            "type": "keys"
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "extra_value",
+          "locked": false,
+          "original_index": 3,
+          "removable": true,
+          "step": {
+            "code": "vim.g.reduction_extra = 1",
+            "type": "lua"
+          }
+        },
+        {
+          "depends_on": [
+            "open_picker"
+          ],
+          "group": null,
+          "id": "escape",
+          "locked": false,
+          "original_index": 4,
+          "removable": true,
+          "step": {
+            "keys": "<Esc>",
+            "mode": "input",
+            "type": "keys"
+          }
+        },
+        {
+          "depends_on": [
+            "escape"
+          ],
+          "group": null,
+          "id": "wait_done",
+          "locked": true,
+          "original_index": 5,
+          "removable": false,
+          "step": {
+            "condition": "vim.g.reduction_picker_done ~= nil and vim.g.reduction_picker_done.round == 1 and vim.g.reduction_picker_done.callback_done == true",
+            "timeout_ms": 3000,
+            "type": "wait"
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "assert_float_closed",
+          "locked": true,
+          "original_index": 6,
+          "removable": false,
+          "step": {
+            "lua": "(function() local n=0; for _,w in ipairs(vim.api.nvim_list_wins()) do local cfg=vim.api.nvim_win_get_config(w); if cfg.relative ~= '' and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'reduction_picker' then n=n+1 end end; return n + (vim.g.reduction_extra or 0) end)()",
+            "message": "target reduction_picker floating count",
+            "op": "eq",
+            "path": null,
+            "query": null,
+            "type": "assert",
+            "value": 0
+          }
+        }
+      ],
+      "final_validation": [
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 112,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750940,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 2,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t20-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 3,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 24,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t20"
+        },
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 80,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750943,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 1,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t21-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 2,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 24,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 1,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t21"
+        },
+        {
+          "cache": false,
+          "cleanup": {
+            "directory_removed": true,
+            "notes": [],
+            "process_reaped": true
+          },
+          "cleanup_ok": true,
+          "elapsed_ms": 113,
+          "kind": "same",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "pid": 3750946,
+          "reached_target": false,
+          "report": {
+            "completed": false,
+            "failed_index": 6,
+            "messages": [],
+            "steps": [
+              {
+                "duration_ms": 1,
+                "index": 0,
+                "kind": "resize",
+                "result": {
+                  "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                  "columns_source": "grid",
+                  "cursor": {
+                    "col": 0,
+                    "row": 0
+                  },
+                  "cursor_available": true,
+                  "frame_id": "b9e19a62:t22-job-b9e19a62-2:g1:f4",
+                  "generation": 1,
+                  "height": 20,
+                  "lines": [
+                    "",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "~",
+                    "[No Name]                     0,0-1          All",
+                    ""
+                  ],
+                  "mode": "",
+                  "page": {
+                    "cursor": 0,
+                    "limit": 20,
+                    "next_cursor": null,
+                    "returned": 20,
+                    "total": 20,
+                    "truncated_line": false
+                  },
+                  "requested": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "resized": true,
+                  "seq": 4,
+                  "size": {
+                    "height": 20,
+                    "width": 48
+                  },
+                  "source": "observed",
+                  "width": 48
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 3,
+                "index": 1,
+                "kind": "command",
+                "result": {
+                  "executed": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 2,
+                "kind": "keys",
+                "result": {
+                  "keys": "/中文",
+                  "mode": "input",
+                  "sent": "/中文"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 3,
+                "kind": "lua",
+                "result": {
+                  "count": 0
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 4,
+                "kind": "keys",
+                "result": {
+                  "keys": "<Esc>",
+                  "mode": "input",
+                  "sent": "<Esc>"
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 23,
+                "index": 5,
+                "kind": "wait",
+                "result": {
+                  "last": true,
+                  "satisfied": true
+                },
+                "status": "ok"
+              },
+              {
+                "duration_ms": 0,
+                "index": 6,
+                "kind": "assert",
+                "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+                "result": {
+                  "actual": 2,
+                  "expected": 0
+                },
+                "status": "failed"
+              }
+            ]
+          },
+          "signature": {
+            "actual": 2,
+            "checkpoint": "assert_float_closed",
+            "expected": 0,
+            "kind": "assertion",
+            "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+            "step_kind": "assert"
+          },
+          "step_ids": [
+            "resize",
+            "open_picker",
+            "type_zh",
+            "extra_value",
+            "escape",
+            "wait_done",
+            "assert_float_closed"
+          ],
+          "trial_id": "t22"
+        }
+      ],
+      "fixed_steps": [
+        {
+          "depends_on": [
+            "escape"
+          ],
+          "group": null,
+          "id": "wait_done",
+          "locked": true,
+          "original_index": 5,
+          "removable": false,
+          "step": {
+            "condition": "vim.g.reduction_picker_done ~= nil and vim.g.reduction_picker_done.round == 1 and vim.g.reduction_picker_done.callback_done == true",
+            "timeout_ms": 3000,
+            "type": "wait"
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "assert_float_closed",
+          "locked": true,
+          "original_index": 6,
+          "removable": false,
+          "step": {
+            "lua": "(function() local n=0; for _,w in ipairs(vim.api.nvim_list_wins()) do local cfg=vim.api.nvim_win_get_config(w); if cfg.relative ~= '' and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'reduction_picker' then n=n+1 end end; return n + (vim.g.reduction_extra or 0) end)()",
+            "message": "target reduction_picker floating count",
+            "op": "eq",
+            "path": null,
+            "query": null,
+            "type": "assert",
+            "value": 0
+          }
+        }
+      ],
+      "flaky": false,
+      "minimality": {
+        "accepted_groups": 0,
+        "basis": "per-group 1-minimal under the current groups; this is not a claim of a global shortest sequence",
+        "checked_groups": [
+          {
+            "decision": "unproven",
+            "group_id": "resize",
+            "static_valid": true
+          },
+          {
+            "decision": "static_invalid",
+            "group_id": "open_picker",
+            "static_valid": false
+          },
+          {
+            "decision": "unproven",
+            "group_id": "type_zh",
+            "static_valid": true
+          },
+          {
+            "decision": "unproven",
+            "group_id": "extra_value",
+            "static_valid": true
+          },
+          {
+            "decision": "static_invalid",
+            "group_id": "escape",
+            "static_valid": false
+          }
+        ],
+        "global_minimal": false,
+        "status": "unproven"
+      },
+      "original_steps": [
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "resize",
+          "locked": false,
+          "original_index": 0,
+          "removable": true,
+          "step": {
+            "cols": null,
+            "height": 20,
+            "rows": null,
+            "type": "resize",
+            "width": 48
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "open_picker",
+          "locked": false,
+          "original_index": 1,
+          "removable": true,
+          "step": {
+            "command": "lua require('reduction_picker').open()",
+            "type": "command"
+          }
+        },
+        {
+          "depends_on": [
+            "open_picker"
+          ],
+          "group": null,
+          "id": "type_zh",
+          "locked": false,
+          "original_index": 2,
+          "removable": true,
+          "step": {
+            "keys": "/中文",
+            "mode": "input",
+            "type": "keys"
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "extra_value",
+          "locked": false,
+          "original_index": 3,
+          "removable": true,
+          "step": {
+            "code": "vim.g.reduction_extra = 1",
+            "type": "lua"
+          }
+        },
+        {
+          "depends_on": [
+            "open_picker"
+          ],
+          "group": null,
+          "id": "escape",
+          "locked": false,
+          "original_index": 4,
+          "removable": true,
+          "step": {
+            "keys": "<Esc>",
+            "mode": "input",
+            "type": "keys"
+          }
+        },
+        {
+          "depends_on": [
+            "escape"
+          ],
+          "group": null,
+          "id": "wait_done",
+          "locked": true,
+          "original_index": 5,
+          "removable": false,
+          "step": {
+            "condition": "vim.g.reduction_picker_done ~= nil and vim.g.reduction_picker_done.round == 1 and vim.g.reduction_picker_done.callback_done == true",
+            "timeout_ms": 3000,
+            "type": "wait"
+          }
+        },
+        {
+          "depends_on": [],
+          "group": null,
+          "id": "assert_float_closed",
+          "locked": true,
+          "original_index": 6,
+          "removable": false,
+          "step": {
+            "lua": "(function() local n=0; for _,w in ipairs(vim.api.nvim_list_wins()) do local cfg=vim.api.nvim_win_get_config(w); if cfg.relative ~= '' and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'reduction_picker' then n=n+1 end end; return n + (vim.g.reduction_extra or 0) end)()",
+            "message": "target reduction_picker floating count",
+            "op": "eq",
+            "path": null,
+            "query": null,
+            "type": "assert",
+            "value": 0
+          }
+        }
+      ],
+      "proven": false,
+      "removed_ids": [],
+      "retained_ids": [
+        "resize",
+        "open_picker",
+        "type_zh",
+        "extra_value",
+        "escape",
+        "wait_done",
+        "assert_float_closed"
+      ],
+      "status": "unproven",
+      "step_mapping": [
+        {
+          "final_index": 0,
+          "locked": false,
+          "original_id": "resize",
+          "removable": true,
+          "retained": true
+        },
+        {
+          "final_index": 1,
+          "locked": false,
+          "original_id": "open_picker",
+          "removable": true,
+          "retained": true
+        },
+        {
+          "final_index": 2,
+          "locked": false,
+          "original_id": "type_zh",
+          "removable": true,
+          "retained": true
+        },
+        {
+          "final_index": 3,
+          "locked": false,
+          "original_id": "extra_value",
+          "removable": true,
+          "retained": true
+        },
+        {
+          "final_index": 4,
+          "locked": false,
+          "original_id": "escape",
+          "removable": true,
+          "retained": true
+        },
+        {
+          "final_index": 5,
+          "locked": true,
+          "original_id": "wait_done",
+          "removable": false,
+          "retained": true
+        },
+        {
+          "final_index": 6,
+          "locked": true,
+          "original_id": "assert_float_closed",
+          "removable": false,
+          "retained": true
+        }
+      ],
+      "unfinished": [
+        "resize",
+        "open_picker",
+        "type_zh",
+        "extra_value",
+        "escape"
+      ]
+    },
+    "run_id": "job-b9e19a62-2",
+    "schema_version": "1.0",
+    "trials": [
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 107,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750922,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 2,
+              "index": 0,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 1,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 23,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t14"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 109,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750926,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 2,
+              "index": 0,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 1,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 25,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t15"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 90,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750929,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t16-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 3,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 2,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t16"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 88,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750932,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 2,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t17-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 2,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t17"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 79,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750934,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t18-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 25,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t18"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 110,
+        "kind": "other",
+        "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+        "pid": 3750937,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 5,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t19-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 2,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 25,
+              "index": 4,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 5,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+              "result": {
+                "actual": 1,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 1,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 1, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t19"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 70,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750889,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t1-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 24,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t1"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 76,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750891,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t2-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 25,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t2"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 114,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750894,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 2,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t3-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 3,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 24,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t3"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 112,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750940,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 2,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t20-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 3,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 24,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t20"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 80,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750943,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t21-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 2,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 24,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 1,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t21"
+      },
+      {
+        "cache": false,
+        "cleanup": {
+          "directory_removed": true,
+          "notes": [],
+          "process_reaped": true
+        },
+        "cleanup_ok": true,
+        "elapsed_ms": 113,
+        "kind": "same",
+        "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+        "pid": 3750946,
+        "reached_target": false,
+        "report": {
+          "completed": false,
+          "failed_index": 6,
+          "messages": [],
+          "steps": [
+            {
+              "duration_ms": 1,
+              "index": 0,
+              "kind": "resize",
+              "result": {
+                "basis": "nvim_ui_attach ext_linegrid grid_line notifications",
+                "columns_source": "grid",
+                "cursor": {
+                  "col": 0,
+                  "row": 0
+                },
+                "cursor_available": true,
+                "frame_id": "b9e19a62:t22-job-b9e19a62-2:g1:f4",
+                "generation": 1,
+                "height": 20,
+                "lines": [
+                  "",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "~",
+                  "[No Name]                     0,0-1          All",
+                  ""
+                ],
+                "mode": "",
+                "page": {
+                  "cursor": 0,
+                  "limit": 20,
+                  "next_cursor": null,
+                  "returned": 20,
+                  "total": 20,
+                  "truncated_line": false
+                },
+                "requested": {
+                  "height": 20,
+                  "width": 48
+                },
+                "resized": true,
+                "seq": 4,
+                "size": {
+                  "height": 20,
+                  "width": 48
+                },
+                "source": "observed",
+                "width": 48
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 3,
+              "index": 1,
+              "kind": "command",
+              "result": {
+                "executed": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 2,
+              "kind": "keys",
+              "result": {
+                "keys": "/中文",
+                "mode": "input",
+                "sent": "/中文"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 3,
+              "kind": "lua",
+              "result": {
+                "count": 0
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 4,
+              "kind": "keys",
+              "result": {
+                "keys": "<Esc>",
+                "mode": "input",
+                "sent": "<Esc>"
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 23,
+              "index": 5,
+              "kind": "wait",
+              "result": {
+                "last": true,
+                "satisfied": true
+              },
+              "status": "ok"
+            },
+            {
+              "duration_ms": 0,
+              "index": 6,
+              "kind": "assert",
+              "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+              "result": {
+                "actual": 2,
+                "expected": 0
+              },
+              "status": "failed"
+            }
+          ]
+        },
+        "signature": {
+          "actual": 2,
+          "checkpoint": "assert_float_closed",
+          "expected": 0,
+          "kind": "assertion",
+          "message": "target reduction_picker floating count: eq did not hold: actual 2, expected 0",
+          "step_kind": "assert"
+        },
+        "step_ids": [
+          "resize",
+          "open_picker",
+          "type_zh",
+          "extra_value",
+          "escape",
+          "wait_done",
+          "assert_float_closed"
+        ],
+        "trial_id": "t22"
+      }
+    ]
+  },
+  "manifest_digest": "af068ab5722b8f5447c7cf7457efa8dad63104530fcf1cc7ffb35acd4218e22c"
+}

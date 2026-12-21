@@ -24,6 +24,7 @@ use tracing::instrument;
 
 use crate::evidence::sha256_hex;
 use crate::server::core::NeovimMcpServer;
+use crate::server::debug::recording::RecordingSession;
 use crate::server::debug::replay::{
     AssertOp, KeyInputMode, RunReport, Step, StepStatus, run_steps, step_kind,
 };
@@ -36,11 +37,17 @@ pub const MAX_PLANS: usize = 64;
 pub const MAX_JOBS: usize = 64;
 
 fn invalid_params(message: impl Into<String>) -> McpError {
-    McpError::invalid_params(message.into(), Some(json!({ "error_type": "invalid_params" })))
+    McpError::invalid_params(
+        message.into(),
+        Some(json!({ "error_type": "invalid_params" })),
+    )
 }
 
 fn denied(error_type: &str, message: impl Into<String>, data: Value) -> McpError {
-    McpError::invalid_request(message.into(), Some(json!({ "error_type": error_type, "details": data })))
+    McpError::invalid_request(
+        message.into(),
+        Some(json!({ "error_type": error_type, "details": data })),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -76,9 +83,15 @@ impl Default for ReduceBudget {
 impl ReduceBudget {
     fn normalized(&self) -> (u64, u64, u64) {
         (
-            self.max_launches.unwrap_or(DEFAULT_MAX_LAUNCHES).clamp(1, 1000),
-            self.max_total_ms.unwrap_or(DEFAULT_MAX_TOTAL_MS).clamp(100, 3_600_000),
-            self.step_timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS).clamp(100, 120_000),
+            self.max_launches
+                .unwrap_or(DEFAULT_MAX_LAUNCHES)
+                .clamp(1, 1000),
+            self.max_total_ms
+                .unwrap_or(DEFAULT_MAX_TOTAL_MS)
+                .clamp(100, 3_600_000),
+            self.step_timeout_ms
+                .unwrap_or(DEFAULT_STEP_TIMEOUT_MS)
+                .clamp(100, 120_000),
         )
     }
 }
@@ -226,8 +239,6 @@ enum TrialKind {
     Pass,
     Invalid,
     Blocked,
-    Cancelled,
-    Budget,
 }
 
 impl TrialKind {
@@ -238,8 +249,6 @@ impl TrialKind {
             TrialKind::Pass => "pass",
             TrialKind::Invalid => "invalid",
             TrialKind::Blocked => "blocked",
-            TrialKind::Cancelled => "cancelled",
-            TrialKind::Budget => "budget",
         }
     }
 }
@@ -452,14 +461,22 @@ impl ReductionRegistry {
 
     fn next_plan_id(&self, session_id: &str) -> String {
         let mut inner = self.lock();
-        let id = format!("plan-{}-{}", &session_id[..session_id.len().min(8)], inner.next_plan);
+        let id = format!(
+            "plan-{}-{}",
+            &session_id[..session_id.len().min(8)],
+            inner.next_plan
+        );
         inner.next_plan += 1;
         id
     }
 
     fn next_job_id(&self, session_id: &str) -> String {
         let mut inner = self.lock();
-        let id = format!("job-{}-{}", &session_id[..session_id.len().min(8)], inner.next_job);
+        let id = format!(
+            "job-{}-{}",
+            &session_id[..session_id.len().min(8)],
+            inner.next_job
+        );
         inner.next_job += 1;
         id
     }
@@ -501,8 +518,19 @@ impl ReductionRegistry {
             inner.job_order.remove(0);
             inner.jobs.remove(&oldest);
         }
-        inner.job_order.push(job.state.lock().unwrap_or_else(|p| p.into_inner()).id.clone());
-        let id = job.state.lock().unwrap_or_else(|p| p.into_inner()).id.clone();
+        inner.job_order.push(
+            job.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .id
+                .clone(),
+        );
+        let id = job
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .id
+            .clone();
         inner.jobs.insert(id, job);
     }
 
@@ -546,13 +574,26 @@ fn risky_text(kind: &str, text: &str) -> Option<String> {
         if trimmed.starts_with('!') || trimmed.contains(":!") || lower.contains("silent !") {
             return Some(format!("{kind} invokes an external shell command"));
         }
-        if trimmed.starts_with("terminal") || trimmed.starts_with("term ") || trimmed.contains(":terminal") {
-            return Some(format!("{kind} opens a terminal with external side effects"));
+        if trimmed.starts_with("terminal")
+            || trimmed.starts_with("term ")
+            || trimmed.contains(":terminal")
+        {
+            return Some(format!(
+                "{kind} opens a terminal with external side effects"
+            ));
         }
-        if lower.contains("curl ") || lower.contains("wget ") || lower.contains(" bash ") || lower.contains(" sh -c") {
+        if lower.contains("curl ")
+            || lower.contains("wget ")
+            || lower.contains(" bash ")
+            || lower.contains(" sh -c")
+        {
             return Some(format!("{kind} invokes a network or shell tool"));
         }
-        if kind == "command" && (trimmed.starts_with("read !") || trimmed.starts_with("r !") || trimmed.starts_with("write !")) {
+        if kind == "command"
+            && (trimmed.starts_with("read !")
+                || trimmed.starts_with("r !")
+                || trimmed.starts_with("write !"))
+        {
             return Some("command invokes an external program".to_string());
         }
     }
@@ -562,15 +603,31 @@ fn risky_text(kind: &str, text: &str) -> Option<String> {
 fn step_frame_refs(step: &Step) -> Vec<&str> {
     let mut refs = Vec::new();
     match step {
-        Step::Screen { frame_id: Some(value), .. } => refs.push(value.as_str()),
-        Step::ScreenWait { since: Some(value), .. } => refs.push(value.as_str()),
-        Step::ScreenDiff { base: Some(value), target: Some(target) } => {
+        Step::Screen {
+            frame_id: Some(value),
+            ..
+        } => refs.push(value.as_str()),
+        Step::ScreenWait {
+            since: Some(value), ..
+        } => refs.push(value.as_str()),
+        Step::ScreenDiff {
+            base: Some(value),
+            target: Some(target),
+        } => {
             refs.push(value.as_str());
             refs.push(target.as_str());
         }
-        Step::ScreenDiff { base: Some(value), .. } => refs.push(value.as_str()),
-        Step::ScreenDiff { target: Some(value), .. } => refs.push(value.as_str()),
-        Step::ScreenAssert { frame_id: Some(value), .. } => refs.push(value.as_str()),
+        Step::ScreenDiff {
+            base: Some(value), ..
+        } => refs.push(value.as_str()),
+        Step::ScreenDiff {
+            target: Some(value),
+            ..
+        } => refs.push(value.as_str()),
+        Step::ScreenAssert {
+            frame_id: Some(value),
+            ..
+        } => refs.push(value.as_str()),
         _ => {}
     }
     refs
@@ -582,13 +639,17 @@ fn validate_step_safety(step: &ReduceStep) -> Result<(), McpError> {
         Step::Command { command, .. } => problem = risky_text("command", command),
         Step::Lua { code, .. } => problem = risky_text("lua", code),
         Step::Wait { condition, .. } => problem = risky_text("wait condition", condition),
-        Step::Assert { lua: Some(expression), .. } => problem = risky_text("assert lua", expression),
+        Step::Assert {
+            lua: Some(expression),
+            ..
+        } => problem = risky_text("assert lua", expression),
         Step::Open { path } => {
-            if Path::new(path).is_absolute()
-                || Path::new(path).components().any(|component| matches!(component, std::path::Component::ParentDir))
-            {
-                problem = Some("open path must stay inside the experiment working directory".to_string());
-            }
+            let escapes = Path::new(path).is_absolute()
+                || Path::new(path)
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
+            problem = escapes
+                .then(|| "open path must stay inside the experiment working directory".to_string());
         }
         _ => {}
     }
@@ -607,12 +668,8 @@ fn validate_step_safety(step: &ReduceStep) -> Result<(), McpError> {
     Ok(())
 }
 
-fn remap_step_refs(
-    step: &mut Step,
-    all_steps: &[ReduceStep],
-    new_index: &BTreeMap<usize, usize>,
-) {
-    let mut rewrite = |slot: &mut Option<String>| {
+fn remap_step_refs(step: &mut Step, all_steps: &[ReduceStep], new_index: &BTreeMap<usize, usize>) {
+    let rewrite = |slot: &mut Option<String>| {
         if let Some(value) = slot.as_deref()
             && let Some(rest) = value.strip_prefix("step:")
             && let Ok(original_index) = rest.parse::<usize>()
@@ -635,10 +692,7 @@ fn remap_step_refs(
     }
 }
 
-fn normalize_steps(
-    values: &[Value],
-    policy: &ReducePolicy,
-) -> Result<Vec<ReduceStep>, McpError> {
+fn normalize_steps(values: &[Value], policy: &ReducePolicy) -> Result<Vec<ReduceStep>, McpError> {
     if values.is_empty() {
         return Err(invalid_params("steps must not be empty"));
     }
@@ -744,7 +798,10 @@ fn normalize_steps(
                     step.id
                 ))
             })?;
-            let Some(target) = steps.iter().find(|item| item.original_index == target_index) else {
+            let Some(target) = steps
+                .iter()
+                .find(|item| item.original_index == target_index)
+            else {
                 return Err(invalid_params(format!(
                     "step '{}' references missing frame step '{reference}'",
                     step.id
@@ -919,9 +976,9 @@ fn static_deletion_reason(
         .filter(|step| {
             step.locked
                 || !step.removable
-                || !groups
-                    .iter()
-                    .any(|group| deleted_group_ids.contains(&group.id) && group.step_ids.contains(&step.id))
+                || !groups.iter().any(|group| {
+                    deleted_group_ids.contains(&group.id) && group.step_ids.contains(&step.id)
+                })
         })
         .map(|step| step.id.as_str())
         .collect();
@@ -976,13 +1033,19 @@ fn manifest_add_file(
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
     if metadata.file_type().is_symlink() {
-        return Err(format!("refusing symbolic link in trusted input: {}", path.display()));
+        return Err(format!(
+            "refusing symbolic link in trusted input: {}",
+            path.display()
+        ));
     }
     if !metadata.is_file() {
-        return Err(format!("trusted input is not a regular file: {}", path.display()));
+        return Err(format!(
+            "trusted input is not a regular file: {}",
+            path.display()
+        ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     manifest.insert(key, sha256_hex(&bytes));
     Ok(())
 }
@@ -995,13 +1058,26 @@ fn manifest_add_tree(
     let metadata = std::fs::symlink_metadata(root)
         .map_err(|error| format!("cannot inspect {}: {error}", root.display()))?;
     if metadata.file_type().is_symlink() {
-        return Err(format!("refusing symbolic link in trusted input: {}", root.display()));
+        return Err(format!(
+            "refusing symbolic link in trusted input: {}",
+            root.display()
+        ));
     }
     if metadata.is_file() {
-        return manifest_add_file(manifest, format!("{key_prefix}/{}", root.file_name().and_then(|n| n.to_str()).unwrap_or("file")), root);
+        return manifest_add_file(
+            manifest,
+            format!(
+                "{key_prefix}/{}",
+                root.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+            ),
+            root,
+        );
     }
     if !metadata.is_dir() {
-        return Err(format!("trusted input is not a file or directory: {}", root.display()));
+        return Err(format!(
+            "trusted input is not a file or directory: {}",
+            root.display()
+        ));
     }
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|error| format!("cannot resolve {}: {error}", root.display()))?;
@@ -1020,7 +1096,10 @@ fn manifest_add_tree(
                 let target = std::fs::canonicalize(&entry)
                     .map_err(|error| format!("cannot resolve link {}: {error}", entry.display()))?;
                 if !target.starts_with(&canonical_root) {
-                    return Err(format!("symbolic link escapes trusted input: {}", entry.display()));
+                    return Err(format!(
+                        "symbolic link escapes trusted input: {}",
+                        entry.display()
+                    ));
                 }
                 if target.is_dir() {
                     stack.push(entry.clone());
@@ -1028,7 +1107,10 @@ fn manifest_add_tree(
                     let relative = entry.strip_prefix(root).unwrap_or(&entry);
                     manifest_add_file(
                         manifest,
-                        format!("{key_prefix}/{}", relative.to_string_lossy().replace('\\', "/")),
+                        format!(
+                            "{key_prefix}/{}",
+                            relative.to_string_lossy().replace('\\', "/")
+                        ),
                         &target,
                     )?;
                 }
@@ -1040,11 +1122,17 @@ fn manifest_add_tree(
                 let relative = entry.strip_prefix(root).unwrap_or(&entry);
                 manifest_add_file(
                     manifest,
-                    format!("{key_prefix}/{}", relative.to_string_lossy().replace('\\', "/")),
+                    format!(
+                        "{key_prefix}/{}",
+                        relative.to_string_lossy().replace('\\', "/")
+                    ),
                     &entry,
                 )?;
             } else {
-                return Err(format!("unsupported trusted input type: {}", entry.display()));
+                return Err(format!(
+                    "unsupported trusted input type: {}",
+                    entry.display()
+                ));
             }
         }
     }
@@ -1063,7 +1151,11 @@ fn manifest_for_spec(spec: &SandboxSpec) -> Result<(BTreeMap<String, String>, St
         manifest_add_tree(&mut manifest, &format!("file:{index}"), file)?;
     }
     for plugin in &spec.plugins {
-        manifest_add_tree(&mut manifest, &format!("plugin:{}", plugin.name), &plugin.dir)?;
+        manifest_add_tree(
+            &mut manifest,
+            &format!("plugin:{}", plugin.name),
+            &plugin.dir,
+        )?;
     }
     if let Some(seed) = &spec.seed_data_from {
         manifest_add_tree(&mut manifest, "seed", seed)?;
@@ -1081,7 +1173,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: &Path) -> Result<(), String>
         let canonical_root = std::fs::canonicalize(root)
             .map_err(|error| format!("cannot resolve root {}: {error}", root.display()))?;
         if !target.starts_with(&canonical_root) {
-            return Err(format!("symbolic link escapes trusted input: {}", src.display()));
+            return Err(format!(
+                "symbolic link escapes trusted input: {}",
+                src.display()
+            ));
         }
         if target.is_dir() {
             return copy_dir_recursive(&target, dst, root);
@@ -1098,7 +1193,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: &Path) -> Result<(), String>
             .collect();
         entries.sort();
         for entry in entries {
-            let name = entry.file_name().ok_or_else(|| "entry without name".to_string())?;
+            let name = entry
+                .file_name()
+                .ok_or_else(|| "entry without name".to_string())?;
             copy_dir_recursive(&entry, &dst.join(name), root)?;
         }
         Ok(())
@@ -1114,8 +1211,13 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    std::fs::copy(src, dst)
-        .map_err(|error| format!("cannot copy {} to {}: {error}", src.display(), dst.display()))?;
+    std::fs::copy(src, dst).map_err(|error| {
+        format!(
+            "cannot copy {} to {}: {error}",
+            src.display(),
+            dst.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -1127,7 +1229,11 @@ fn snapshot_spec(original: &SandboxSpec, root: &Path) -> Result<SandboxSpec, Str
         let dst = if config.is_dir() {
             root.join("config")
         } else {
-            root.join("config").join("init.lua")
+            let name = config
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("init.lua");
+            root.join("config").join(name)
         };
         copy_dir_recursive(config, &dst, config)?;
         spec.config_path = Some(dst);
@@ -1168,7 +1274,10 @@ fn normalize_text(text: &str) -> String {
             (r#"/tmp/[^\s:'")\]]+"#, "<tmp>"),
             (r#"/var/folders/[^\s:'")\]]+"#, "<tmp>"),
             (r#"\bpid[ =:]*\d+\b"#, "pid <pid>"),
-            (r#"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\s]*"#, "<time>"),
+            (
+                r#"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\s]*"#,
+                "<time>",
+            ),
             (r#"\b\d+\.\d+(?:ms|s)\b"#, "<duration>"),
         ]
         .into_iter()
@@ -1228,7 +1337,11 @@ fn failure_signature(report: &RunReport, steps: &[ReduceStep]) -> Option<Value> 
     })
 }
 
-fn reached_target(report: &RunReport, steps: &[ReduceStep], target_checkpoint: Option<&str>) -> bool {
+fn reached_target(
+    report: &RunReport,
+    steps: &[ReduceStep],
+    target_checkpoint: Option<&str>,
+) -> bool {
     if report.completed {
         return true;
     }
@@ -1271,6 +1384,7 @@ impl PairDecision {
 enum JobStop {
     Cancelled,
     Budget,
+    AuthorizationLost(String),
     Failed(String),
 }
 
@@ -1302,6 +1416,7 @@ struct Runner {
     all_groups: Vec<Group>,
     all_steps: Vec<ReduceStep>,
     control_steps: Vec<ReduceStep>,
+    authorization: Option<Arc<RecordingSession>>,
 }
 
 impl Runner {
@@ -1328,12 +1443,23 @@ impl Runner {
             || self.started.elapsed().as_millis() as u64 >= self.budget.1
     }
 
+    fn authorization_ok(&self) -> Result<(), JobStop> {
+        if let Some(session) = &self.authorization
+            && let Err(code) = session.authorization_boundary()
+        {
+            return Err(JobStop::AuthorizationLost(code.to_string()));
+        }
+        Ok(())
+    }
+
     fn verify_inputs_unchanged(&self) -> Result<(), JobStop> {
-        let (manifest, digest) = manifest_for_spec(&self.original_spec)
-            .map_err(|message| JobStop::Failed(format!("configuration changed or unreadable: {message}")))?;
+        let (manifest, digest) = manifest_for_spec(&self.original_spec).map_err(|message| {
+            JobStop::Failed(format!("configuration changed or unreadable: {message}"))
+        })?;
         if digest != self.original_digest || manifest != self.original_manifest {
             return Err(JobStop::Failed(
-                "configuration or dependency content changed after confirmation; plan again".to_string(),
+                "configuration or dependency content changed after confirmation; plan again"
+                    .to_string(),
             ));
         }
         let (_, snapshot_digest) = manifest_for_spec(&self.snapshot_spec)
@@ -1349,11 +1475,12 @@ impl Runner {
     async fn run_trial(
         &mut self,
         steps: &[ReduceStep],
-        cache_allowed: bool,
+        _cache_allowed: bool,
     ) -> Result<TrialRecord, JobStop> {
         if self.job.cancelled.load(Ordering::SeqCst) {
             return Err(JobStop::Cancelled);
         }
+        self.authorization_ok()?;
         if self.budget_exhausted() {
             return Err(JobStop::Budget);
         }
@@ -1388,7 +1515,10 @@ impl Runner {
             }
         };
         let sandbox = match Sandbox::create_resolved_with_session(
-            &format!("{trial_id}-{}", self.job.state.lock().unwrap_or_else(|p| p.into_inner()).id),
+            &format!(
+                "{trial_id}-{}",
+                self.job.state.lock().unwrap_or_else(|p| p.into_inner()).id
+            ),
             &self.snapshot_spec,
             &resolved,
             &LaunchOptions::default(),
@@ -1430,17 +1560,52 @@ impl Runner {
             state.active_pid = None;
             return Err(JobStop::Cancelled);
         }
+        if let Err(stop) = self.authorization_ok() {
+            let mut sandbox = sandbox;
+            let cleanup = sandbox.destroy().await;
+            self.cleanup_ok &= cleanup.ok();
+            let mut state = self.job.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.active_pid = None;
+            return Err(stop);
+        }
         let mut sandbox = sandbox;
         let step_timeout = Duration::from_millis(self.budget.2);
-        let report = tokio::select! {
-            _ = self.job.cancel_notify.notified() => {
+        enum StepWait {
+            Report(RunReport),
+            Cancelled,
+            AuthorizationLost(JobStop),
+        }
+        let wait_outcome = {
+            let steps_future = run_steps(&sandbox, &step_values, step_timeout);
+            tokio::pin!(steps_future);
+            loop {
+                tokio::select! {
+                    _ = self.job.cancel_notify.notified() => break StepWait::Cancelled,
+                    report = &mut steps_future => break StepWait::Report(report),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if let Err(stop) = self.authorization_ok() {
+                            break StepWait::AuthorizationLost(stop);
+                        }
+                    }
+                }
+            }
+        };
+        let report = match wait_outcome {
+            StepWait::Report(report) => report,
+            StepWait::Cancelled => {
                 let cleanup = sandbox.destroy().await;
                 self.cleanup_ok &= cleanup.ok();
                 let mut state = self.job.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.active_pid = None;
                 return Err(JobStop::Cancelled);
             }
-            report = run_steps(&sandbox, &step_values, step_timeout) => report,
+            StepWait::AuthorizationLost(stop) => {
+                let cleanup = sandbox.destroy().await;
+                self.cleanup_ok &= cleanup.ok();
+                let mut state = self.job.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.active_pid = None;
+                return Err(stop);
+            }
         };
         let cleanup = sandbox.destroy().await;
         self.cleanup_ok &= cleanup.ok();
@@ -1500,10 +1665,10 @@ impl Runner {
             return PairDecision::Unproven;
         }
         let kinds: Vec<TrialKind> = trials.iter().map(|trial| trial.kind).collect();
-        if kinds.iter().any(|kind| *kind == TrialKind::Blocked) {
+        if kinds.contains(&TrialKind::Blocked) {
             return PairDecision::Blocked;
         }
-        if kinds.iter().any(|kind| *kind == TrialKind::Invalid) {
+        if kinds.contains(&TrialKind::Invalid) {
             return PairDecision::Invalid;
         }
         if kinds.iter().all(|kind| *kind == TrialKind::Same) {
@@ -1518,9 +1683,8 @@ impl Runner {
         {
             return PairDecision::Excluded;
         }
-        if kinds.iter().any(|kind| *kind == TrialKind::Same)
-            || (kinds.iter().any(|kind| *kind == TrialKind::Pass)
-                && kinds.iter().any(|kind| *kind == TrialKind::Other))
+        if kinds.contains(&TrialKind::Same)
+            || (kinds.contains(&TrialKind::Pass) && kinds.contains(&TrialKind::Other))
             || (kinds.iter().all(|kind| *kind == TrialKind::Other)
                 && trials[0].signature != trials[1].signature)
         {
@@ -1559,9 +1723,7 @@ impl Runner {
         if decision == PairDecision::Flaky {
             self.flaky = true;
         }
-        if cache_allowed
-            && matches!(decision, PairDecision::BothSame | PairDecision::Excluded)
-        {
+        if cache_allowed && matches!(decision, PairDecision::BothSame | PairDecision::Excluded) {
             self.cache.insert(key, (decision, trials.clone()));
         }
         Ok((decision, trials))
@@ -1583,7 +1745,12 @@ impl Runner {
         let unfinished: Vec<String> = self
             .retained_groups
             .iter()
-            .filter(|gid| !self.proof_records.iter().any(|record| &record.group_id == *gid))
+            .filter(|gid| {
+                !self
+                    .proof_records
+                    .iter()
+                    .any(|record| &record.group_id == *gid)
+            })
             .cloned()
             .collect();
         JobResult {
@@ -1613,10 +1780,7 @@ impl Runner {
         }
     }
 
-    async fn run_baseline(
-        &mut self,
-        steps: &[ReduceStep],
-    ) -> Result<Result<(), String>, JobStop> {
+    async fn run_baseline(&mut self, steps: &[ReduceStep]) -> Result<Result<(), String>, JobStop> {
         for _ in 0..3 {
             let trial = self.run_trial(steps, false).await?;
             self.baseline_trials.push(trial);
@@ -1626,7 +1790,10 @@ impl Runner {
             .iter()
             .map(|trial| trial.signature.clone())
             .collect();
-        let failures = signatures.iter().filter(|signature| signature.is_some()).count();
+        let failures = signatures
+            .iter()
+            .filter(|signature| signature.is_some())
+            .count();
         if failures == 0 {
             return Ok(Err(
                 "original sequence did not fail; there is no failure signature to reproduce"
@@ -1794,7 +1961,9 @@ impl Runner {
                 };
                 if decision == PairDecision::BothSame {
                     record.decision = "accepted".to_string();
-                    record.detail = Some("deleting this group still reproduced the same signature twice".to_string());
+                    record.detail = Some(
+                        "deleting this group still reproduced the same signature twice".to_string(),
+                    );
                     self.accepted.push(record);
                     self.retained_groups.retain(|item| item != &gid);
                     changed = true;
@@ -1928,6 +2097,7 @@ struct PreparedSource {
     draft_info: Option<(String, String)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_payload(
     source: &str,
     steps: &[ReduceStep],
@@ -1962,16 +2132,13 @@ async fn prepare_source(
     server: &NeovimMcpServer,
     req: &ReduceReproRequest,
 ) -> Result<PreparedSource, McpError> {
-    let source = req
-        .source
-        .clone()
-        .unwrap_or_else(|| {
-            if req.draft_hash.is_some() {
-                "recording".to_string()
-            } else {
-                "independent".to_string()
-            }
-        });
+    let source = req.source.clone().unwrap_or_else(|| {
+        if req.draft_hash.is_some() {
+            "recording".to_string()
+        } else {
+            "independent".to_string()
+        }
+    });
     if source != "recording" && source != "independent" {
         return Err(invalid_params(format!(
             "unknown source '{source}'; expected recording or independent"
@@ -2077,14 +2244,15 @@ async fn prepare_source(
                 json!({"session_id": session_id, "draft_hash": draft_hash, "gaps": stored.gaps}),
             ));
         }
-        if let Some(provided) = &req.steps {
-            if serde_json::to_value(provided).unwrap_or(Value::Null) != Value::Array(stored.steps.clone()) {
-                return Err(denied(
-                    "draft_changed",
-                    "provided steps no longer match the confirmed draft hash; review the changed draft",
-                    json!({"session_id": session_id, "draft_hash": draft_hash, "confirmation_required": true}),
-                ));
-            }
+        if let Some(provided) = &req.steps
+            && serde_json::to_value(provided).unwrap_or(Value::Null)
+                != Value::Array(stored.steps.clone())
+        {
+            return Err(denied(
+                "draft_changed",
+                "provided steps no longer match the confirmed draft hash; review the changed draft",
+                json!({"session_id": session_id, "draft_hash": draft_hash, "confirmation_required": true}),
+            ));
         }
         let steps = normalize_steps(&stored.steps, &policy)?;
         let control_steps = if let Some(control) = &req.control_steps {
@@ -2092,7 +2260,11 @@ async fn prepare_source(
         } else {
             Vec::new()
         };
-        (steps, control_steps, Some((session_id.to_string(), draft_hash.to_string())))
+        (
+            steps,
+            control_steps,
+            Some((session_id.to_string(), draft_hash.to_string())),
+        )
     } else {
         let values = req
             .steps
@@ -2193,8 +2365,7 @@ async fn handle_plan(
     let policy = req.policy.clone().unwrap_or_default();
     let budget = req.budget.clone().unwrap_or_default();
     let groups = build_groups(&prepared.steps, &policy)?;
-    let (manifest, input_digest) =
-        manifest_for_spec(&prepared.spec).map_err(|message| invalid_params(message))?;
+    let (manifest, input_digest) = manifest_for_spec(&prepared.spec).map_err(invalid_params)?;
     let digest = sha256_hex(
         serde_json::to_vec(&plan_payload(
             &prepared.source,
@@ -2259,12 +2430,19 @@ async fn handle_start(
         .plan_digest
         .as_deref()
         .ok_or_else(|| invalid_params("plan_digest is required for start"))?;
-    let plan = server
-        .reduction
-        .get_plan(plan_id)
-        .ok_or_else(|| denied("plan_not_found", "unknown plan_id or plan expired", json!({"plan_id": plan_id})))?;
+    let plan = server.reduction.get_plan(plan_id).ok_or_else(|| {
+        denied(
+            "plan_not_found",
+            "unknown plan_id or plan expired",
+            json!({"plan_id": plan_id}),
+        )
+    })?;
     if plan.session_id != server.debug_session.id() {
-        return Err(denied("plan_not_found", "plan belongs to another session", json!({"plan_id": plan_id})));
+        return Err(denied(
+            "plan_not_found",
+            "plan belongs to another session",
+            json!({"plan_id": plan_id}),
+        ));
     }
     if plan.digest != plan_digest {
         return Err(denied(
@@ -2273,8 +2451,7 @@ async fn handle_start(
             json!({"plan_id": plan.id, "expected_plan_digest": plan.digest, "provided_plan_digest": plan_digest}),
         ));
     }
-    let (manifest, input_digest) =
-        manifest_for_spec(&plan.spec).map_err(|message| invalid_params(message))?;
+    let (manifest, input_digest) = manifest_for_spec(&plan.spec).map_err(invalid_params)?;
     let current_trust = resolve(&plan.spec)
         .map_err(invalid_params)?
         .plan(&plan.spec)
@@ -2300,14 +2477,17 @@ async fn handle_start(
     if let Some(provided) = &req.steps {
         let normalized = normalize_steps(provided, &plan.policy)?;
         let same_steps = normalized.len() == plan.steps.len()
-            && normalized.iter().zip(plan.steps.iter()).all(|(left, right)| {
-                left.id == right.id
-                    && left.step_json() == right.step_json()
-                    && left.locked == right.locked
-                    && left.removable == right.removable
-                    && left.group == right.group
-                    && left.depends_on == right.depends_on
-            });
+            && normalized
+                .iter()
+                .zip(plan.steps.iter())
+                .all(|(left, right)| {
+                    left.id == right.id
+                        && left.step_json() == right.step_json()
+                        && left.locked == right.locked
+                        && left.removable == right.removable
+                        && left.group == right.group
+                        && left.depends_on == right.depends_on
+                });
         if !same_steps {
             needs_review.push("steps".to_string());
         }
@@ -2346,13 +2526,22 @@ async fn handle_start(
             }),
         ));
     }
+    let mut bound_session: Option<Arc<RecordingSession>> = None;
     if let Some((session_id, draft_hash)) = &plan.draft_info {
         let session = server.debug_session.recording(session_id).ok_or_else(|| {
-            denied("draft_not_found", "the capture session that owns this draft is no longer available", json!({"session_id": session_id, "draft_hash": draft_hash}))
+            denied(
+                "draft_not_found",
+                "the capture session that owns this draft is no longer available",
+                json!({"session_id": session_id, "draft_hash": draft_hash}),
+            )
         })?;
         super::debug::recording::prepare_stack_read(server, &session).await?;
         if session.is_invalidated() {
-            return Err(denied("draft_invalidated", "the capture session was revoked or invalidated before start", json!({"session_id": session_id, "draft_hash": draft_hash})));
+            return Err(denied(
+                "draft_invalidated",
+                "the capture session was revoked or invalidated before start",
+                json!({"session_id": session_id, "draft_hash": draft_hash}),
+            ));
         }
         let stored = session
             .drafts
@@ -2362,38 +2551,44 @@ async fn handle_start(
             .cloned()
             .ok_or_else(|| denied("draft_changed", "draft is no longer present in the capture session", json!({"session_id": session_id, "draft_hash": draft_hash, "confirmation_required": true})))?;
         if !stored.auto_executable || !stored.gaps.is_empty() {
-            return Err(denied("draft_gaps_blocked", "draft contains gaps and cannot be auto-executed", json!({"session_id": session_id, "draft_hash": draft_hash, "gaps": stored.gaps})));
+            return Err(denied(
+                "draft_gaps_blocked",
+                "draft contains gaps and cannot be auto-executed",
+                json!({"session_id": session_id, "draft_hash": draft_hash, "gaps": stored.gaps}),
+            ));
         }
+        bound_session = Some(session.clone());
     }
     let session_id = server.debug_session.id().to_string();
     let job_id = server.reduction.next_job_id(&session_id);
-    if let Some(existing) = server.reduction.bind_job(plan_id, &job_id) {
-        if let Some(job) = server.reduction.get_job(&existing, &session_id) {
-            return Ok(json!({
-                "job_id": existing,
-                "status": job.snapshot()["status"],
-                "duplicate_start": true,
-                "job": job.snapshot(),
-            }));
-        }
+    if let Some(existing) = server.reduction.bind_job(plan_id, &job_id)
+        && let Some(job) = server.reduction.get_job(&existing, &session_id)
+    {
+        return Ok(json!({
+            "job_id": existing,
+            "status": job.snapshot()["status"],
+            "duplicate_start": true,
+            "job": job.snapshot(),
+        }));
     }
-    let snapshot_dir = std::env::temp_dir().join(format!(
-        "nvim-mcp-reduce-{}-{}",
-        std::process::id(),
-        job_id
-    ));
+    let snapshot_dir =
+        std::env::temp_dir().join(format!("nvim-mcp-reduce-{}-{}", std::process::id(), job_id));
     let snapshot_spec = match snapshot_spec(&plan.spec, &snapshot_dir) {
         Ok(spec) => spec,
         Err(message) => {
             let _ = std::fs::remove_dir_all(&snapshot_dir);
-            return Err(invalid_params(format!("cannot create confirmed input snapshot: {message}")));
+            return Err(invalid_params(format!(
+                "cannot create confirmed input snapshot: {message}"
+            )));
         }
     };
     let snapshot_digest = match manifest_for_spec(&snapshot_spec) {
         Ok((_, digest)) => digest,
         Err(message) => {
             let _ = std::fs::remove_dir_all(&snapshot_dir);
-            return Err(invalid_params(format!("cannot verify confirmed input snapshot: {message}")));
+            return Err(invalid_params(format!(
+                "cannot verify confirmed input snapshot: {message}"
+            )));
         }
     };
     if snapshot_digest != plan.input_digest {
@@ -2428,7 +2623,15 @@ async fn handle_start(
     let job_clone = job.clone();
     let plan_clone = plan.clone();
     tokio::spawn(async move {
-        execute_job(job_clone, plan_clone, snapshot_dir, snapshot_spec, snapshot_digest).await;
+        execute_job(
+            job_clone,
+            plan_clone,
+            snapshot_dir,
+            snapshot_spec,
+            snapshot_digest,
+            bound_session,
+        )
+        .await;
     });
     Ok(json!({
         "job_id": job_id,
@@ -2445,6 +2648,7 @@ async fn execute_job(
     snapshot_dir: PathBuf,
     snapshot_spec: SandboxSpec,
     snapshot_digest: String,
+    authorization: Option<Arc<RecordingSession>>,
 ) {
     {
         let mut state = job.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2480,6 +2684,7 @@ async fn execute_job(
         all_groups: plan.groups.clone(),
         all_steps: plan.steps.clone(),
         control_steps: plan.control_steps.clone(),
+        authorization: authorization.clone(),
     };
     let outcome = runner.run_all(&plan).await;
     let mut result = match outcome {
@@ -2489,17 +2694,34 @@ async fn execute_job(
             "budget_exhausted",
             Some("launch or total time budget exhausted before proof completed".to_string()),
         ),
+        Err(JobStop::AuthorizationLost(code)) => {
+            let mut result = runner.partial_result(
+                "authorization_lost",
+                Some(format!(
+                    "capture authorization became invalid during reduction ({code}); evidence was cleared"
+                )),
+            );
+            result.baseline_trials.clear();
+            result.control_trials.clear();
+            result.final_validation.clear();
+            result.deletions.clear();
+            result.baseline_signature = None;
+            result.unfinished = plan.groups.iter().map(|group| group.id.clone()).collect();
+            result
+        }
         Err(JobStop::Failed(message)) => runner.partial_result("failed", Some(message)),
     };
-    let snapshot_removed = std::fs::remove_dir_all(&snapshot_dir).is_ok()
-        || !snapshot_dir.exists();
+    let snapshot_removed = std::fs::remove_dir_all(&snapshot_dir).is_ok() || !snapshot_dir.exists();
     if !snapshot_removed {
         result.cleanup_ok = false;
         result.proven = false;
         if result.status == "proven" {
             result.status = "unproven".to_string();
         }
-        let message = format!("failed to remove confirmed input snapshot {}", snapshot_dir.display());
+        let message = format!(
+            "failed to remove confirmed input snapshot {}",
+            snapshot_dir.display()
+        );
         result.error = Some(match result.error {
             Some(existing) => format!("{existing}; {message}"),
             None => message,
@@ -2522,7 +2744,13 @@ fn handle_status(server: &NeovimMcpServer, req: &ReduceReproRequest) -> Result<V
     let job = server
         .reduction
         .get_job(job_id, session_id)
-        .ok_or_else(|| denied("job_not_found", "unknown job_id in this session", json!({"job_id": job_id})))?;
+        .ok_or_else(|| {
+            denied(
+                "job_not_found",
+                "unknown job_id in this session",
+                json!({"job_id": job_id}),
+            )
+        })?;
     Ok(job.snapshot())
 }
 
@@ -2535,7 +2763,13 @@ fn handle_cancel(server: &NeovimMcpServer, req: &ReduceReproRequest) -> Result<V
     let job = server
         .reduction
         .get_job(job_id, session_id)
-        .ok_or_else(|| denied("job_not_found", "unknown job_id in this session", json!({"job_id": job_id})))?;
+        .ok_or_else(|| {
+            denied(
+                "job_not_found",
+                "unknown job_id in this session",
+                json!({"job_id": job_id}),
+            )
+        })?;
     let was_cancelled = job.cancelled.swap(true, Ordering::SeqCst);
     job.cancel_notify.notify_waiters();
     let snapshot = job.snapshot();
@@ -2629,9 +2863,7 @@ fn step_to_lua(step: &ReduceStep, out: &mut Vec<String>) -> Result<(), String> {
             condition,
             timeout_ms,
         } => {
-            let timeout = timeout_ms
-                .map(|ms| ms.clamp(1, 300_000))
-                .unwrap_or(2_000);
+            let timeout = timeout_ms.map(|ms| ms.clamp(1, 300_000)).unwrap_or(2_000);
             out.push(format!(
                 "  wait_until(function() return child.lua_get({}) end, {}, {}, {})",
                 lua_quote(condition),
@@ -2689,11 +2921,19 @@ fn step_to_lua(step: &ReduceStep, out: &mut Vec<String>) -> Result<(), String> {
                 ));
             }
             let actual_expr = if let Some(path) = path {
-                format!("__mcp_pick(child.lua_get({}), {})", lua_quote(expression), lua_quote(path))
+                format!(
+                    "__mcp_pick(child.lua_get({}), {})",
+                    lua_quote(expression),
+                    lua_quote(path)
+                )
             } else {
                 format!("child.lua_get({})", lua_quote(expression))
             };
-            out.push(format!("  local __actual_{} = {}", sanitize_lua_ident(id), actual_expr));
+            out.push(format!(
+                "  local __actual_{} = {}",
+                sanitize_lua_ident(id),
+                actual_expr
+            ));
             let expected = match op {
                 AssertOp::Truthy | AssertOp::Falsy | AssertOp::Exists => "nil".to_string(),
                 _ => json_to_lua(value.as_ref().unwrap_or(&Value::Null)),
@@ -2915,7 +3155,9 @@ fn validate_export_steps(steps: &[ReduceStep]) -> Result<(), String> {
         }
     }
     if assertions == 0 {
-        return Err("sequence has no assertion step; a regression test must be able to fail".to_string());
+        return Err(
+            "sequence has no assertion step; a regression test must be able to fail".to_string(),
+        );
     }
     Ok(())
 }
@@ -2951,12 +3193,11 @@ fn generate_test_source(
     }
     let module_lua = plugin_module.unwrap_or("");
     let mut out = String::new();
-    out.push_str("-- Generated by nvim-mcp debug_reduce_repro. Review this patch before relying on it.\n");
+    out.push_str(
+        "-- Generated by nvim-mcp debug_reduce_repro. Review this patch before relying on it.\n",
+    );
     out.push_str(&format!("-- source: {source_label}\n"));
-    out.push_str(&format!(
-        "local CASE_ID = {}\n",
-        lua_quote(case_id)
-    ));
+    out.push_str(&format!("local CASE_ID = {}\n", lua_quote(case_id)));
     out.push_str(&format!(
         "local ASSERTION_ID = {}\n",
         lua_quote(assertion_id)
@@ -3331,9 +3572,17 @@ for ref in source_text:gmatch('([%w_/%.%-]+%.png)') do
   end
 end
 
-local cases = MiniTest.collect({
+local ok_collect, cases = pcall(MiniTest.collect, {
   find_files = function() return { abs_test } end,
 })
+if not ok_collect then
+  local detail = tostring(cases)
+  report.detail = detail
+  if detail:find('does not define a test set', 1, true) or detail:find('No cases to execute', 1, true) then
+    finish(4, 'blocked', 'zero_tests')
+  end
+  finish(4, 'blocked', 'invalid_test_file')
+end
 if #cases == 0 then
   report.detail = 'no test cases were discovered in ' .. test_file
   finish(4, 'blocked', 'zero_tests')
@@ -3494,11 +3743,7 @@ fn full_file_patch(relative: &str, content: &str) -> String {
     patch
 }
 
-fn build_reduction_record(
-    plan: &PlanRecord,
-    job_id: &str,
-    result: &JobResult,
-) -> Value {
+fn build_reduction_record(plan: &PlanRecord, job_id: &str, result: &JobResult) -> Value {
     let mut trials: Vec<Value> = Vec::new();
     for record in &result.deletions {
         for trial in &record.trials {
@@ -3579,7 +3824,13 @@ async fn handle_export(
     let job = server
         .reduction
         .get_job(job_id, session_id)
-        .ok_or_else(|| denied("job_not_found", "unknown job_id in this session", json!({"job_id": job_id})))?;
+        .ok_or_else(|| {
+            denied(
+                "job_not_found",
+                "unknown job_id in this session",
+                json!({"job_id": job_id}),
+            )
+        })?;
     let (plan_id, status, result) = {
         let state = job.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(result) = state.result.clone() else {
@@ -3591,19 +3842,52 @@ async fn handle_export(
         };
         (state.plan_id.clone(), state.status.clone(), result)
     };
-    let plan = server
-        .reduction
-        .get_plan(&plan_id)
-        .ok_or_else(|| denied("plan_not_found", "plan expired before export", json!({"plan_id": plan_id})))?;
+    let plan = server.reduction.get_plan(&plan_id).ok_or_else(|| {
+        denied(
+            "plan_not_found",
+            "plan expired before export",
+            json!({"plan_id": plan_id}),
+        )
+    })?;
     if plan.session_id != session_id {
-        return Err(denied("plan_not_found", "plan belongs to another session", json!({"plan_id": plan_id})));
+        return Err(denied(
+            "plan_not_found",
+            "plan belongs to another session",
+            json!({"plan_id": plan_id}),
+        ));
+    }
+    if let Some((draft_session, draft_hash)) = &plan.draft_info {
+        let session = server
+            .debug_session
+            .recording(draft_session)
+            .ok_or_else(|| {
+                denied(
+                    "draft_not_found",
+                    "the capture session that owns this draft is no longer available",
+                    json!({"session_id": draft_session, "draft_hash": draft_hash}),
+                )
+            })?;
+        super::debug::recording::prepare_stack_read(server, &session).await?;
+        if session.is_invalidated() {
+            return Err(denied(
+                "draft_invalidated",
+                "the capture session was revoked or invalidated before export",
+                json!({"session_id": draft_session, "draft_hash": draft_hash}),
+            ));
+        }
     }
     let test_name = safe_test_name(
-        req.test_name.as_deref().or(plan.test_name.as_deref()).unwrap_or("test_repro"),
+        req.test_name
+            .as_deref()
+            .or(plan.test_name.as_deref())
+            .unwrap_or("test_repro"),
         "",
     )
-    .map_err(|message| invalid_params(message))?;
-    let stem = test_name.strip_suffix(".lua").unwrap_or(&test_name).to_string();
+    .map_err(invalid_params)?;
+    let stem = test_name
+        .strip_suffix(".lua")
+        .unwrap_or(&test_name)
+        .to_string();
     let plugin_module = plan
         .plugin_module
         .as_deref()
@@ -3630,8 +3914,9 @@ async fn handle_export(
         ));
     }
     let output_rel = match req.output_dir.as_deref() {
-        Some(dir) => normalize_relative_path(dir)
-            .map_err(|message| denied("path_outside_project", message, json!({"output_dir": dir})))?,
+        Some(dir) => normalize_relative_path(dir).map_err(|message| {
+            denied("path_outside_project", message, json!({"output_dir": dir}))
+        })?,
         None => PathBuf::from("tests"),
     };
     if output_rel.is_absolute() {
@@ -3684,9 +3969,11 @@ async fn handle_export(
             return Err(invalid_params("at most 8 extra_tests are allowed"));
         }
         for extra in extras {
-            let file_name = safe_test_name(&extra.name, "")
-                .map_err(|message| invalid_params(message))?;
-            let variant_stem = file_name.strip_suffix(".lua").unwrap_or(&file_name).to_string();
+            let file_name = safe_test_name(&extra.name, "").map_err(invalid_params)?;
+            let variant_stem = file_name
+                .strip_suffix(".lua")
+                .unwrap_or(&file_name)
+                .to_string();
             let steps = normalize_steps(&extra.steps, &ReducePolicy::default())?;
             let assertion_id = generated_assertion_id(&steps);
             let source = generate_test_source(
@@ -3698,11 +3985,7 @@ async fn handle_export(
                 &init_rel_string,
             )
             .map_err(|message| {
-                denied(
-                    "invalid_assertion",
-                    message,
-                    json!({"test": variant_stem}),
-                )
+                denied("invalid_assertion", message, json!({"test": variant_stem}))
             })?;
             extra_assertions.push(json!({
                 "test_file": output_rel.join(&file_name).to_string_lossy().replace('\\', "/"),
@@ -3714,11 +3997,30 @@ async fn handle_export(
     }
 
     let runner = RUNNER_SOURCE
-        .replace("__DEFAULT_TEST_FILE__", &lua_quote(&output_rel.join(&test_name).to_string_lossy().replace('\\', "/")))
+        .replace(
+            "__DEFAULT_TEST_FILE__",
+            &lua_quote(
+                &output_rel
+                    .join(&test_name)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ),
+        )
         .replace("__DEFAULT_CASE_ID__", &lua_quote(&stem))
         .replace("__DEFAULT_ASSERTION_ID__", &lua_quote(&main_assertion_id))
-        .replace("__DEFAULT_PLUGIN_MODULE__", &lua_quote(plugin_module.unwrap_or("")))
-        .replace("__DEFAULT_RESULT_PATH__", &lua_quote(&output_rel.join("regression_result.json").to_string_lossy().replace('\\', "/")))
+        .replace(
+            "__DEFAULT_PLUGIN_MODULE__",
+            &lua_quote(plugin_module.unwrap_or("")),
+        )
+        .replace(
+            "__DEFAULT_RESULT_PATH__",
+            &lua_quote(
+                &output_rel
+                    .join("regression_result.json")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ),
+        )
         .replace("__INIT_REL__", &lua_quote(&init_rel_string));
 
     struct PlannedFile {
@@ -3730,7 +4032,10 @@ async fn handle_export(
     let mut planned: Vec<PlannedFile> = Vec::new();
     for (relative, content, kind) in generated {
         planned.push(PlannedFile {
-            relative: output_rel.join(relative).to_string_lossy().replace('\\', "/"),
+            relative: output_rel
+                .join(relative)
+                .to_string_lossy()
+                .replace('\\', "/"),
             content,
             kind,
             preserve_if_exists: false,
@@ -3743,7 +4048,10 @@ async fn handle_export(
         preserve_if_exists: true,
     });
     planned.push(PlannedFile {
-        relative: output_rel.join("run_regression.lua").to_string_lossy().replace('\\', "/"),
+        relative: output_rel
+            .join("run_regression.lua")
+            .to_string_lossy()
+            .replace('\\', "/"),
         content: runner,
         kind: "runner".to_string(),
         preserve_if_exists: true,
@@ -3844,7 +4152,9 @@ async fn handle_export(
                 }),
             ));
         }
-        let root = project_root.as_ref().expect("project_root checked for write");
+        let root = project_root
+            .as_ref()
+            .expect("project_root checked for write");
         for (target, content) in &writable {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {

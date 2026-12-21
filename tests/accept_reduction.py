@@ -232,7 +232,7 @@ def copy_project(destination: Path, version: str) -> Path:
 
 def apply_fix(project: Path) -> None:
     run = subprocess.run(
-        ["patch", "-p1", "--forward", "-i", str(PICKER / "fix.patch")],
+        ["patch", "-p0", "--forward", "-i", str(PICKER / "fix.patch")],
         cwd=project,
         text=True,
         capture_output=True,
@@ -243,7 +243,7 @@ def apply_fix(project: Path) -> None:
 
 def revert_fix(project: Path) -> None:
     run = subprocess.run(
-        ["patch", "-p1", "--reverse", "-i", str(PICKER / "fix.patch")],
+        ["patch", "-p0", "--reverse", "-i", str(PICKER / "fix.patch")],
         cwd=project,
         text=True,
         capture_output=True,
@@ -668,6 +668,8 @@ def _record_gap_draft(h: Harness, variant: str) -> dict:
             require(draft.get("config_digest_source"), "draft lacks config_digest_source guidance")
             stopped = call_data(mcp, "debug_session", {"action": "stop", "session_id": session_id})
             require(stopped["cleanup"]["status"] == "confirmed", f"{variant} stop cleanup: {stopped}")
+            local_project = copy_project(target_temp / "local-project", "old")
+            local_exp = experiment_create(mcp, local_project, "persistent", 30, 100)
             # Recording source requires session_id and draft_hash explicitly.
             expect_error(
                 lambda: call_data(
@@ -676,7 +678,7 @@ def _record_gap_draft(h: Harness, variant: str) -> dict:
                     {
                         "action": "plan",
                         "source": "recording",
-                        "experiment_id": h.experiment("old"),
+                        "experiment_id": local_exp,
                         "steps": draft["steps"],
                     },
                 ),
@@ -689,14 +691,35 @@ def _record_gap_draft(h: Harness, variant: str) -> dict:
                     {
                         "action": "plan",
                         "source": "recording",
-                        "experiment_id": h.experiment("old"),
+                        "experiment_id": local_exp,
                         "session_id": session_id,
                         "steps": draft["steps"],
                     },
                 ),
                 "invalid_params",
             )
-            require("draft_hash" in missing_hash.text, "missing draft_hash error details")
+            require("draft_hash" in missing_hash.text, f"missing draft_hash error details: {missing_hash.text}")
+            before_exp = call_data(mcp, "debug_sandbox", {"action": "list"}).get("experiments", [])
+            gap_error = expect_error(
+                lambda: call_data(
+                    mcp,
+                    "debug_reduce_repro",
+                    {
+                        "action": "plan",
+                        "source": "recording",
+                        "experiment_id": local_exp,
+                        "session_id": session_id,
+                        "draft_hash": draft["draft_hash"],
+                        "steps": draft["steps"],
+                    },
+                ),
+                "draft_gaps_blocked",
+            )
+            gap_details = gap_error.data.get("details", gap_error.data)
+            require(bool(gap_details.get("gaps")), f"{variant} rejection lacks gaps: {gap_error.data}")
+            after_exp = call_data(mcp, "debug_sandbox", {"action": "list"}).get("experiments", [])
+            require(len(before_exp) == len(after_exp), f"{variant} gap rejection launched an experiment")
+            call_data(mcp, "debug_sandbox", {"action": "destroy", "experiment_id": local_exp})
             # Symmetric review path: use a dedicated MCP process and project for a
             # honest recording-source rejection check (no launches/secrets leak).
             review_temp = h.temp / f"r02-review-{variant}"
@@ -725,7 +748,7 @@ def _record_gap_draft(h: Harness, variant: str) -> dict:
                 )
                 after_exp = call_data(review_mcp, "debug_sandbox", {"action": "list"}).get("experiments", [])
                 require(len(before_exp) == len(after_exp), "failed recording plan changed experiments")
-                require(err.data.get("session_id") == session_id, "error lacks session detail")
+                require(err.data.get("details", err.data).get("session_id") == session_id, f"error lacks session detail: {err.data}")
                 call_data(review_mcp, "debug_sandbox", {"action": "destroy", "experiment_id": review_exp})
             finally:
                 review_mcp.close()
@@ -794,24 +817,26 @@ def case_r03(h: Harness) -> dict:
         "confirmation_required",
         "steps",
     )
-    require("needs_review" in changed_steps.data, f"missing needs_review: {changed_steps.data}")
-    require("steps" in changed_steps.data.get("needs_review", []), f"steps not flagged: {changed_steps.data}")
+    changed_details = changed_steps.data.get("details", changed_steps.data)
+    require("needs_review" in changed_details, f"missing needs_review: {changed_steps.data}")
+    require("steps" in changed_details.get("needs_review", []), f"steps not flagged: {changed_steps.data}")
     changed_policy = expect_error(
         lambda: start_job(mcp, plan, policy={"locked_steps": [], "depends_on": {}}),
         "confirmation_required",
     )
-    require("policy" in changed_policy.data.get("needs_review", []), f"policy not flagged: {changed_policy.data}")
+    require("policy" in changed_policy.data.get("details", changed_policy.data).get("needs_review", []), f"policy not flagged: {changed_policy.data}")
     changed_budget = expect_error(
         lambda: start_job(mcp, plan, budget={"max_launches": 5, "max_total_ms": 5000, "step_timeout_ms": 1000}),
         "confirmation_required",
     )
-    require("budget" in changed_budget.data.get("needs_review", []), f"budget not flagged: {changed_budget.data}")
+    require("budget" in changed_budget.data.get("details", changed_budget.data).get("needs_review", []), f"budget not flagged: {changed_budget.data}")
     plugin_file = project / "lua" / "reduction_picker" / "init.lua"
     original = plugin_file.read_bytes()
     plugin_file.write_text(plugin_file.read_text(encoding="utf-8") + "\n-- drift\n", encoding="utf-8")
     drift = expect_error(lambda: start_job(mcp, plan), "configuration_changed")
-    require(drift.data.get("expected_input_digest"), f"drift lacks digest detail: {drift.data}")
-    require(drift.data.get("confirmation_required") is True, f"drift lacks confirmation flag: {drift.data}")
+    drift_details = drift.data.get("details", drift.data)
+    require(drift_details.get("expected_input_digest"), f"drift lacks digest detail: {drift.data}")
+    require(drift_details.get("confirmation_required") is True, f"drift lacks confirmation flag: {drift.data}")
     # original plan record is unchanged: restoring the file allows the same plan
     plugin_file.write_bytes(original)
     started = start_job(mcp, plan)
@@ -820,10 +845,85 @@ def case_r03(h: Harness) -> dict:
     require(duplicate.get("job_id") == started["job_id"], f"duplicate start id changed: {duplicate}")
     call_data(mcp, "debug_reduce_repro", {"action": "cancel", "job_id": started["job_id"]})
     wait_job(mcp, started["job_id"], timeout=30)
+    # Recording-draft authorization boundary: revoke/clear while a trial is
+    # waiting, then confirm evidence is cleared, export is refused with zero
+    # output, and a new start is refused before any launch.
+    auth_temp = h.temp / "r03-auth"
+    auth_temp.mkdir(parents=True, exist_ok=True)
+    auth = {"revocation": None}
+    with live.TerminalTarget(auth_temp, "recording") as target:
+        auth_mcp = live.McpProcess(binary(), auth_temp)
+        try:
+            conn = live.connect(auth_mcp, target)
+            live.set_decision(auth_mcp, conn, "allow")
+            target.wait_for("~", timeout=5)
+            session = call_data(
+                auth_mcp,
+                "debug_session",
+                {"action": "start", "connection_id": conn, "capture": ["events", "ui"], "duration_ms": 30000},
+            )["session_id"]
+            live.exec_lua(
+                auth_mcp,
+                conn,
+                "vim.api.nvim_buf_set_lines(0,0,-1,false,{'REGRESSION:extinct-marker'}); vim.cmd('redraw'); return true",
+            )
+            time.sleep(0.1)
+            call_data(auth_mcp, "debug_session", {"action": "mark", "session_id": session, "label": "auth-marker"})
+            time.sleep(0.05)
+            draft = call_data(auth_mcp, "debug_session", {"action": "draft", "session_id": session})
+            require(draft["auto_executable"] is True and draft["gaps"] == [], f"auth draft not clean: {draft}")
+            auth_project = copy_project(auth_temp / "project", "old")
+            auth_exp = experiment_create(auth_mcp, auth_project)
+            auth_plan = call_data(
+                auth_mcp,
+                "debug_reduce_repro",
+                {
+                    "action": "plan",
+                    "source": "recording",
+                    "session_id": session,
+                    "draft_hash": draft["draft_hash"],
+                    "steps": draft["steps"],
+                    "experiment_id": auth_exp,
+                },
+            )
+            auth_job = start_job(auth_mcp, auth_plan)["job_id"]
+            time.sleep(0.15)
+            cleared = call_data(auth_mcp, "debug_session", {"action": "clear", "session_id": session})
+            require(cleared.get("state") == "closed", f"clear failed: {cleared}")
+            auth_status = wait_job(
+                auth_mcp,
+                auth_job,
+                timeout=15,
+                until=("authorization_lost", "unproven", "proven", "flaky", "failed", "cancelled"),
+            )
+            require(auth_status["status"] == "authorization_lost", f"revocation did not stop reduction: {auth_status['status']}")
+            auth_result = auth_status["result"]
+            require(auth_result["baseline_trials"] == [] and auth_result["deletions"] == [], "unauthorized evidence was not cleared")
+            require(auth_status.get("active_pid") is None, "revoked job left an active pid")
+            launches = auth_status["launches_used"]
+            time.sleep(0.4)
+            after_status = call_data(auth_mcp, "debug_reduce_repro", {"action": "status", "job_id": auth_job})
+            require(after_status["launches_used"] == launches, "revoked job kept launching")
+            require(
+                [p.name for p in Path("/tmp").glob(f"*{auth_job}*")] == [],
+                "revoked job snapshot remained",
+            )
+            export_out = auth_temp / "export-out"
+            export_out.mkdir(parents=True, exist_ok=True)
+            expect_error(
+                lambda: export_job(auth_mcp, auth_job, project_root=export_out, write=True),
+                "session_closed",
+            )
+            require(not (export_out / "tests").exists(), "revoked export produced files")
+            expect_error(lambda: start_job(auth_mcp, auth_plan), "session_closed")
+            auth["revocation"] = "authorization_lost"
+        finally:
+            auth_mcp.close()
     return {
         "plan_id": plan["plan_id"],
         "job_id": started["job_id"],
         "drift_error": drift.data.get("error_type", "configuration_changed"),
+        "revocation": auth["revocation"],
     }
 
 
@@ -848,7 +948,7 @@ def case_r04(h: Harness) -> dict:
         ),
         "rejected_side_effect",
     )
-    require(shell_error.data.get("step_id") == "bad_shell", f"step id missing: {shell_error.data}")
+    require(shell_error.data.get("details", shell_error.data).get("step_id") == "bad_shell", f"step id missing: {shell_error.data}")
     require(sha256_file(sentinel) == sentinel_digest, "shell injection modified sentinel")
     write_step = wrap(
         "bad_write",
@@ -866,7 +966,7 @@ def case_r04(h: Harness) -> dict:
         ),
         "rejected_side_effect",
     )
-    require(write_error.data.get("step_id") == "bad_write", f"write step not reported: {write_error.data}")
+    require(write_error.data.get("details", write_error.data).get("step_id") == "bad_write", f"write step not reported: {write_error.data}")
     net_step = wrap("bad_net", {"type": "command", "command": "!curl http://127.0.0.1:9/none"})
     expect_error(
         lambda: reduce_plan(mcp, experiment_id, picker_steps() + [net_step], policy=main_policy()),
@@ -885,7 +985,9 @@ def case_r04(h: Harness) -> dict:
                 lambda payload=payload: call_data(second, "debug_reduce_repro", payload),
                 "job_not_found",
             )
-            require(main["job_id"] not in json.dumps(err.data) or "job_id" in err.data, "cross-session detail")
+            require("missing" not in json.dumps(err.data), "cross-session error leaks plan/status details")
+            require("status" not in err.data, "cross-session error leaks job status")
+            require("plan_id" not in json.dumps(err.data), "cross-session error leaks plan id")
         export_err = expect_error(
             lambda: call_data(
                 second,
@@ -899,8 +1001,12 @@ def case_r04(h: Harness) -> dict:
             lambda: call_data(second, "debug_reduce_repro", {"action": "status", "job_id": "job-does-not-exist"}),
             "job_not_found",
         )
-        # Unknown and cross-session identifiers return the same message shape.
         require("unknown job_id" in random_err.text, f"unknown job error mismatch: {random_err.text}")
+        cross_message = expect_error(
+            lambda: call_data(second, "debug_reduce_repro", {"action": "status", "job_id": main["job_id"]}),
+            "job_not_found",
+        )
+        require(cross_message.text.replace(main["job_id"], "X") == random_err.text.replace("job-does-not-exist", "X"), "unknown/cross-session error shapes differ")
     finally:
         second.close()
     return {
@@ -951,7 +1057,7 @@ def case_r05(h: Harness) -> dict:
         wrap("frame", {"type": "resize", "width": 48, "height": 20}),
         wrap(
             "use_frame",
-            {"type": "screen_assert", "frame_id": "step:3", "condition": "text_present", "text": "~"},
+            {"type": "screen_assert", "frame_id": "step:1", "condition": "text_present", "text": "~"},
         ),
     ]
     expect_error(
@@ -1220,7 +1326,8 @@ def case_r09(h: Harness) -> dict:
         ),
         "confirmation_required",
     )
-    trust = first.data.get("plan", {}).get("trust_digest")
+    plan_detail = first.data.get("details", {}).get("plan") or first.data.get("plan") or {}
+    trust = plan_detail.get("trust_digest")
     require(bool(trust), f"startup plan lacks trust digest: {first.data}")
     plan = reduce_plan(
         h.mcp,
@@ -1625,9 +1732,9 @@ def case_r16(h: Harness) -> dict:
         "depends_on": {},
     }
     variants = [
-        ("base", base_project, "persistent", 48, 20),
-        ("backend", base_project, "temporary", 48, 20),
-        ("code", changed_project, "persistent", 48, 20),
+        ("base", base_project, "persistent", 20, 48),
+        ("backend", base_project, "temporary", 20, 48),
+        ("code", changed_project, "persistent", 20, 48),
     ]
     summaries = []
     pids_by_variant = {}
@@ -1800,9 +1907,10 @@ def case_r19(h: Harness) -> dict:
         lambda: export_job(h.mcp, main["job_id"], project_root=project, write=True),
         "write_conflict",
     )
-    conflicts = conflict.data.get("conflicts", [])
+    conflict_details = conflict.data.get("details", conflict.data)
+    conflicts = conflict_details.get("conflicts", [])
     require(any(item.get("path") == "tests/test_picker_close.lua" for item in conflicts), f"conflict path missing: {conflicts}")
-    require(bool(conflict.data.get("patch")), "conflict response lacks patch")
+    require(bool(conflict_details.get("patch")), "conflict response lacks patch")
     require(sha256_file(target) == edited_hash, "conflicting export overwrote user edit")
     preview = export_job(h.mcp, main["job_id"], project_root=project, write=False)
     require(any(item.get("path") == "tests/test_picker_close.lua" for item in preview.get("conflicts", [])), f"preview conflict missing: {preview.get('conflicts')}")
@@ -1821,7 +1929,7 @@ def case_r19(h: Harness) -> dict:
         "path_outside_project",
     )
     require(list(outside.iterdir()) == [], f"escape wrote outside project root: {list(outside.iterdir())}")
-    require(link_err.data.get("error_type") == "path_outside_project", f"link error type: {link_err.data}")
+    require(link_err.data.get("error_type") == "path_outside_project" or link_err.data.get("details", {}).get("error_type") == "path_outside_project", f"link error type: {link_err.data}")
     return {
         "idempotent": True,
         "conflict_paths": [item["path"] for item in conflicts],

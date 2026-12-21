@@ -181,6 +181,10 @@ pub const SKILLS: &[Skill] = &[
                 contents: include_str!("../../skills/nvim-plugin-dev/templates/test_ui.lua"),
             },
             SkillFile {
+                relative_path: "templates/run_regression.lua",
+                contents: include_str!("../../skills/nvim-plugin-dev/templates/run_regression.lua"),
+            },
+            SkillFile {
                 relative_path: CONNECTION_SAFETY_PATH,
                 contents: CONNECTION_SAFETY,
             },

@@ -77,3 +77,31 @@ the user's existing assertions.
 3. Copy the approved candidate to both version trees. Never refresh an
    existing baseline automatically; a mismatch fails and leaves the original
    file and its hash unchanged while reporting a viewable diff.
+
+
+## Generated regression runner
+
+`debug_reduce_repro export` emits a self-contained `tests/run_regression.lua`
+along with `tests/minimal_init.lua` and `tests/test_*.lua`; a template is in
+`templates/run_regression.lua`. The generated files use project-relative
+paths and never require MCP, a live server or network access. The runner:
+
+- sources `tests/minimal_init.lua`, checks the target plugin module resolves
+  inside the project tree and fails `BLOCKED` (`exit 3`) when `mini.test` or a
+  dependency is missing or the plugin is outside the tree;
+- validates the test file before execution: syntax errors, tautological
+  assertions, zero discovered cases and missing/mismatched screenshot
+  baselines are refused with `exit 4` and a specific `reason`; baseline images
+  are never created or refreshed;
+- executes the selected test file once, checks each case ran exactly once and
+  writes structured JSON to `NVIM_MCP_RESULT_PATH` (default
+  `tests/regression_result.json`) with `case_id`, `assertion_id`, `expected`,
+  `actual`, messages, captured signal notes and cleanup state;
+- exits 0 for a pass, 1 for the expected assertion failure, 3 for BLOCKED
+  environment problems and 4 for invalid test input.
+
+Environment knobs: `NVIM_PLUGIN_ROOT`, `NVIM_PLUGIN_DEPS`,
+`NVIM_MCP_TEST_FILE`, `NVIM_MCP_CASE_ID`, `NVIM_MCP_ASSERTION_ID`,
+`NVIM_MCP_PLUGIN_MODULE` and `NVIM_MCP_RESULT_PATH`. Wait for real completion
+signals with bounded deadlines; never replace a wait with a fixed sleep or
+assert only main-grid text instead of floating-window state.

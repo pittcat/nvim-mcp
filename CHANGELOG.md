@@ -10,6 +10,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Minimal reproduction reduction and portable regressions**:
+  `debug_reduce_repro` (`plan`/`start`/`status`/`cancel`/`export`) minimizes a
+  stable failure with dependency-aware ddmin, fresh isolated trials, frozen
+  failure signatures (`same`/`other`/`invalid`/`blocked`/`flaky`), locked
+  observation steps, budget/cancellation bounds and per-group 1-minimality
+  proof. Export previews a redacted patch plus versioned v1 record; writing
+  stays inside an authorized `project_root`, preserves existing entries and
+  never overwrites user edits. Generated mini.test files and the standalone
+  `run_regression.lua` runner run offline without MCP. Acceptance suite:
+  `python3 tests/accept_reduction.py --suite deterministic --json`.
+
 ### Fixed
 
 - **Adversarial-test fixes (sandbox, reads, diagnostics)**:

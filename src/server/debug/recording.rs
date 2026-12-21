@@ -386,6 +386,31 @@ impl RecordingSession {
         self.invalidated.load(Ordering::SeqCst)
     }
 
+    /// Non-blocking authorization boundary check used by derived jobs.
+    pub(crate) fn authorization_boundary(&self) -> Result<(), &'static str> {
+        if self.is_invalidated() {
+            return Err(self
+                .invalidate_reason()
+                .map(|(_, code)| code)
+                .unwrap_or("authorization_invalidated"));
+        }
+        match self.inner.try_lock() {
+            Ok(inner) => {
+                if inner.state == CaptureState::Closed || inner.cleared {
+                    return Err("session_closed");
+                }
+                if inner
+                    .read_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err("authorization_expired");
+                }
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
     pub fn invalidate_reason(&self) -> Option<(String, &'static str)> {
         let reason = self
             .invalidate_reason
