@@ -62,6 +62,8 @@ jobs:
         run: |
           nix develop . --command bash -c 'PATH="$PATH:/usr/bin" NVIM_MCP_BIN="$PWD/target/coverage/debug/nvim-mcp" python3 tests/live_debug_eval.py'
           nix develop . --command bash -c 'PATH="$PATH:/usr/bin" python3 tests/live_debug_oracle.py'
+      - name: Run diagnostics deterministic acceptance
+        run: nix develop . --command bash -c 'PATH="$PATH:/usr/bin" NVIM_MCP_BIN="$PWD/target/coverage/debug/nvim-mcp" python3 tests/accept_diagnostics.py --suite deterministic --json'
 
   terminal-macos:
     needs:

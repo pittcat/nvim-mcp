@@ -52,9 +52,9 @@ asynchronous plugin completion → `references/authorized-repair.md` and
 | Message or startup error | `debug_get_messages` |
 | Compare two states | `debug_snapshot` |
 
-Mapping probes take `mode` and `lhs`; pass `buffer` and `window` when local.
-Option probes refuse mismatched scopes. Listing probes never switch windows,
-run callbacks, execute commands or load modules.
+Prefer `diagnose` for the six topics (stable IDs, status, bounded summary,
+`expand`/`page`, `since_revision` diffs); fall back to old probes when absent.
+Re-read fully on `revision_invalidated`/`context_changed`, stop on denial.
 
 ## Plugin command failures and effective state
 

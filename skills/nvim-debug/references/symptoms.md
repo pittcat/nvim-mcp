@@ -1,7 +1,14 @@
 # Symptom to probe map
 
 Start with `debug_get_messages` when the symptom includes an error. Then use
-the narrowest probe below.
+the narrowest probe below. Prefer `diagnose` for keymap, option, command,
+plugin, autocmd and lsp: sample with `detail: "summary"` (at most 4 KiB),
+expand an evidence ID or page `detail: "full"`, and diff with
+`since_revision`. Status is `explained`, `healthy`, `partial` or `unknown`;
+`unknown` gaps are evidence, not guesses. If `revision_invalidated` or
+`context_changed` is returned, re-read the full snapshot instead of reusing
+old evidence. When the server has no `diagnose` (older version), use the old
+probes below. A permission denial stops the workflow; do not bypass it.
 
 ## Keys
 
@@ -32,7 +39,9 @@ expanded. The probe does not switch the current window.
 | Autocommand does not fire | `debug_inspect_autocmd` | `event`, `group`, `buffer` |
 | Need to know whether an event fires | `debug_trace` | smallest `events` list, `duration_ms` |
 
-`debug_inspect_autocmd` describes callbacks; it never runs them.
+`debug_inspect_autocmd` describes callbacks; it never runs them. `diagnose`
+`topic: "autocmd"` adds simple pattern/buffer match results and marks complex
+patterns unknown; it still does not prove execution.
 
 ## Loading and plugins
 

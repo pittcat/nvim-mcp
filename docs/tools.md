@@ -341,6 +341,46 @@ older batches are evicted to release their indices.
 
 ## Diagnostics
 
+### `diagnose` (read-only, tool group `diagnostics`)
+
+`diagnose` answers a fixed-target question for one of six topics: `keymap`,
+`option`, `command`, `plugin`, `autocmd` or `lsp`. It is read-only: it never
+runs callbacks, plugin setup, health checks, arbitrary Lua expressions or
+repairs.
+
+- Parameters: `connection_id` (string), optional `action` (`sample` default,
+  `expand`, `page`), `topic` (required for `sample`), `target` (object:
+  keymap requires `mode`/`lhs`; option/command/plugin require `name`; autocmd
+  requires `event`; lsp requires `buffer`; allowed extra fields follow each
+  probe), `expected` (optional scalar map for fixed fields), `detail`
+  (`summary` default, `normal`, `full`), `budget_ms` (1..5000, default 1500),
+  `since_revision`, `revision`, `evidence_id`, `cursor`, `limit` (1..200)
+- Input is limited to 16 KiB and unknown target/expected fields are rejected
+  before RPC. `summary` is bounded to 4096 bytes of compact JSON and carries
+  `status`, `revision`, observed/inferred/unknown records, evidence references
+  and `next_read`; `normal` includes key evidence; `full` pages the complete
+  evidence set with an opaque cursor.
+- `expand` returns one frozen evidence record by `evidence_id`; `page` uses
+  the opaque `cursor` bound to the revision. Both verify session ownership,
+  connection generation and cache validity without resampling.
+- Status is `explained` (verifiable conflict or expectation mismatch),
+  `healthy` (explicit expectations all met or complete evidence with no
+  conflict), `partial` (usable evidence with missing key items) or `unknown`.
+- Snapshots are cached per MCP session for 60 seconds, at most 32 revisions
+  and 8 MiB, keyed by session, connection generation, target and topic.
+  `since_revision` returns `added`, `changed` and `removed` evidence IDs only
+  when both snapshots are complete; missing, expired, evicted or partial
+  revisions return `revision_invalidated` with `full_reread_required: true`.
+- Context changes during sampling (`window`, `buffer`, focus, `changedtick`,
+  topic fingerprint) discard the mixed snapshot with `context_changed`;
+  timeouts stop new RPCs and return collected evidence plus `gap` records.
+  Redaction runs before caching; responses, expanded evidence and diffs never
+  contain credential-like values.
+- The server option `--tool-group diagnostics` restricts `tools/list` and
+  direct calls to discovery, connection, status, `diagnose`, the six topic
+  probes and runtime inspection. Tools outside the group are hidden and direct
+  calls return `tool_group_denied`.
+
 The `debug_*` tools show which configuration is in effect, why a plugin
 misbehaves, and reproduce a failure in an isolated instance. They fall into
 three classes:

@@ -1360,6 +1360,7 @@ dependencies = [
  "chrono",
  "clap",
  "dashmap",
+ "flate2",
  "fontdb",
  "futures",
  "glob",

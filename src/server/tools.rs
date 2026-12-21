@@ -673,6 +673,7 @@ impl NeovimMcpServer {
 
         // Remove the connection only if it is still the record we inspected.
         if let Some(record) = self.remove_connection_if(&connection_id, generation) {
+            self.diagnosis.clear_connection(&connection_id);
             self.subscriptions
                 .cleanup_connection(&connection_id, Some(generation), Some(&record.client))
                 .await;
@@ -1498,6 +1499,7 @@ fn editor_window_clues(value: &rmpv::Value) -> Option<serde_json::Value> {
 pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
     let mut router = NeovimMcpServer::tool_router();
     router.merge(crate::server::debug::tools::build_debug_tool_router());
+    router.merge(crate::server::diagnosis::build_diagnosis_tool_router());
     router
 }
 
@@ -2047,6 +2049,7 @@ mod tests {
             "draft_invalidated",
             "path_outside_scope",
             "restricted_reason",
+            "revision_invalidated",
         ]
         .into_iter()
         .collect();

@@ -327,6 +327,19 @@ list:
   MCP resource subscriptions. Notifications carry only the URI; clients
   re-read the resource.
 
+## Read-only diagnosis and tool groups
+
+`diagnose` is a read-only entry for keymap, option, command, plugin, autocmd
+and lsp questions. It returns stable evidence IDs, a bounded `summary`
+(<=4096 bytes), `normal`/`full` evidence views, `expand` and `page`, and
+`since_revision` diffs. `context_changed` or `revision_invalidated` requires a
+full re-read; permission denial stops the workflow.
+
+Start the server with `--tool-group diagnostics` to advertise only discovery,
+connection, status, `diagnose`, the six topic probes and runtime inspection.
+Other tools are hidden from `tools/list` and direct calls return
+`tool_group_denied`; the default full tool set is unchanged.
+
 ## 5. Two transport hops
 
 Keep the two hops apart:
@@ -350,7 +363,7 @@ be registered while its server cannot reach any Neovim socket.
 | Stale connection error | Select again with `resolve_instance`, then connect |
 | `context_changed` on navigate/read | Re-read the buffer and retry with fresh `expected` |
 | Second HTTP session sees a stale target | Re-initialize the session; bindings are per session |
-| Jump or diagnostics missing | `nvim-lsp-debug` and `debug_inspect_lsp` |
+| Jump or diagnostics missing | `nvim-lsp-debug`, `diagnose` (lsp) or `debug_inspect_lsp` |
 | Plugin loaded from the wrong path | `debug_inspect_runtime`, `debug_inspect_plugin` |
 | Skills not discovered | The directory the client actually reads |
 | Install reports a conflict | Preview, then `--force` for the selected skill |

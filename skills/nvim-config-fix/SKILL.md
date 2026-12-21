@@ -51,7 +51,12 @@ explicitly authorized host task.
    buffer with the project the user named. Call `debug_get_messages` for
    recent errors. Re-check the PID before every later probe: the read-only
    findings must come from the user's instance, not from a sandbox.
-2. **Run focused read-only probes.** Depending on the symptom:
+2. **Run focused read-only probes.** Prefer `diagnose` for keymap, option,
+   command, plugin, autocmd or lsp with `detail: "summary"`; expand evidence
+   or page `full`, and use `since_revision` for before/after diffs. Old probes
+   remain the fallback when `diagnose` is absent. Stop on permission denial;
+   `revision_invalidated` or `context_changed` requires a full re-read. Then,
+   depending on the symptom:
    - `debug_inspect_option` for option values and where they were last set;
    - `debug_inspect_keymap` for mappings and their definitions;
    - `debug_inspect_autocmd` for autocmd groups and callbacks;

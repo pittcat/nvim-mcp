@@ -62,6 +62,7 @@ hyper-util = { version = "0", features = [
 ] }
 http-body-util = "0.1"
 bytes = "1"
+flate2 = "1"
 
 # Neovim Integration
 nvim-rs = { version = "0.10.0", features = ["use_tokio"] }

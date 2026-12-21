@@ -17,6 +17,7 @@ use crate::{
     },
     server::{
         debug::session::DebugSession,
+        diagnosis::DiagnosisCache,
         execution::ExecutionRegistry,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
@@ -256,6 +257,10 @@ pub struct NeovimMcpServer {
     /// Debug records (traces, snapshots, sandboxes) private to this service
     /// session. Clones of the server share them; HTTP sessions get their own.
     pub debug_session: Arc<DebugSession>,
+    /// Diagnosis snapshots private to this service session.
+    pub diagnosis: Arc<DiagnosisCache>,
+    /// Optional tool group filter (`--tool-group diagnostics`).
+    pub tool_groups: Vec<String>,
     /// Monitored execution records private to this service session.
     pub execution: Arc<ExecutionRegistry>,
     /// Per-target async locks serializing install/replacement, so a stale
@@ -290,6 +295,8 @@ impl NeovimMcpServer {
             hybrid_router: HybridToolRouter::new(static_router, static_tool_descriptions),
             connect_mode,
             debug_session,
+            diagnosis: Arc::new(DiagnosisCache::new()),
+            tool_groups: Vec::new(),
             execution: Arc::new(ExecutionRegistry::new()),
             connect_locks: Arc::new(DashMap::new()),
             startup: None,
@@ -310,6 +317,45 @@ impl NeovimMcpServer {
     pub fn with_prompt_recovery(mut self, enabled: bool) -> Self {
         self.prompt_recovery_grant = enabled;
         self
+    }
+
+    /// Restrict the advertised and callable tool surface to named groups.
+    pub fn with_tool_groups(mut self, groups: Vec<String>) -> Self {
+        self.tool_groups = groups;
+        self
+    }
+
+    /// Whether a tool is visible and callable under the configured groups.
+    pub fn tool_group_allows(&self, name: &str) -> bool {
+        if self.tool_groups.is_empty() {
+            return true;
+        }
+        let diagnostics = self.tool_groups.iter().any(|group| group == "diagnostics");
+        if !diagnostics {
+            return true;
+        }
+        matches!(
+            name,
+            "get_targets"
+                | "list_instances"
+                | "inspect_instance"
+                | "resolve_instance"
+                | "connection_status"
+                | "connect"
+                | "connect_tcp"
+                | "disconnect"
+                | "reconnect"
+                | "diagnose"
+                | "debug_get_environment"
+                | "debug_get_messages"
+                | "debug_inspect_keymap"
+                | "debug_inspect_option"
+                | "debug_inspect_command"
+                | "debug_inspect_plugin"
+                | "debug_inspect_autocmd"
+                | "debug_inspect_lsp"
+                | "debug_inspect_runtime"
+        )
     }
 
     pub fn prompt_recovery_granted(&self) -> bool {
@@ -491,6 +537,7 @@ impl NeovimMcpServer {
         // A successful install/reconnect clears any stale hint for this ID and
         // invalidates live authorizations bound to earlier generations.
         self.stale_connections.remove(connection_id);
+        self.diagnosis.clear_connection(connection_id);
         let _ = self
             .debug_session
             .revoke_live_for_connection(connection_id, Some(generation));
@@ -902,6 +949,7 @@ impl NeovimMcpServer {
             .unwrap_or_else(|| self.startup_targets());
         let mut server = NeovimMcpServer::with_connect_mode(self.connect_mode.clone())
             .with_prompt_recovery(self.prompt_recovery_grant);
+        server.tool_groups = self.tool_groups.clone();
         if !targets.is_empty() {
             server.startup = Some(Arc::new(SessionStartup {
                 targets,

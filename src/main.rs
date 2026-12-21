@@ -133,6 +133,11 @@ struct Cli {
     /// NVIM_MCP_PROMPT_AUTO_DISMISS=1.
     #[arg(long)]
     allow_prompt_auto_dismiss: bool,
+
+    /// Restrict tool discovery and direct calls to a named tool group
+    /// (supported: diagnostics). Repeat or comma-separate values.
+    #[arg(long = "tool-group", value_delimiter = ',')]
+    tool_group: Vec<String>,
 }
 
 impl Cli {
@@ -324,9 +329,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             || cli.http_port.is_some()
             || cli.http_host.is_some()
             || cli.connect.is_some()
+            || !cli.tool_group.is_empty()
         {
             return Err(
-                "--log-file, --log-level, --http-port, --http-host and --connect cannot be used with a management subcommand"
+                "--log-file, --log-level, --http-port, --http-host, --connect and --tool-group cannot be used with a management subcommand"
                     .into(),
             );
         }
@@ -725,8 +731,14 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let connect = cli.connect.unwrap_or(ConnectBehavior::Manual);
     let prompt_grant = cli.allow_prompt_auto_dismiss
         || std::env::var("NVIM_MCP_PROMPT_AUTO_DISMISS").as_deref() == Ok("1");
+    for group in &cli.tool_group {
+        if group != "diagnostics" {
+            return Err(format!("unknown tool group '{group}'; supported: diagnostics").into());
+        }
+    }
     let mut server = NeovimMcpServer::with_connect_mode(Some(connect.to_string()))
-        .with_prompt_recovery(prompt_grant);
+        .with_prompt_recovery(prompt_grant)
+        .with_tool_groups(cli.tool_group.clone());
 
     // Handle connection mode
     match connect {

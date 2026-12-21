@@ -552,6 +552,10 @@ impl ServerHandler for NeovimMcpServer {
             }
         }
 
+        if !self.tool_groups.is_empty() {
+            tools.retain(|tool| self.tool_group_allows(tool.name.as_ref()));
+        }
+
         if self.nvim_clients.is_empty() {
             debug!(context_id = %context_id, "No connections, filtering connection-aware tools");
             tools.retain(|tool| {
@@ -601,6 +605,12 @@ impl ServerHandler for NeovimMcpServer {
             )
         })?;
 
+        if !self.tool_group_allows(name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!("Tool '{name}' is not available in the configured tool group"),
+                Some(json!({ "error_type": "tool_group_denied", "tool": name.as_ref() })),
+            ));
+        }
         // Use HybridToolRouter for dispatch
         let result = self
             .hybrid_router

@@ -26,8 +26,13 @@ runtime variable snapshots or call tracing see
    Use `get_context` when you only need the compact versioned diagnostic counts
    and semantic scope chain in one call; it still leaves full diagnostics and
    attachment evidence to `debug_inspect_lsp`.
-2. **Inspect the LSP state.** Call `debug_inspect_lsp` with `buffer` (buffer
-   ID) and no `log_tail` by default. Read:
+2. **Inspect the LSP state.** Prefer `diagnose` with `topic: "lsp"` and
+   `target: {"buffer": <id>}`: it distinguishes registered clients from
+   attached clients, lists capabilities and reports a missing server record as
+   `unknown`/`partial` rather than guessing. Use `expand` for the client
+   evidence and `since_revision` for changes. If `diagnose` is absent, call
+   `debug_inspect_lsp` with `buffer` (buffer ID) and no `log_tail` by default.
+   Read:
    - attached clients and their IDs;
    - the configuration root for the buffer;
    - command availability for each client;

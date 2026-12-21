@@ -19,6 +19,12 @@ one clue; prove which instance, configuration and runtime value produced it.
    to find the override order: default configuration → user configuration →
    runtime cache → value observed at the call. Keep each layer separate and
    say which one actually produced the failing message.
+   `diagnose` with `topic: "plugin"` returns discovery/load evidence and, for a
+   reviewed adapter only, the default/user/cache/effective layers plus
+   dependency state; unknown plugins report all four layers as gaps. Use
+   `expand` on an evidence ID and `since_revision` for changes. If the tool is
+   absent, keep using `debug_inspect_runtime` and `debug_inspect_plugin`.
+
 4. **Read the getter before calling it.** Inspect the loaded module's source
    and the getter's callers. A getter may call an initializer such as
    `get()` → `load_if_needed()`: a module being loaded does not prove the

@@ -49,7 +49,14 @@ For authorized repair handoff and asynchronous plugin completion read
      resource is unavailable, the static tools plus the dynamic tools
      reported for the connection.
 6. **Continue or hand off.** Point the user to the specific skill for the next
-   step instead of doing unrelated reads here.
+   step instead of doing unrelated reads here. For read-only diagnosis, the
+   optional `diagnose` tool covers keymap, option, command, plugin, autocmd
+   and lsp with bounded summaries, expandable evidence, paged full snapshots
+   and revision diffs. When the server starts with `--tool-group diagnostics`,
+   discovery, connection, status, `diagnose` and the six topic probes remain;
+   other tools are hidden and direct calls are rejected. Older servers without
+   `diagnose` use the existing probes. Permission denial stops; invalidated
+   revisions require a full re-read.
 
 ## Discover UI automation capabilities
 
