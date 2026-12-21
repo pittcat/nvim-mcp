@@ -1,0 +1,24 @@
+--- lua/reduction_picker/init.lua	2026-12-21 20:16:09.028869237 +0800
++++ lua/reduction_picker/init.lua	2026-12-21 20:16:09.028951983 +0800
+@@ -51,7 +51,9 @@
+   local win = state.win
+   vim.defer_fn(function()
+     local ok, err = xpcall(function()
+-      vim.api.nvim_win_set_cursor(win, { 1, 0 })
++      if win and vim.api.nvim_win_is_valid(win) then
++        vim.api.nvim_win_set_cursor(win, { 1, 0 })
++      end
+     end, debug.traceback)
+     if not ok then
+       state.async_errors = state.async_errors + 1
+@@ -99,10 +101,6 @@
+   state.round = state.round + 1
+   local seq = state.round
+   state.awaiting_round = seq
+-  if vim.o.columns < 60 and state.query == '中文' then
+-    finish_pending(seq)
+-    return
+-  end
+   close_window()
+   finish_pending(seq)
+ end

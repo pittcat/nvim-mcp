@@ -438,7 +438,7 @@ pub enum Verdict {
     Invalid(String),
 }
 
-fn step_kind(step: &Step) -> &'static str {
+pub(crate) fn step_kind(step: &Step) -> &'static str {
     match step {
         Step::Open { .. } => "open",
         Step::Lua { .. } => "lua",

@@ -11,3 +11,7 @@
 .ralph/
 ralph.yml
 .worktrees/
+
+# Python bytecode
+__pycache__/
+*.pyc

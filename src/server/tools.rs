@@ -1500,6 +1500,7 @@ pub fn build_tool_router() -> ToolRouter<NeovimMcpServer> {
     let mut router = NeovimMcpServer::tool_router();
     router.merge(crate::server::debug::tools::build_debug_tool_router());
     router.merge(crate::server::diagnosis::build_diagnosis_tool_router());
+    router.merge(crate::server::reduction::build_reduction_tool_router());
     router
 }
 

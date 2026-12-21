@@ -19,6 +19,7 @@ use crate::{
         debug::session::DebugSession,
         diagnosis::DiagnosisCache,
         execution::ExecutionRegistry,
+        reduction::ReductionRegistry,
         hybrid_router::{DynamicToolBox, HybridToolRouter},
         lua_tools,
         subscriptions::SubscriptionManager,
@@ -259,6 +260,8 @@ pub struct NeovimMcpServer {
     pub debug_session: Arc<DebugSession>,
     /// Diagnosis snapshots private to this service session.
     pub diagnosis: Arc<DiagnosisCache>,
+    /// Minimal reproduction reduction plans and jobs private to this session.
+    pub reduction: Arc<ReductionRegistry>,
     /// Optional tool group filter (`--tool-group diagnostics`).
     pub tool_groups: Vec<String>,
     /// Monitored execution records private to this service session.
@@ -296,6 +299,7 @@ impl NeovimMcpServer {
             connect_mode,
             debug_session,
             diagnosis: Arc::new(DiagnosisCache::new()),
+            reduction: Arc::new(ReductionRegistry::new()),
             tool_groups: Vec::new(),
             execution: Arc::new(ExecutionRegistry::new()),
             connect_locks: Arc::new(DashMap::new()),
