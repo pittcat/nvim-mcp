@@ -300,10 +300,15 @@ pub async fn resolve_instances(
     }
 }
 
-/// List verified instances, optionally across every project.
-pub async fn list_instances(all_projects: bool) -> InstanceList {
+/// List verified instances, optionally across every project, adding explicit
+/// candidate addresses to the default discovery sources.
+pub(crate) async fn list_instances_with_targets(
+    all_projects: bool,
+    targets: &[String],
+) -> InstanceList {
     let report = discover_instances(&DiscoveryOptions {
         all_projects,
+        explicit: targets.to_vec(),
         ..Default::default()
     })
     .await;
@@ -316,6 +321,11 @@ pub async fn list_instances(all_projects: bool) -> InstanceList {
         warnings: report.warnings,
         complete: report.complete,
     }
+}
+
+/// List verified instances, optionally across every project.
+pub async fn list_instances(all_projects: bool) -> InstanceList {
+    list_instances_with_targets(all_projects, &[]).await
 }
 
 /// Loaded-buffer summary used by `inspect_instance`.

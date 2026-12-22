@@ -522,6 +522,102 @@ mod tests {
     }
 
     #[test]
+    fn debugging_guidance_ships_and_force_upgrade_replaces_old_copy() {
+        let temp = TempDir::new().unwrap();
+
+        // Fresh install of every skill ships the shared discovery and
+        // repeated-debugging guidance plus each affected skill entry.
+        let all = plan(&[], temp.path()).unwrap();
+        let report = execute(&all, false);
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let shared = fs::read_to_string(
+            temp.path()
+                .join("nvim-plugin-dev")
+                .join("references/connection-safety.md"),
+        )
+        .unwrap();
+        for needle in [
+            "socket path",
+            "resolve_instance",
+            "targets",
+            "Repeated debugging",
+            "Source visibility",
+            "vim.schedule",
+            "on_lines",
+            "TextChanged",
+        ] {
+            assert!(shared.contains(needle), "shared safety lacks {needle}");
+        }
+        let plugin_dev =
+            fs::read_to_string(temp.path().join("nvim-plugin-dev").join("SKILL.md")).unwrap();
+        for needle in [
+            "Source, loaded module and residual side effects",
+            "package.loaded",
+            "clean restart",
+            "Observe an expected change within a deadline",
+            "TextChanged",
+            "on_lines",
+            "vim.schedule",
+        ] {
+            assert!(plugin_dev.contains(needle), "plugin-dev lacks {needle}");
+        }
+        let debug_skill =
+            fs::read_to_string(temp.path().join("nvim-debug").join("SKILL.md")).unwrap();
+        for needle in [
+            "Lua module load failures",
+            "lua_module_load_failed",
+            "execution_status",
+        ] {
+            assert!(debug_skill.contains(needle), "nvim-debug lacks {needle}");
+        }
+        let plugin_state = fs::read_to_string(
+            temp.path()
+                .join("nvim-debug")
+                .join("references/plugin-state.md"),
+        )
+        .unwrap();
+        assert!(plugin_state.contains("Source, module and side effects"));
+        let nvim_mcp = fs::read_to_string(temp.path().join("nvim-mcp").join("SKILL.md")).unwrap();
+        assert!(nvim_mcp.contains("targets"));
+        assert!(nvim_mcp.contains("resolve_instance"));
+
+        // Simulate an older install: conflicting files block the upgrade
+        // without force, and force replaces only the conflicting copies.
+        let old_files = [
+            ("nvim-plugin-dev", "SKILL.md"),
+            ("nvim-debug", "SKILL.md"),
+            ("nvim-debug", "references/plugin-state.md"),
+            ("nvim-mcp", "references/connection-safety.md"),
+        ];
+        for (skill, relative) in old_files {
+            fs::write(temp.path().join(skill).join(relative), "older copy\n").unwrap();
+        }
+        let upgrade = plan(&[], temp.path()).unwrap();
+        assert_eq!(upgrade.conflicts.len(), old_files.len());
+        let blocked = execute(&upgrade, false);
+        assert!(blocked.failure.is_some(), "conflicts must block batch");
+        for (skill, relative) in old_files {
+            assert_eq!(
+                fs::read_to_string(temp.path().join(skill).join(relative)).unwrap(),
+                "older copy\n",
+                "{skill}/{relative} must stay untouched without force"
+            );
+        }
+        let forced = execute(&upgrade, true);
+        assert!(forced.failure.is_none(), "{:?}", forced.failure);
+        let replaced_plugin_dev =
+            fs::read_to_string(temp.path().join("nvim-plugin-dev").join("SKILL.md")).unwrap();
+        assert!(replaced_plugin_dev.contains("Source, loaded module and residual side effects"));
+        let replaced_safety = fs::read_to_string(
+            temp.path()
+                .join("nvim-mcp")
+                .join("references/connection-safety.md"),
+        )
+        .unwrap();
+        assert!(replaced_safety.contains("Repeated debugging"));
+    }
+
+    #[test]
     fn repair_async_and_plugin_state_install_matrix() {
         let temp = TempDir::new().unwrap();
         for name in [

@@ -20,7 +20,10 @@ resource would have produced.
 
 1. Call `list_instances` for the current project. It returns one record per
    verified process with pid, target, source, aliases, project root and
-   version. Pass `all` only when the user named another project.
+   version. Pass `all` only when the user named another project; add a custom
+   socket path via `targets` or `resolve_instance` `target` (empty keeps
+   defaults; `all` only filters projects; no binding). `warnings`/`complete`
+   separate no candidates, unverified candidates and unfinished probes.
 2. Call `inspect_instance` with the pid or target the user named. It returns
    the identity, the working directory, the loaded-buffer summary and the
    supported probes. A file selector matches only an already-loaded buffer; it
@@ -100,6 +103,17 @@ and the exact `trust_digest` from that plan. If the server returns
 with the old digest. The digest proves the inputs match the plan; it does not
 prove the user read the plan and does not freeze file contents at a path.
 `data_dirs` are added to the runtimepath in place, not read-only.
+
+## Repeated debugging
+
+Source visibility, `package.loaded` caches and residual side effects
+(autocommands, timers, `vim.schedule` callbacks, `vim.g.loaded_*` guards)
+are separate. Reload only visible declared files without leftovers; use a
+fresh experiment after failed loads, new dependencies, copy-mode edits or
+setup reset. Never clear the working instance. Observe changes with a fresh
+marker, one edit and bounded later reads across `vim.schedule`/`on_lines`;
+report the last value and clean up. Keep `TextChanged` timing differences
+unproven until observed.
 
 ## Timeouts and unknown outcomes
 

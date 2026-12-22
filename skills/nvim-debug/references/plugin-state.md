@@ -65,6 +65,17 @@ requested fields plus an explicit observed/unknown marker:
 }
 ```
 
+## Source, module and side effects
+
+Source visibility, `package.loaded` caches and residual side effects
+(autocommands, timers, `vim.schedule` callbacks, `vim.g.loaded_*` guards)
+are separate. Reload visible declared files without leftovers; restart a
+disposable instance after failed init, new dependencies or setup guards.
+Observe callbacks with a fresh marker and bounded reads across
+`vim.schedule`/`on_lines`; keep `TextChanged` timing as observation. Never
+clear or restart the working instance without `authorized-repair.md`
+authorization.
+
 ## Report effective state
 
 Separate the layers explicitly, for example:

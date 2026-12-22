@@ -46,10 +46,19 @@ are available even when nothing is connected yet.
 
 - **`list_instances`**: Discover verified instances
   - Parameters: `all` (boolean, optional) - Include every project
-    instead of the current one
+    instead of the current one; `targets` (array of strings, optional) -
+    explicit socket paths or TCP addresses added to the default candidates
+  - Omit `targets` or pass `[]` to keep default discovery; `all` only
+    controls the project filter and never widens the scanned directories
+  - Custom socket paths (for example a custom `--listen` address) may not be
+    auto-discovered; add them with `targets`, or resolve one directly with
+    `resolve_instance` using `target`
   - Returns: `instances` (array with `pid`, `target`, `source`, `aliases`,
     `project_root`, `version`), `warnings`, `complete`
-  - An empty list is a successful result
+  - An empty list is a successful result; `warnings` distinguishes no
+    candidate addresses, candidates that could not be verified (unreachable,
+    another project or excluded sandbox) and probing that did not finish
+    (`complete: false`). Listing never binds a connection
 
 - **`inspect_instance`**: Inspect exactly one instance
   - Parameters: at least one of `pid` (number), `target` (string),
@@ -60,6 +69,8 @@ are available even when nothing is connected yet.
 
 - **`resolve_instance`**: Resolve one instance for a follow-up operation
   - Parameters: at least one of `pid`, `target`, `project`, `file`
+  - `target` accepts a custom socket path or TCP address directly, even when
+    `list_instances` found no candidates
   - Returns the unique verified instance or the candidate list
   - Does not register a connection
 
@@ -103,7 +114,16 @@ an error indicating the connection was not found.
 ## Connection-Aware Tools
 
 All tools below require a `connection_id` parameter from the connection
-establishment phase:
+establishment phase. Their tool descriptions begin with a note explaining
+where to get it: call `connect` after verifying the instance with
+`list_instances`, `resolve_instance` or `inspect_instance`, and use the
+returned `connection_id`; or reuse an active binding shown by
+`connection_status` / `nvim-connections://`. If `connection_id` is omitted,
+the server returns `invalid_params` with `error_type: "missing_parameter"`,
+`parameter: "connection_id"`, `suggested_action:
+"obtain_verified_connection_id"` and `guidance` before running any Lua. Tools
+whose schema does not require `connection_id` (for example `list_instances`,
+`connect` and `debug_sandbox`) remain callable without it.
 
 - **`get_editor_state`**: Observe the editor mode without executing Lua or sending input
   - Parameters: `connection_id` (string)
@@ -305,7 +325,15 @@ older batches are evicted to release their indices.
   - Errors: a timeout only means the caller stopped waiting; the code may
     still be running and is never retried automatically. The error payload
     carries `error_type` (`timeout`, `connection_lost`, `conversion_error`
-    or `api_error`). Lua errors and timeouts never trigger format fallback
+    or `api_error`). Lua errors and timeouts never trigger format fallback.
+    When a Lua API error reports `loop or previous error loading module`,
+    the original message and `error_type` are kept and `hint` is added with
+    `type: "lua_module_load_failed"`, advice to inspect the first load
+    failure, dependency initialization and circular `require()` calls, and
+    `module` when the name can be extracted reliably. Monitored executions
+    attach the same `hint` to the terminal `error` object, readable from the
+    initial response or `execution_status`. Other errors, conversion failures
+    and successful results never carry the hint
   - Monitored mode requires a finite `timeout_ms` between 1 and 600000. It
     preflights the editor baseline, refuses to send when an interactive prompt
     already exists or the baseline is unavailable (`status: "not_started"`),
@@ -659,7 +687,18 @@ markers. Truncated responses never claim to be complete.
       `scripts_executed`, `setup_applied` and `warnings`. Script execution
       does not prove setup took effect: global load guards may still be set;
       do not bulk-delete user globals — use an explicit setup call or rebuild
-      the instance. `setup` is never replayed implicitly.
+      the instance. `setup` is never replayed implicitly. Reload addresses
+      the loaded module cache, not source visibility or residual side
+      effects: `link` mode exposes source edits immediately while `copy`
+      mode needs a fresh experiment, and old autocommands, mappings, timers,
+      scheduled callbacks and buffers can survive. Use a clean restart (a new
+      experiment) after a failed module load, a newly added dependency, or
+      when setup must rerun from clean globals; `require` returns cached
+      values until reload or restart. Observe expected asynchronous changes
+      with a fresh per-round marker and bounded later reads across
+      `vim.schedule`/`on_lines`, reporting the last observed value on timeout
+      and cleaning up listeners and temporary buffers. A `TextChanged`
+      timing difference remains unverified until its event order is observed.
     - **UI backends and capabilities**: `ui_backend: "temporary"` keeps the
       legacy temporary one-shot grid sampling for `screen` and preserves the
       80x24 default and old call behavior. `persistent` subscribes to redraw
@@ -1075,7 +1114,9 @@ markers. Truncated responses never claim to be complete.
 - `wait`: wait until a Lua expression is truthy (`condition`, `timeout_ms`)
 - `reload`: clear plugin modules, re-run `plugin/` and `after/plugin/`
   scripts and optionally call `setup` (`plugin_dirs`, `module_prefixes`,
-  `setup`); returns `reloaded`, `skipped` and `errors`
+  `setup`); returns `reloaded`, `skipped` and `errors`. This clears the
+  module cache but not source visibility or residual side effects; check
+  whether a clean restart is required after failed loads or dependency fixes
 - `keys`: simulate input (`keys`, `mode`: `input` default via `nvim_input`,
   `normal` via `normal!`, `insert` literal text); the result echoes `mode`,
   `keys` and `sent`, and an invalid key name fails inside the step

@@ -60,7 +60,9 @@ macro_rules! create_mcp_service {
 // Macro to set up a connected MCP service (service + connection_id + guard)
 macro_rules! setup_connected_service {
     () => {{
-        let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Generate random socket path for test isolation
         let ipc_path = generate_random_ipc_path();
@@ -101,7 +103,9 @@ async fn test_mcp_server_connection() -> Result<(), Box<dyn std::error::Error>> 
     info!("Testing MCP server connection");
 
     // Acquire global lock to prevent concurrent port/socket conflicts
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Generate random socket path for test isolation
     let ipc_path = generate_random_ipc_path();
@@ -143,7 +147,9 @@ async fn test_mcp_server_connection() -> Result<(), Box<dyn std::error::Error>> 
 async fn test_connect_nvim() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing connect tool");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Generate random socket path for test isolation
     let ipc_path = generate_random_ipc_path();
@@ -201,7 +207,9 @@ async fn test_connect_nvim() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_disconnect_nvim() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing disconnect tool");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Generate random socket path for test isolation
     let ipc_path = generate_random_ipc_path();
@@ -282,7 +290,9 @@ async fn test_disconnect_nvim() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_error_handling() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing error handling");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Create service without any connections
     let service = create_mcp_service!();
@@ -317,7 +327,9 @@ async fn test_error_handling() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_invalid_connection_id_handling() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing invalid connection ID handling");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Create two separate Neovim instances
     let ipc_path1 = generate_random_ipc_path();
@@ -2771,7 +2783,9 @@ async fn test_connect_tcp_rejects_unix_socket_path_with_hint()
 -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing connect_tcp rejects Unix socket path with hint");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Generate random socket path for test isolation
     let ipc_path = generate_random_ipc_path();
@@ -2985,7 +2999,9 @@ async fn test_same_root_two_instances_route_to_correct_pid()
 -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing same-root two-instance PID routing");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Plugin-style socket names for the current project root (git root), with
     // numeric PID tails so `find_targets_for_current_project` would match them.
@@ -3164,7 +3180,9 @@ async fn test_exit_prunes_connection_on_first_resource_read()
 -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing exit prunes connection on first resource read");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_path = generate_random_ipc_path();
     let nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
@@ -3201,7 +3219,9 @@ async fn test_exit_prunes_connection_on_first_resource_read()
 async fn test_same_path_new_pid_routes_to_new_instance() -> Result<(), Box<dyn std::error::Error>> {
     info!("Testing same-path new-PID routing");
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_path = generate_random_ipc_path();
 
@@ -3374,7 +3394,9 @@ async fn test_http_stale_connection_hint_is_visible_across_requests()
 #[traced_test]
 async fn test_mcp_socket_and_tcp_read_disconnect_reconnect()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_path = generate_random_ipc_path();
     let _socket_guard = setup_test_neovim_instance(&ipc_path).await?;
@@ -3485,7 +3507,9 @@ async fn test_failed_target_never_routes_to_another_target()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
 
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_a = generate_random_ipc_path();
     let ipc_b = generate_random_ipc_path();
@@ -3582,7 +3606,9 @@ async fn test_failed_target_never_routes_to_another_target()
 #[traced_test]
 async fn test_dynamic_lua_tool_registers_lists_and_executes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_path = generate_random_ipc_path();
     let config_dir = tempfile::TempDir::new()?;
@@ -3651,6 +3677,20 @@ plugin.setup({{
     assert_eq!(result["marker"], "动态工具");
     assert_eq!(result["source"], "dynamic");
 
+    // Missing routing metadata gets the same actionable hint as static tools.
+    let missing = call_json_tool(&service, "echo_marker", json!({"marker": "no-id"}))
+        .await
+        .expect_err("dynamic tool requires connection_id");
+    assert_eq!(
+        missing.data.as_ref().unwrap()["error_type"],
+        "missing_parameter"
+    );
+    assert_eq!(missing.data.as_ref().unwrap()["parameter"], "connection_id");
+    assert!(
+        missing.message.contains("list_instances") && missing.message.contains("connect"),
+        "{missing:?}"
+    );
+
     service.cancel().await?;
     Ok(())
 }
@@ -3662,7 +3702,9 @@ plugin.setup({{
 #[traced_test]
 async fn test_mcp_error_classification_and_connections_resource()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = NEOVIM_TEST_MUTEX.lock().unwrap();
+    let _guard = NEOVIM_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let ipc_path = generate_random_ipc_path();
     let _nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
@@ -3782,13 +3824,29 @@ mod discovery_queries {
             file: Option<&Path>,
         ) -> Nvim {
             let socket = self.runtime.join(socket_name);
+            self.start_nvim_at(&socket, cwd, file, &[]).await
+        }
+
+        async fn start_nvim_at(
+            &self,
+            socket: &Path,
+            cwd: Option<&Path>,
+            file: Option<&Path>,
+            envs: &[(&str, &str)],
+        ) -> Nvim {
+            if let Some(parent) = socket.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
             let mut command = StdCommand::new("nvim");
             command
                 .args(["-n", "-i", "NONE", "-u", "NONE", "--headless", "--listen"])
-                .arg(&socket)
+                .arg(socket)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            for (key, value) in envs {
+                command.env(key, value);
+            }
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
             }
@@ -3798,7 +3856,7 @@ mod discovery_queries {
             let mut child = command.spawn().expect("start nvim");
             let started = Instant::now();
             loop {
-                if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                if tokio::net::UnixStream::connect(socket).await.is_ok() {
                     break;
                 }
                 if started.elapsed() >= Duration::from_secs(10) {
@@ -3807,7 +3865,10 @@ mod discovery_queries {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Nvim { child, socket }
+            Nvim {
+                child,
+                socket: socket.to_path_buf(),
+            }
         }
 
         async fn service(&self, cwd: &Path) -> Mcp {
@@ -3859,6 +3920,11 @@ mod discovery_queries {
 
         fn socket(&self) -> String {
             self.socket.to_string_lossy().into_owned()
+        }
+
+        fn terminate(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
@@ -4054,6 +4120,276 @@ mod discovery_queries {
         assert_eq!(narrowed["status"], "unique");
         assert_eq!(narrowed["instance"]["target"], second.socket());
         assert_ne!(narrowed["instance"]["identity"]["pid"], first.pid());
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_target_discovery_verifies_restart_and_does_not_bind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = crate::test_utils::NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sandbox = Sandbox::new();
+        let custom_dir = sandbox.temp.path().join("custom-socket");
+        let custom_socket = custom_dir.join("s2t-mcp.sock");
+        let mut nvim = sandbox
+            .start_nvim_at(&custom_socket, Some(&sandbox.project), None, &[])
+            .await;
+        let service = sandbox.service(&sandbox.project).await;
+
+        // Default discovery is isolated and reports the no-candidate state.
+        let default_list = call_json(&service, "list_instances", json!({"all": true}))
+            .await
+            .expect("list_instances default");
+        assert_eq!(default_list["instances"], json!([]), "{default_list}");
+        assert_eq!(default_list["complete"], json!(true), "{default_list}");
+        assert!(
+            default_list["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("No Neovim candidate")),
+            "{default_list}"
+        );
+
+        // The explicit custom address is added to the default candidate set.
+        let explicit = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [nvim.socket()]}),
+        )
+        .await
+        .expect("list_instances explicit");
+        assert_eq!(instance_pids(&explicit), vec![nvim.pid()], "{explicit}");
+        assert_eq!(explicit["instances"][0]["source"], "explicit");
+        assert_eq!(explicit["instances"][0]["pid"], nvim.pid());
+        assert_eq!(
+            explicit["instances"][0]["project_root"],
+            sandbox.project.to_string_lossy().as_ref()
+        );
+        assert_eq!(explicit["complete"], json!(true), "{explicit}");
+
+        // Omitted/empty targets keep default discovery; duplicates deduplicate.
+        let empty_targets = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": []}),
+        )
+        .await
+        .expect("list_instances empty targets");
+        assert_eq!(empty_targets["instances"], json!([]), "{empty_targets}");
+        let duplicated = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [nvim.socket(), nvim.socket()]}),
+        )
+        .await
+        .expect("list_instances duplicate targets");
+        assert_eq!(instance_pids(&duplicated), vec![nvim.pid()], "{duplicated}");
+
+        let status = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(status["count"], 0, "listing must not bind: {status}");
+
+        // Restart at the same socket: the old identity cannot bind, the new
+        // verified identity can.
+        let old_pid = nvim.pid();
+        let target = nvim.socket();
+        nvim.terminate();
+        let _ = std::fs::remove_file(&custom_socket);
+        let replacement = sandbox
+            .start_nvim_at(&custom_socket, Some(&sandbox.project), None, &[])
+            .await;
+        assert_ne!(replacement.pid(), old_pid);
+        let stale = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": old_pid}}),
+        )
+        .await
+        .expect_err("the old identity must not bind a replacement process");
+        assert!(
+            stale.contains("identity does not match") || stale.contains("does not match"),
+            "{stale}"
+        );
+        let after_rejected = call_json(&service, "connection_status", json!({}))
+            .await
+            .expect("connection_status");
+        assert_eq!(after_rejected["count"], 0, "{after_rejected}");
+
+        let rebound = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [target]}),
+        )
+        .await
+        .expect("list replacement target");
+        assert_eq!(
+            instance_pids(&rebound),
+            vec![replacement.pid()],
+            "{rebound}"
+        );
+        let connected = call_json(
+            &service,
+            "connect",
+            json!({"target": target, "expected": {"pid": replacement.pid()}}),
+        )
+        .await
+        .expect("new identity must bind");
+        assert_eq!(connected["status"], "connected", "{connected}");
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_targets_apply_scope_sandbox_mixed_and_validation_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::net::UnixListener;
+
+        let _guard = crate::test_utils::NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sandbox = Sandbox::new();
+        let service = sandbox.service(&sandbox.project).await;
+        let other = sandbox.other_project();
+        let other_dir = sandbox.temp.path().join("other-socket");
+        let other_socket = other_dir.join("other.sock");
+        let cross = sandbox
+            .start_nvim_at(&other_socket, Some(&other), None, &[])
+            .await;
+
+        // Cross-project explicit targets are filtered unless all=true.
+        let scoped = call_json(
+            &service,
+            "list_instances",
+            json!({"targets": [cross.socket()]}),
+        )
+        .await
+        .expect("scoped explicit list");
+        assert_eq!(scoped["instances"], json!([]), "{scoped}");
+        assert_eq!(scoped["complete"], json!(true), "{scoped}");
+        assert!(
+            scoped["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("none could be verified")),
+            "filtered candidates must not assert no instances exist: {scoped}"
+        );
+        let all = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [cross.socket()]}),
+        )
+        .await
+        .expect("all-project explicit list");
+        assert_eq!(instance_pids(&all), vec![cross.pid()], "{all}");
+
+        // Debug sandbox paths stay excluded even when explicitly supplied.
+        let sandbox_dir = sandbox.temp.path().join("nvim-mcp-dbg-excluded");
+        let sandbox_socket = sandbox_dir.join("rpc.sock");
+        let debug_instance = sandbox
+            .start_nvim_at(&sandbox_socket, Some(&sandbox.project), None, &[])
+            .await;
+        let excluded = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [debug_instance.socket()]}),
+        )
+        .await
+        .expect("explicit sandbox list");
+        assert_eq!(excluded["instances"], json!([]), "{excluded}");
+        assert!(
+            excluded["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("none could be verified")),
+            "{excluded}"
+        );
+
+        // Mixed valid and stale addresses keep the valid instance; two
+        // addresses to the same process collapse with an alias.
+        let valid_dir = sandbox.temp.path().join("valid-socket");
+        let valid_socket = valid_dir.join("valid.sock");
+        let valid = sandbox
+            .start_nvim_at(&valid_socket, Some(&sandbox.project), None, &[])
+            .await;
+        let stale_socket = valid_dir.join("stale.sock");
+        let stale_listener = UnixListener::bind(&stale_socket)?;
+        drop(stale_listener);
+        let mixed = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [stale_socket.to_string_lossy(), valid.socket()]}),
+        )
+        .await
+        .expect("mixed explicit targets");
+        assert_eq!(instance_pids(&mixed), vec![valid.pid()], "{mixed}");
+        assert_eq!(mixed["complete"], json!(true), "{mixed}");
+
+        let alias_dir = sandbox.temp.path().join("alias-socket");
+        std::fs::create_dir_all(&alias_dir)?;
+        let alias = alias_dir.join("alias.sock");
+        let alias_text = probe_text(
+            &valid.socket(),
+            &format!("return vim.fn.serverstart('{}')", alias.display()),
+        )
+        .await
+        .expect("create alias");
+        let aliased = call_json(
+            &service,
+            "list_instances",
+            json!({"all": true, "targets": [valid.socket(), alias_text]}),
+        )
+        .await
+        .expect("aliased explicit targets");
+        assert_eq!(instance_pids(&aliased), vec![valid.pid()], "{aliased}");
+        let entry = &aliased["instances"][0];
+        let target = entry["target"].as_str().unwrap_or_default();
+        let aliases: Vec<&str> = entry["aliases"]
+            .as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            target == alias_text || aliases.contains(&alias_text.as_str()),
+            "alias must be merged: {aliased}"
+        );
+        assert!(
+            target == valid.socket() || aliases.contains(&valid.socket().as_str()),
+            "primary target must also be present: {aliased}"
+        );
+
+        // Blank and non-string entries are parameter errors.
+        let blank = call_error(&service, "list_instances", json!({"targets": ["   "]}))
+            .await
+            .expect("blank target must fail");
+        assert!(blank.message.contains("non-empty"), "{blank:?}");
+        assert_eq!(
+            blank.data.as_ref().and_then(|data| data.get("field")),
+            Some(&json!("targets"))
+        );
+        let wrong_type = call_error(&service, "list_instances", json!({"targets": [42]}))
+            .await
+            .expect("non-string target must fail");
+        assert!(
+            wrong_type.message.contains("targets")
+                || wrong_type.message.to_lowercase().contains("invalid"),
+            "{wrong_type:?}"
+        );
 
         service.cancel().await?;
         Ok(())
@@ -6658,4 +6994,941 @@ async fn test_u5_documented_monitored_examples_work_through_mcp()
 
     service.cancel().await?;
     Ok(())
+}
+
+mod agent_debugging_workflow_tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use rmcp::{
+        serde_json::{Map, Value, json},
+        service::{RoleClient, RunningService, ServiceExt},
+        transport::{ConfigureCommandExt, TokioChildProcess},
+    };
+    use tokio::process::Command;
+    use tracing_test::traced_test;
+
+    use super::{call_json_tool, call_tool_req, tool_error};
+    use crate::server::hybrid_router::{CONNECTION_ID_GUIDANCE, MISSING_CONNECTION_ID_HINT};
+    use crate::test_utils::*;
+
+    type Mcp = RunningService<RoleClient, ()>;
+
+    async fn service_with_args(args: &[&str]) -> Result<Mcp, Box<dyn std::error::Error>> {
+        let args = args.to_vec();
+        let command = Command::new(get_compiled_binary()).configure(|cmd| {
+            cmd.args(&args);
+        });
+        Ok(().serve(TokioChildProcess::new(command)?).await?)
+    }
+
+    fn static_tool_names() -> HashSet<String> {
+        crate::server::tools::build_tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_connection_id_guidance_and_missing_parameter_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (service, connection_id, _nvim_guard) = connected_service().await?;
+
+        let tools = service.list_all_tools().await?;
+        let static_names = static_tool_names();
+        let exec_lua = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == "exec_lua")
+            .expect("exec_lua listed");
+        let exec_description = exec_lua
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            exec_description.starts_with(CONNECTION_ID_GUIDANCE),
+            "{exec_description}"
+        );
+        assert_eq!(
+            exec_description.matches(CONNECTION_ID_GUIDANCE).count(),
+            1,
+            "{exec_description}"
+        );
+        let schema = Value::Object((*exec_lua.input_schema).clone());
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "connection_id"),
+            "{schema}"
+        );
+
+        // Every static tool whose top-level schema requires connection_id
+        // starts with the source guidance; tools that do not require it do
+        // not receive the prefix.
+        for tool in tools
+            .iter()
+            .filter(|tool| static_names.contains(tool.name.as_ref()))
+        {
+            let schema = Value::Object((*tool.input_schema).clone());
+            let requires = schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|value| value == "connection_id"));
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert_eq!(
+                description.starts_with(CONNECTION_ID_GUIDANCE),
+                requires,
+                "{} description prefix mismatch: {description}",
+                tool.name
+            );
+        }
+        let list_instances = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == "list_instances")
+            .expect("list_instances listed");
+        assert!(
+            !list_instances
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(CONNECTION_ID_GUIDANCE)
+        );
+
+        // Repeated listing does not append the guidance twice.
+        let repeated = service.list_all_tools().await?;
+        let repeated_exec = repeated
+            .iter()
+            .find(|tool| tool.name.as_ref() == "exec_lua")
+            .expect("exec_lua listed again");
+        assert_eq!(
+            repeated_exec.description.as_deref(),
+            Some(exec_description.as_str())
+        );
+        assert_eq!(
+            repeated_exec
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .matches(CONNECTION_ID_GUIDANCE)
+                .count(),
+            1
+        );
+
+        // Missing connection_id fails before deserialization or Lua execution.
+        let side_effect_code =
+            "vim.g.u2_missing_side_effect = (vim.g.u2_missing_side_effect or 0) + 1; return true";
+        let mut missing_args = Map::new();
+        missing_args.insert("code".to_string(), json!(side_effect_code));
+        let missing = service
+            .call_tool(call_tool_req("exec_lua", Some(missing_args)))
+            .await
+            .expect_err("missing connection_id must fail");
+        let missing = tool_error(missing);
+        assert_eq!(missing.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            missing.message.contains("connection_id"),
+            "{}",
+            missing.message
+        );
+        assert!(
+            missing.message.contains(MISSING_CONNECTION_ID_HINT),
+            "{}",
+            missing.message
+        );
+        let data = missing.data.expect("structured missing parameter error");
+        assert_eq!(data["error_type"], "missing_parameter");
+        assert_eq!(data["parameter"], "connection_id");
+        assert_eq!(data["suggested_action"], "obtain_verified_connection_id");
+        assert_eq!(data["guidance"], MISSING_CONNECTION_ID_HINT);
+
+        let counter = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({
+                "connection_id": connection_id,
+                "code": "return vim.g.u2_missing_side_effect or 0",
+                "format": "json"
+            }),
+        )
+        .await?;
+        assert_eq!(counter["result"], json!(0), "missing call must not run Lua");
+
+        // Wrong types, unknown IDs and missing business fields keep their own
+        // errors instead of being rewritten as missing connection_id.
+        let wrong_type = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": 123, "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect_err("wrong connection_id type must fail");
+        assert_eq!(wrong_type.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_ne!(
+            wrong_type
+                .data
+                .as_ref()
+                .and_then(|data| data.get("error_type")),
+            Some(&json!("missing_parameter"))
+        );
+
+        let missing_code = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": connection_id}),
+        )
+        .await
+        .expect_err("missing code must fail");
+        assert_eq!(missing_code.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(missing_code.message.contains("code"), "{:?}", missing_code);
+
+        let unknown = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": "unknown-id", "code": "return 1", "format": "json"}),
+        )
+        .await
+        .expect_err("unknown connection must fail");
+        assert_eq!(
+            unknown.data.as_ref().unwrap()["error_type"],
+            "unknown_connection",
+            "{unknown:?}"
+        );
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_explicit_connection_id_routes_to_the_selected_instance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ipc_a = generate_random_ipc_path();
+        let guard_a = setup_test_neovim_instance(&ipc_a).await?;
+        let ipc_b = generate_random_ipc_path();
+        let guard_b = setup_test_neovim_instance(&ipc_b).await?;
+        let service = service_with_args(&["--connect", "manual"]).await?;
+
+        let conn_a =
+            call_json_tool(&service, "connect", json!({"target": ipc_a})).await?["connection_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let conn_b =
+            call_json_tool(&service, "connect", json!({"target": ipc_b})).await?["connection_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        assert_ne!(conn_a, conn_b);
+
+        let code = "vim.g.u2_round = (vim.g.u2_round or 0) + 1; return vim.g.u2_round";
+        let a_first = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": conn_a, "code": code, "format": "json"}),
+        )
+        .await?;
+        let b_first = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": conn_b, "code": code, "format": "json"}),
+        )
+        .await?;
+        let a_second = call_json_tool(
+            &service,
+            "exec_lua",
+            json!({"connection_id": conn_a, "code": code, "format": "json"}),
+        )
+        .await?;
+        assert_eq!(a_first["result"], json!(1), "{a_first}");
+        assert_eq!(b_first["result"], json!(1), "{b_first}");
+        assert_eq!(a_second["result"], json!(2), "{a_second}");
+
+        drop(guard_a);
+        drop(guard_b);
+        service.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_tool_group_admission_precedes_missing_connection_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let service =
+            service_with_args(&["--connect", "manual", "--tool-group", "diagnostics"]).await?;
+
+        // Tools outside the group are denied before parameter checks.
+        let denied = call_json_tool(&service, "exec_lua", json!({"code": "return 1"}))
+            .await
+            .expect_err("exec_lua is not in the diagnostics group");
+        assert_eq!(
+            denied.data.as_ref().unwrap()["error_type"],
+            "tool_group_denied",
+            "{denied:?}"
+        );
+        assert_ne!(
+            denied.data.as_ref().unwrap().get("parameter"),
+            Some(&json!("connection_id"))
+        );
+
+        // A tool without required connection_id stays callable.
+        let listed = call_json_tool(&service, "list_instances", json!({})).await?;
+        assert!(listed["instances"].is_array(), "{listed}");
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    // Helper: run one direct exec_lua and return either the result or error.
+    async fn exec_direct(
+        service: &Mcp,
+        connection_id: &str,
+        arguments: Value,
+    ) -> Result<Value, rmcp::model::ErrorData> {
+        let mut args = arguments.as_object().cloned().unwrap_or_default();
+        args.insert("connection_id".to_string(), json!(connection_id));
+        call_json_tool(service, "exec_lua", Value::Object(args)).await
+    }
+
+    async fn connect_ipc(
+        service: &Mcp,
+        ipc_path: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let connected = call_json_tool(service, "connect", json!({"target": ipc_path})).await?;
+        Ok(connected["connection_id"].as_str().unwrap().to_string())
+    }
+
+    async fn connected_service() -> Result<(Mcp, String, NeovimIpcGuard), Box<dyn std::error::Error>>
+    {
+        let ipc_path = generate_random_ipc_path();
+        let guard = setup_test_neovim_instance(&ipc_path).await?;
+        let service = service_with_args(&["--connect", "manual"]).await?;
+        let connection_id = connect_ipc(&service, &ipc_path).await?;
+        Ok((service, connection_id, guard))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_lua_module_load_failure_hints_direct_and_monitored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ipc_path = generate_random_ipc_path();
+        let nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
+        let service = service_with_args(&["--connect", "manual"]).await?;
+        let connection_id = connect_ipc(&service, &ipc_path).await?;
+
+        let lua_dir = tempfile::TempDir::new()?;
+        std::fs::create_dir_all(lua_dir.path().join("lua"))?;
+        std::fs::write(
+            lua_dir.path().join("lua/broken_direct.lua"),
+            "error('direct init boom')\n",
+        )?;
+        std::fs::write(
+            lua_dir.path().join("lua/broken_monitored.lua"),
+            "error('monitored init boom')\n",
+        )?;
+        let dir_literal = serde_json::to_string(&lua_dir.path().to_string_lossy().to_string())?;
+        let setup = format!(
+            "vim.opt.runtimepath:append({dir_literal}); package.path = package.path .. ';' .. {dir_literal} .. '/lua/?.lua'; return true"
+        );
+        let _ = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": setup, "format": "json"}),
+        )
+        .await?;
+
+        let direct_code = "return require('broken_direct')";
+        let first = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": direct_code, "format": "json"}),
+        )
+        .await
+        .expect_err("first direct load fails with the original exception");
+        assert!(first.message.contains("direct init boom"), "{first:?}");
+        assert!(
+            first
+                .data
+                .as_ref()
+                .and_then(|data| data.get("hint"))
+                .is_none(),
+            "the original failure must not carry the previous-load hint: {first:?}"
+        );
+
+        let second = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": direct_code, "format": "json"}),
+        )
+        .await
+        .expect_err("second direct load reports the previous error");
+        assert_eq!(second.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(second.message.contains("API error"), "{}", second.message);
+        assert!(
+            second
+                .message
+                .contains("loop or previous error loading module"),
+            "{}",
+            second.message
+        );
+        let data = second.data.as_ref().expect("structured error data");
+        assert_eq!(data["error_type"], "api_error");
+        let hint = &data["hint"];
+        assert_eq!(hint["type"], "lua_module_load_failed", "{second:?}");
+        assert_eq!(hint["module"], "broken_direct");
+        let advice = hint["advice"].as_str().unwrap_or_default();
+        assert!(advice.contains("first failing"), "{advice}");
+        assert!(advice.contains("dependency initialization"), "{advice}");
+        assert!(advice.contains("circular require"), "{advice}");
+
+        // Monitored execution carries the same hint in the terminal error and
+        // returns it from execution_status without re-running the code.
+        let monitored_code = "vim.g.u3_mon_count = (vim.g.u3_mon_count or 0) + 1; return require('broken_monitored')";
+        let _first_monitored = exec_direct(
+            &service,
+            &connection_id,
+            json!({
+                "code": monitored_code,
+                "format": "json",
+                "timeout_ms": 5000,
+                "interaction": "observe"
+            }),
+        )
+        .await;
+        let monitored = exec_direct(
+            &service,
+            &connection_id,
+            json!({
+                "code": monitored_code,
+                "format": "json",
+                "timeout_ms": 5000,
+                "interaction": "observe"
+            }),
+        )
+        .await;
+        let payload = match monitored {
+            Ok(value) => value,
+            Err(error) => {
+                // Initial response for a failing monitored run is still a
+                // successful tool result carrying terminal error metadata.
+                panic!("monitored exec_lua should return a payload, got {error:?}");
+            }
+        };
+        assert_eq!(payload["status"], "lua_error", "{payload}");
+        assert_eq!(payload["error_type"], "lua_error", "{payload}");
+        let error_obj = &payload["error"];
+        assert!(
+            error_obj["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("loop or previous error loading module"),
+            "{payload}"
+        );
+        assert_eq!(error_obj["error_type"], "lua_error", "{payload}");
+        assert_eq!(
+            error_obj["hint"]["type"], "lua_module_load_failed",
+            "{payload}"
+        );
+        assert_eq!(error_obj["hint"]["module"], "broken_monitored", "{payload}");
+
+        let execution_id = payload["execution_id"].as_str().unwrap().to_string();
+        let status = call_json_tool(
+            &service,
+            "execution_status",
+            json!({
+                "connection_id": connection_id,
+                "execution_id": execution_id,
+                "action": "observe"
+            }),
+        )
+        .await?;
+        assert_eq!(status["status"], "lua_error", "{status}");
+        assert_eq!(status["error"]["hint"], error_obj["hint"], "{status}");
+        assert_eq!(status["error"]["message"], error_obj["message"], "{status}");
+
+        let count = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": "return vim.g.u3_mon_count or 0", "format": "json"}),
+        )
+        .await?;
+        assert_eq!(
+            count["result"],
+            json!(2),
+            "one initial attempt plus one monitored call; status read must not replay: {count}"
+        );
+
+        service.cancel().await?;
+        drop(nvim_guard);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_lua_module_hint_excludes_other_errors_and_success()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ipc_path = generate_random_ipc_path();
+        let nvim_guard = setup_test_neovim_instance(&ipc_path).await?;
+        let service = service_with_args(&["--connect", "manual"]).await?;
+        let connection_id = connect_ipc(&service, &ipc_path).await?;
+
+        for (label, arguments, check) in [
+            (
+                "syntax",
+                json!({"code": "invalid lua syntax !!!", "format": "json"}),
+                "api_error",
+            ),
+            (
+                "missing module",
+                json!({"code": "require('definitely_missing_u3_module')", "format": "json"}),
+                "api_error",
+            ),
+            (
+                "timeout",
+                json!({"code": "vim.wait(500)", "format": "json", "timeout_ms": 50}),
+                "timeout",
+            ),
+            (
+                "conversion",
+                json!({"code": "return string.char(255)", "format": "json"}),
+                "conversion_error",
+            ),
+        ] {
+            let error = exec_direct(&service, &connection_id, arguments.clone())
+                .await
+                .expect_err(&format!("{label} should fail"));
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data.get("error_type")),
+                Some(&json!(check)),
+                "{label}: {error:?}"
+            );
+            assert!(
+                error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("hint"))
+                    .is_none(),
+                "{label} must not carry the module load hint: {error:?}"
+            );
+        }
+
+        // A successful result containing the signature text is just a string.
+        let success = exec_direct(
+            &service,
+            &connection_id,
+            json!({
+                "code": "return \"loop or previous error loading module 'fake'\"",
+                "format": "json"
+            }),
+        )
+        .await?;
+        assert_eq!(
+            success["result"],
+            json!("loop or previous error loading module 'fake'")
+        );
+        assert!(success.get("hint").is_none(), "{success}");
+
+        // Monitored conversion failure and timeout stay hint-free too.
+        let conversion = exec_direct(
+            &service,
+            &connection_id,
+            json!({
+                "code": "return string.char(255)",
+                "format": "json",
+                "timeout_ms": 5000,
+                "interaction": "observe"
+            }),
+        )
+        .await?;
+        assert_eq!(conversion["status"], "conversion_failed", "{conversion}");
+        assert!(conversion["error"].get("hint").is_none(), "{conversion}");
+        let timeout = exec_direct(
+            &service,
+            &connection_id,
+            json!({
+                "code": "vim.wait(500)",
+                "format": "json",
+                "timeout_ms": 50,
+                "interaction": "observe"
+            }),
+        )
+        .await?;
+        assert_eq!(timeout["status"], "result_unknown", "{timeout}");
+        assert!(timeout["error"].get("hint").is_none(), "{timeout}");
+
+        service.cancel().await?;
+        drop(nvim_guard);
+        Ok(())
+    }
+    async fn create_plugin_experiment(
+        service: &Mcp,
+        plugin_dir: &Path,
+        source: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let plan = call_json_tool(
+            service,
+            "debug_sandbox",
+            json!({
+                "action": "plan",
+                "mode": "custom",
+                "plugin_dirs": [plugin_dir],
+                "plugin_source": source
+            }),
+        )
+        .await?;
+        let digest = plan["data"]["plan"]["trust_digest"]
+            .as_str()
+            .ok_or("plan lacks trust_digest")?
+            .to_string();
+        let created = call_json_tool(
+            service,
+            "debug_sandbox",
+            json!({
+                "action": "create",
+                "mode": "custom",
+                "plugin_dirs": [plugin_dir],
+                "plugin_source": source,
+                "confirm_trusted": true,
+                "trust_digest": digest
+            }),
+        )
+        .await?;
+        Ok(created["data"]["experiment_id"]
+            .as_str()
+            .ok_or("create lacks experiment_id")?
+            .to_string())
+    }
+
+    async fn run_sandbox_steps(
+        service: &Mcp,
+        experiment_id: &str,
+        steps: Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(call_json_tool(
+            service,
+            "debug_sandbox",
+            json!({
+                "action": "run",
+                "experiment_id": experiment_id,
+                "steps": steps
+            }),
+        )
+        .await?)
+    }
+
+    async fn destroy_experiment(
+        service: &Mcp,
+        experiment_id: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(call_json_tool(
+            service,
+            "debug_sandbox",
+            json!({"action": "destroy", "experiment_id": experiment_id}),
+        )
+        .await?)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_plugin_debug_reload_cache_and_clean_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let service = service_with_args(&["--connect", "manual"]).await?;
+
+        // Source changes, loaded module cache and reload in one experiment.
+        let temp = tempfile::TempDir::new()?;
+        let plugin = temp.path().join("demo_plugin");
+        std::fs::create_dir_all(plugin.join("lua/demo_plugin"))?;
+        let module = plugin.join("lua/demo_plugin/init.lua");
+        std::fs::write(&module, "return { version = 'A' }\n")?;
+
+        let experiment_id = create_plugin_experiment(&service, &plugin, "link").await?;
+        let first = run_sandbox_steps(
+            &service,
+            &experiment_id,
+            json!([{"type": "lua", "code": "return require('demo_plugin').version"}]),
+        )
+        .await?;
+        assert_eq!(first["data"]["run"]["completed"], json!(true), "{first}");
+        assert_eq!(
+            first["data"]["run"]["steps"][0]["result"]["returned"],
+            json!("A"),
+            "{first}"
+        );
+
+        // Editing the linked source does not change the loaded module cache.
+        std::fs::write(&module, "return { version = 'B' }\n")?;
+        let cached = run_sandbox_steps(
+            &service,
+            &experiment_id,
+            json!([{"type": "lua", "code": "return require('demo_plugin').version"}]),
+        )
+        .await?;
+        assert_eq!(cached["data"]["run"]["completed"], json!(true), "{cached}");
+        assert_eq!(
+            cached["data"]["run"]["steps"][0]["result"]["returned"],
+            json!("A"),
+            "require must keep the loaded module until reload: {cached}"
+        );
+
+        let reloaded = run_sandbox_steps(
+            &service,
+            &experiment_id,
+            json!([
+                {"type": "reload"},
+                {"type": "lua", "code": "return require('demo_plugin').version"}
+            ]),
+        )
+        .await?;
+        assert_eq!(
+            reloaded["data"]["run"]["completed"],
+            json!(true),
+            "{reloaded}"
+        );
+        assert_eq!(
+            reloaded["data"]["run"]["steps"][0]["status"],
+            json!("ok"),
+            "{reloaded}"
+        );
+        assert_eq!(
+            reloaded["data"]["run"]["steps"][1]["result"]["returned"],
+            json!("B"),
+            "{reloaded}"
+        );
+        let destroyed = destroy_experiment(&service, &experiment_id).await?;
+        assert_eq!(
+            destroyed["data"]["cleanup"]["process_reaped"],
+            json!(true),
+            "{destroyed}"
+        );
+        assert_eq!(
+            destroyed["data"]["cleanup"]["directory_removed"],
+            json!(true),
+            "{destroyed}"
+        );
+
+        // A missing initialization dependency fails; fix it and retry in a
+        // fresh (clean) experiment rather than reusing the failed process.
+        let dep_plugin = temp.path().join("dep_plugin");
+        std::fs::create_dir_all(dep_plugin.join("lua/dep_plugin"))?;
+        std::fs::write(
+            dep_plugin.join("lua/dep_plugin/init.lua"),
+            "local dep = require('dep_helper'); return { version = dep.version }\n",
+        )?;
+        let failed_id = create_plugin_experiment(&service, &dep_plugin, "link").await?;
+        let failed = run_sandbox_steps(
+            &service,
+            &failed_id,
+            json!([{"type": "lua", "code": "return require('dep_plugin').version"}]),
+        )
+        .await?;
+        assert_eq!(failed["data"]["run"]["completed"], json!(false), "{failed}");
+        assert_eq!(failed["data"]["run"]["failed_index"], json!(0), "{failed}");
+        assert_eq!(
+            failed["data"]["run"]["steps"][0]["status"],
+            json!("error"),
+            "{failed}"
+        );
+        assert!(
+            failed["data"]["run"]["steps"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("dep_helper"),
+            "{failed}"
+        );
+        let _ = destroy_experiment(&service, &failed_id).await?;
+
+        std::fs::write(
+            dep_plugin.join("lua/dep_helper.lua"),
+            "return { version = 'C' }\n",
+        )?;
+        let clean_id = create_plugin_experiment(&service, &dep_plugin, "link").await?;
+        let clean = run_sandbox_steps(
+            &service,
+            &clean_id,
+            json!([{"type": "lua", "code": "return require('dep_plugin').version"}]),
+        )
+        .await?;
+        assert_eq!(clean["data"]["run"]["completed"], json!(true), "{clean}");
+        assert_eq!(
+            clean["data"]["run"]["steps"][0]["result"]["returned"],
+            json!("C"),
+            "{clean}"
+        );
+        let _ = destroy_experiment(&service, &clean_id).await?;
+
+        service.cancel().await?;
+        Ok(())
+    }
+
+    async fn read_observed_marker(
+        service: &Mcp,
+        connection_id: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let read = exec_direct(
+            service,
+            connection_id,
+            json!({
+                "code": "return tostring((_G.u4_test and _G.u4_test.observed) or '')",
+                "format": "json"
+            }),
+        )
+        .await?;
+        Ok(read["result"].clone())
+    }
+
+    async fn observe_marker_until(
+        service: &Mcp,
+        connection_id: &str,
+        marker: &str,
+        deadline: Duration,
+    ) -> Result<Value, Value> {
+        let deadline = Instant::now() + deadline;
+        let mut last = Value::String(String::new());
+        loop {
+            if let Ok(value) = read_observed_marker(service, connection_id).await {
+                last = value;
+                if last == json!(marker) {
+                    return Ok(last);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(last);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_scheduled_on_lines_marker_observed_or_times_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = NEOVIM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (service, connection_id, _nvim_guard) = connected_service().await?;
+
+        let setup = r#"
+_G.u4_test = { enabled = true, observed = nil, next_marker = nil }
+local buf = vim.api.nvim_create_buf(false, true)
+local win = vim.api.nvim_open_win(buf, true, {
+  relative = 'editor', row = 1, col = 1, width = 30, height = 5, style = 'minimal'
+})
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'initial' })
+_G.u4_test.buf = buf
+_G.u4_test.win = win
+_G.u4_test.attached = vim.api.nvim_buf_attach(buf, false, {
+  on_lines = function()
+    if not _G.u4_test.enabled then return end
+    local marker = _G.u4_test.next_marker
+    vim.schedule(function()
+      if _G.u4_test.enabled then
+        _G.u4_test.observed = marker
+      end
+    end)
+  end,
+})
+return _G.u4_test.attached
+"#;
+        let attached = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": setup, "format": "json"}),
+        )
+        .await?;
+        assert_eq!(attached["result"], json!(true), "{attached}");
+
+        // Round 1: trigger one edit with a fresh marker and observe it across
+        // calls within a bounded deadline (a first read may already match).
+        let trigger_one = r#"
+_G.u4_test.next_marker = 'round-1'
+vim.api.nvim_buf_set_lines(_G.u4_test.buf, 0, 1, false, { 'changed-1' })
+return true
+"#;
+        let _ = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": trigger_one, "format": "json"}),
+        )
+        .await?;
+        let matched =
+            observe_marker_until(&service, &connection_id, "round-1", Duration::from_secs(2)).await;
+        assert_eq!(matched, Ok(json!("round-1")));
+
+        // Round 2: keep the previous marker and disable the callback. The
+        // bounded observation must fail with the last observed value.
+        let trigger_two = r#"
+_G.u4_test.enabled = false
+_G.u4_test.next_marker = 'round-2'
+vim.api.nvim_buf_set_lines(_G.u4_test.buf, 0, 1, false, { 'changed-2' })
+return true
+"#;
+        let _ = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": trigger_two, "format": "json"}),
+        )
+        .await?;
+        let outcome = match observe_marker_until(
+            &service,
+            &connection_id,
+            "round-2",
+            Duration::from_millis(300),
+        )
+        .await
+        {
+            Ok(value) => json!({"status": "matched", "value": value}),
+            Err(last_observed) => json!({"status": "timeout", "last_observed": last_observed}),
+        };
+        assert_eq!(outcome["status"], json!("timeout"), "{outcome}");
+        assert_eq!(outcome["last_observed"], json!("round-1"), "{outcome}");
+
+        // Cleanup listeners, floating window, buffer and test state.
+        let cleanup = r#"
+local state = _G.u4_test
+local win_valid_after = nil
+local buf_valid_after = nil
+if state then
+  if state.win and vim.api.nvim_win_is_valid(state.win) then
+    pcall(vim.api.nvim_win_close, state.win, true)
+  end
+  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+    pcall(vim.api.nvim_buf_delete, state.buf, { force = true })
+  end
+  win_valid_after = state.win and vim.api.nvim_win_is_valid(state.win) or false
+  buf_valid_after = state.buf and vim.api.nvim_buf_is_valid(state.buf) or false
+  _G.u4_test = nil
+end
+return { win_valid = win_valid_after, buf_valid = buf_valid_after, cleared = _G.u4_test == nil }
+"#;
+        let cleanup = exec_direct(
+            &service,
+            &connection_id,
+            json!({"code": cleanup, "format": "json"}),
+        )
+        .await?;
+        assert_eq!(cleanup["result"]["win_valid"], json!(false), "{cleanup}");
+        assert_eq!(cleanup["result"]["buf_valid"], json!(false), "{cleanup}");
+        assert_eq!(cleanup["result"]["cleared"], json!(true), "{cleanup}");
+
+        service.cancel().await?;
+        Ok(())
+    }
 }

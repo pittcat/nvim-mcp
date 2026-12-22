@@ -14,6 +14,51 @@ use crate::logging::request_context_id;
 
 use super::core::NeovimMcpServer;
 
+/// Prefix added to static tool descriptions that require `connection_id`.
+pub(crate) const CONNECTION_ID_GUIDANCE: &str = "Requires connection_id: use the ID returned by connect after verifying the instance with list_instances, resolve_instance or inspect_instance, or reuse an active binding from connection_status or nvim-connections://.";
+
+/// Guidance for a call that omitted the required `connection_id` field.
+pub(crate) const MISSING_CONNECTION_ID_HINT: &str = "connection_id is missing. Obtain a verified connection_id from connect (after verifying the instance with list_instances, resolve_instance or inspect_instance) or from an active binding in connection_status or nvim-connections://, then pass it with this call.";
+
+fn schema_requires_connection_id(schema: &serde_json::Map<String, serde_json::Value>) -> bool {
+    schema
+        .get("required")
+        .and_then(|required| required.as_array())
+        .is_some_and(|required| {
+            required
+                .iter()
+                .any(|field| field.as_str() == Some("connection_id"))
+        })
+}
+
+fn prepend_connection_guidance(tool: &mut Tool) {
+    let description = tool.description.take();
+    let text = match description {
+        Some(description) if description.as_ref().starts_with(CONNECTION_ID_GUIDANCE) => {
+            description.as_ref().to_string()
+        }
+        Some(description) if !description.trim().is_empty() => {
+            format!("{CONNECTION_ID_GUIDANCE} {}", description.as_ref())
+        }
+        _ => CONNECTION_ID_GUIDANCE.to_string(),
+    };
+    tool.description = Some(text.into());
+}
+
+fn missing_connection_id_error(label: &str, tool_name: &str) -> McpError {
+    McpError::invalid_params(
+        format!(
+            "{label} '{tool_name}' requires the connection_id parameter. {MISSING_CONNECTION_ID_HINT}"
+        ),
+        Some(serde_json::json!({
+            "error_type": "missing_parameter",
+            "parameter": "connection_id",
+            "suggested_action": "obtain_verified_connection_id",
+            "guidance": MISSING_CONNECTION_ID_HINT,
+        })),
+    )
+}
+
 /// Attach `structuredContent` parsed from the first JSON text content block so
 /// old text-only clients and new structured clients see the same object. Other
 /// content blocks (for example images in `read_image`) keep their order.
@@ -127,6 +172,10 @@ pub struct HybridToolRouter {
     /// Static tools description overwrite (if any)
     static_tool_descriptions: HashMap<&'static str, &'static str>,
 
+    /// Static tool names whose top-level schema requires `connection_id`,
+    /// extracted once when the router is constructed.
+    static_requires_connection_id: HashSet<String>,
+
     /// Dynamic tools by tool name, then by connection ID (tool_name -> connection_id -> tool)
     dynamic_tools: DynamicToolsStorage,
 
@@ -140,12 +189,37 @@ impl HybridToolRouter {
         static_router: ToolRouter<NeovimMcpServer>,
         static_tool_descriptions: HashMap<&'static str, &'static str>,
     ) -> Self {
+        let static_requires_connection_id = static_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| schema_requires_connection_id(tool.input_schema.as_ref()))
+            .map(|tool| tool.name.to_string())
+            .collect();
         Self {
             static_router,
             static_tool_descriptions,
+            static_requires_connection_id,
             dynamic_tools: Arc::new(DashMap::new()),
             connection_tools: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Static tools with description overrides and connection guidance applied.
+    pub fn list_static_tools(&self) -> Vec<Tool> {
+        self.static_router
+            .list_all()
+            .into_iter()
+            .map(|mut tool| {
+                let name = tool.name.as_ref().to_owned();
+                if let Some(desc) = self.static_tool_descriptions.get(name.as_str()) {
+                    tool.description = Some(desc.to_owned().trim().into());
+                }
+                if self.static_requires_connection_id.contains(&name) {
+                    prepend_connection_guidance(&mut tool);
+                }
+                tool
+            })
+            .collect()
     }
 
     /// Register a connection-specific tool with clean name (recommended approach)
@@ -227,15 +301,9 @@ impl HybridToolRouter {
     pub fn list_all_tools(&self) -> Vec<Tool> {
         let mut tools = Vec::new();
 
-        // 1. Get static tools from macro-generated router
-        // Overwrite description for static tools if it has more comprehensive description
-        tools.extend(self.static_router.list_all().into_iter().map(|mut tool| {
-            let name = tool.name.as_ref(); // ref Cow into &str
-            if let Some(desc) = self.static_tool_descriptions.get(name) {
-                tool.description = Some(desc.to_owned().trim().into());
-            }
-            tool
-        }));
+        // 1. Get static tools from macro-generated router with description
+        // overrides and connection guidance applied.
+        tools.extend(self.list_static_tools());
 
         // 2. Add dynamic tools with proper metadata
         // For each tool name, we want to show one entry (representing all connections that have this tool)
@@ -280,7 +348,7 @@ impl HybridToolRouter {
         let mut tools = Vec::new();
 
         // Add static tools (always available)
-        tools.extend(self.static_router.list_all());
+        tools.extend(self.list_static_tools());
 
         // Add connection-specific dynamic tools
         if let Some(tool_names) = self.connection_tools.get(connection_id) {
@@ -324,6 +392,12 @@ impl HybridToolRouter {
 
         // 2. Fallback to static tools
         debug!(context_id = %context_id, "Falling back to static tool: {}", tool_name);
+
+        if self.static_requires_connection_id.contains(tool_name)
+            && arguments.get("connection_id").is_none()
+        {
+            return Err(missing_connection_id_error("Tool", tool_name));
+        }
 
         // Create ToolCallContext and delegate to static router
         let request_param = CallToolRequestParams {
@@ -370,12 +444,7 @@ impl HybridToolRouter {
         let connection_id = arguments
             .get("connection_id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                McpError::invalid_params(
-                    format!("Dynamic tool '{tool_name}' requires connection_id parameter"),
-                    None,
-                )
-            })?
+            .ok_or_else(|| missing_connection_id_error("Dynamic tool", tool_name))?
             .to_string();
 
         let pinned = server.get_connection_pinned(&connection_id)?;
@@ -435,7 +504,7 @@ impl HybridToolRouter {
         let mut tools_info = Vec::new();
 
         // Add static tools (always available)
-        for tool in self.static_router.list_all() {
+        for tool in self.list_static_tools() {
             tools_info.push((
                 tool.name.to_string(),
                 tool.description.unwrap_or_default().to_string(),

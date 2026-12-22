@@ -1417,6 +1417,22 @@ struct Pending {
 }
 
 impl Pending {
+    /// Give a process that just closed the RPC channel a short bounded grace
+    /// to be reaped so startup failures report the exit status instead of a
+    /// generic connection error. Successful launches never wait here.
+    async fn wait_for_exit(&mut self, grace: Duration) -> Option<String> {
+        let deadline = Instant::now() + grace;
+        loop {
+            if let Some(status) = self.try_wait_exit() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn try_wait_exit(&mut self) -> Option<String> {
         if let Some(child) = self.child.as_mut()
             && let Ok(Some(status)) = child.try_wait()
@@ -2200,6 +2216,16 @@ async fn launch(
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             let tail = read_tail(&log_path, 40);
+            if let Some(status) = pending.wait_for_exit(Duration::from_millis(200)).await {
+                return Err((
+                    "handshake",
+                    describe_startup_failure(
+                        &format!("Neovim exited with {status} before completing startup"),
+                        &tail,
+                        &plan,
+                    ),
+                ));
+            }
             return Err((
                 "handshake",
                 describe_startup_failure(&format!("RPC connect failed: {e}"), &tail, &plan),
@@ -2277,9 +2303,9 @@ async fn launch(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok(Err(e)) => {
-                if let Some(status) = pending.try_wait_exit() {
+                let _ = client.disconnect().await;
+                if let Some(status) = pending.wait_for_exit(Duration::from_millis(200)).await {
                     let tail = read_tail(&log_path, 40);
-                    let _ = client.disconnect().await;
                     return Err((
                         "handshake",
                         describe_startup_failure(
@@ -2289,7 +2315,6 @@ async fn launch(
                         ),
                     ));
                 }
-                let _ = client.disconnect().await;
                 let tail = read_tail(&log_path, 40);
                 return Err((
                     "handshake",

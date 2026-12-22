@@ -172,6 +172,79 @@ it; do not substitute tools that do not exist.
    live/ambiguous/corrupt/legacy candidates are reported for manual
    inspection and processes are never killed by recovery.
 
+## Source, loaded module and residual side effects
+
+Keep these three states separate when a plugin change appears not to take
+effect:
+
+- **Source visible:** the file contains the new code. In a `link` sandbox the
+  original directory is on `runtimepath`, so edits are visible immediately;
+  in `copy` mode only a newly created experiment sees edits to the original
+  source. A visible file does not prove the running instance loaded it.
+- **Module loaded:** `require` caches its return value in `package.loaded`.
+  After source changes, `require` keeps returning the old table and old
+  closures until those modules are cleared by reload or the instance is
+  recreated. `require` does not reread the file by itself.
+- **Residual side effects:** old autocommands, mappings, user commands,
+  timers, `vim.schedule` callbacks, buffers, windows, extmarks and
+  `vim.g.loaded_*` guards can survive a reload and keep old closures alive.
+  Clearing modules does not remove them.
+
+Use a sandbox `reload` when the experiment's plugin directory already has the
+new files, the affected modules are known (or covered by `module_prefixes`),
+and no unknown residual listener or global guard must be removed. Reload
+clears matching `package.loaded` keys and re-runs `plugin/` and
+`after/plugin/` scripts; check `reloaded`, `skipped`, `errors`,
+`scripts_executed` and `warnings`. A script executing does not prove setup
+ran or took effect because global guards may skip it.
+
+Start a fresh experiment (clean restart) instead when:
+
+- a prior module load failed (`lua_module_load_failed` /
+  `loop or previous error loading module`), a dependency was missing and was
+  just added, or initialization must run from clean globals including
+  `vim.g.loaded_*` guards;
+- `copy` mode source changed, reload reported `errors`, or leftover timers,
+  autocommands or old closures make the instance state uncertain;
+- a cold-start result is required. A fix that passes only after reload is
+  not proven.
+
+Never restart or bulk-clear modules in the user's working instance during
+exploration; only the dedicated sandbox may be recreated, and restarting a
+working instance requires explicit authorization.
+
+## Observe an expected change within a deadline
+
+Use a fresh per-round marker generated for that single edit instead of
+re-reading an old value. Trigger one edit or call, then inspect read-only
+state in later calls until this round's marker matches or an overall deadline
+expires. Report the marker written for this round, the observed callback or
+state, and the last observed value; count success only when this round's
+marker was observed. On timeout report the failure with the last observed
+value instead of treating an old marker as success, then clean up listeners,
+temporary buffers and windows.
+
+`vim.schedule` runs its callback on the main loop after the current call
+returns: an immediate later read may already see the result, or one more
+cross-call read may be needed. First-read success is allowed; never assume
+the first read is final or replace the bounded wait with a fixed sleep.
+
+An `on_lines` listener runs when buffer text changes. Attach it to a
+temporary buffer, trigger one edit, and read the recorded marker from a
+separate call; keep the listener scoped to that buffer and detach and delete
+the buffer during cleanup. When the callback is disabled or never fires, the
+bounded wait must fail and report the last observed value (possibly an older
+round's marker).
+
+`TextChanged` may fire at a different point than `on_lines` or a scheduled
+callback in some flows. Whether that timing difference is a real ordering
+guarantee or a race remains unresolved: record the observed event sequence
+and values, and do not claim a reproduction or fix from timing alone.
+
+For monitored Lua calls, read the original result with `execution_status`
+using `execution_id` instead of resubmitting the code; for screen changes,
+use `screen_wait` with a bounded `timeout_ms`.
+
 ## Exploratory verification
 
 When no specific defect is known, follow `references/exploration.md`:

@@ -5,6 +5,14 @@ This reference is shipped with the shared base files as
 current task before acting; the general rules stay in
 `references/connection-safety.md`.
 
+## Connection identifiers
+
+Tools requiring `connection_id` describe its source: `connect` after
+`list_instances`/`resolve_instance`/`inspect_instance`, or an active binding
+in `connection_status` / `nvim-connections://`. Omitting it returns
+`missing_parameter` (`parameter`, `guidance`) before Lua runs; selection and
+permission checks still apply.
+
 ## Remote hosts over SSH
 
 When the server is launched over SSH, every path, socket, project root and

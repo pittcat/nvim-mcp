@@ -354,8 +354,7 @@ impl ServerHandler for NeovimMcpServer {
                 // Overview of all tools and their connection mappings
                 let static_tools: Vec<_> = self
                     .hybrid_router
-                    .static_router()
-                    .list_all()
+                    .list_static_tools()
                     .into_iter()
                     .map(|tool| {
                         json!({

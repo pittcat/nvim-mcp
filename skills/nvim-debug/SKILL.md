@@ -5,9 +5,7 @@ description: Diagnose keys, options, commands, autocommands, runtime loading, pl
 
 # General Neovim diagnostics
 
-This skill maps a symptom to a read-only probe, keeps the evidence and reports
-what could not be checked. It does not restart Neovim and does not change
-configuration.
+This skill maps a symptom to a read-only probe, keeps the evidence and reports what could not be checked. It does not restart Neovim and does not change configuration.
 
 Read `references/connection-safety.md` first, then
 `references/symptoms.md` for the symptom-to-probe table. Before acting in an
@@ -52,9 +50,11 @@ asynchronous plugin completion → `references/authorized-repair.md` and
 | Message or startup error | `debug_get_messages` |
 | Compare two states | `debug_snapshot` |
 
-Prefer `diagnose` for the six topics (stable IDs, status, bounded summary,
-`expand`/`page`, `since_revision` diffs); fall back to old probes when absent.
-Re-read fully on `revision_invalidated`/`context_changed`, stop on denial.
+Prefer `diagnose` for the six topics (stable IDs, status, bounded summary, `expand`/`page`, `since_revision` diffs); fall back to old probes when absent. Re-read fully on `revision_invalidated`/`context_changed`, stop on denial.
+
+## Lua module load failures
+
+`exec_lua` errors reporting `loop or previous error loading module` keep the original error and add `hint` (`type` `lua_module_load_failed`, optional reliable `module`, and advice to find the first failing load, check dependencies and circular `require`); monitored terminal `error` from `execution_status` matches. Do not loop `require`.
 
 ## Plugin command failures and effective state
 
@@ -98,8 +98,7 @@ The named reference holds the full contract. Key requirements:
 
 ## Escalation
 
-- Language server attachment, jump, diagnostics or formatter faults: switch to
-  `nvim-lsp-debug`.
+- Language server attachment, jump, diagnostics or formatter faults: switch to `nvim-lsp-debug`.
 - Reproducing a failure in isolation or comparing plugin sets: switch to
   `nvim-plugin-dev`.
 - Startup time or callback cost: switch to `nvim-performance`.
@@ -108,10 +107,7 @@ The named reference holds the full contract. Key requirements:
 
 ## Output and limits
 
-- The effective value, definition location and source instance, with the probe
-  `basis`, truncation, pagination, `warnings`, remaining hypothesis and exact
-  next check. For plugin/config claims, separate persistent config, current
-  effective value, restart-only confirmation and original function result.
+- The effective value, definition location and source instance, with the probe `basis`, truncation, pagination, `warnings`, remaining hypothesis and exact next check. For plugin/config claims, separate persistent config, current effective value, restart-only confirmation and original function result.
 - A static probe cannot prove a callback ran; use `debug_trace` or
   `debug_session`. P0 capture does not name the callback. Plugin state uses the
   loaded manager's table; an unsupported manager yields directory evidence with

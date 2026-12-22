@@ -571,6 +571,42 @@ fn editor_evidence_changed(previous: Option<&Value>, next: &Value) -> bool {
     previous_kind != next_kind
 }
 
+/// Stable hint type for Lua's previous-module-load failure.
+pub const LUA_MODULE_LOAD_FAILED: &str = "lua_module_load_failed";
+const LUA_MODULE_LOAD_FEATURE: &str = "loop or previous error loading module";
+const LUA_MODULE_LOAD_ADVICE: &str = "Lua reported a previous module load failure, so the original exception was replaced. Find the first failing load (its original error), check dependency initialization order, and look for circular require() calls before loading the module again.";
+const MAX_HINT_MODULE_CHARS: usize = 256;
+
+/// Recognize Lua's `loop or previous error loading module` signature and
+/// return the structured hint. The module name is included only when it can
+/// be extracted reliably from the quoted name after the signature.
+pub fn lua_module_load_hint(message: &str) -> Option<Value> {
+    let feature_at = message.find(LUA_MODULE_LOAD_FEATURE)?;
+    let mut hint = json!({
+        "type": LUA_MODULE_LOAD_FAILED,
+        "advice": LUA_MODULE_LOAD_ADVICE,
+    });
+    if let Some(module) =
+        extract_module_name(&message[feature_at + LUA_MODULE_LOAD_FEATURE.len()..])
+    {
+        hint["module"] = json!(module);
+    }
+    Some(hint)
+}
+
+fn extract_module_name(rest: &str) -> Option<String> {
+    let rest = rest.trim_start().strip_prefix('\'')?;
+    let end = rest.find('\'')?;
+    let module = &rest[..end];
+    if module.is_empty()
+        || module.chars().count() > MAX_HINT_MODULE_CHARS
+        || module.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(module.to_string())
+}
+
 /// Error returned when a new monitored call cannot be admitted.
 #[derive(Debug, Clone)]
 pub struct ReserveError {
@@ -961,13 +997,15 @@ async fn run_execution(task: ExecutionTask) {
             }
         }
         Err(NeovimError::Api(message)) => {
+            let bounded = bounded_message(&message, 64 * 1024);
+            let hint = lua_module_load_hint(&message);
             registry.complete(&record, |inner| {
-                set_terminal(
-                    inner,
-                    ExecutionStatus::LuaError,
-                    "lua_error",
-                    &bounded_message(&message, 64 * 1024),
-                );
+                set_terminal(inner, ExecutionStatus::LuaError, "lua_error", &bounded);
+                if let Some(hint) = hint
+                    && let Some(error) = inner.error.as_mut().and_then(Value::as_object_mut)
+                {
+                    error.insert("hint".to_string(), hint);
+                }
             });
         }
         Err(NeovimError::Timeout(message)) => {
@@ -1943,6 +1981,65 @@ mod tests {
             pending.snapshot().action["reason"],
             "initial request was cancelled before it received the identifier"
         );
+    }
+
+    #[test]
+    fn test_lua_module_load_hint_samples_and_truncation() {
+        let hint = lua_module_load_hint(
+            "Lua execution failed: Error processing request: 0 - 'Lua: loop or previous error loading module 'demo.mod''",
+        )
+        .expect("matching signature");
+        assert_eq!(hint["type"], LUA_MODULE_LOAD_FAILED);
+        assert_eq!(hint["module"], "demo.mod");
+        let advice = hint["advice"].as_str().expect("advice");
+        assert!(advice.contains("first failing"), "{advice}");
+        assert!(advice.contains("dependency initialization"), "{advice}");
+        assert!(advice.contains("circular require"), "{advice}");
+
+        // Uncertain or oversized module names are omitted, never guessed.
+        for message in [
+            "loop or previous error loading module 'unterminated",
+            "loop or previous error loading module ''",
+            "loop or previous error loading module 'bad\nname'",
+            &format!(
+                "loop or previous error loading module '{}'",
+                "a".repeat(MAX_HINT_MODULE_CHARS + 1)
+            ),
+        ] {
+            let hint = lua_module_load_hint(message).expect("signature with uncertain module");
+            assert_eq!(hint["type"], LUA_MODULE_LOAD_FAILED);
+            assert!(hint.get("module").is_none(), "{message}: {hint}");
+        }
+
+        let multibyte = format!(
+            "{} loop or previous error loading module '中文模块'",
+            "é".repeat(4096)
+        );
+        let hint = lua_module_load_hint(&multibyte).expect("multibyte message");
+        assert_eq!(hint["module"], "中文模块");
+
+        let huge = format!(
+            "{} loop or previous error loading module 'x'",
+            "中文".repeat(40_000)
+        );
+        let bounded = bounded_message(&huge, 64 * 1024);
+        assert!(bounded.ends_with("…[truncated]"), "{bounded:.40}");
+        assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+        let _ = lua_module_load_hint(&bounded);
+
+        for message in [
+            "Lua execution failed: syntax error near '='",
+            "module 'missing' not found:",
+            "Timeout: no answer within 50 ms",
+            "Conversion error: Invalid UTF-8 string",
+            "loop or previous error",
+            "",
+        ] {
+            assert!(
+                lua_module_load_hint(message).is_none(),
+                "{message} must not trigger the hint"
+            );
+        }
     }
 
     #[test]

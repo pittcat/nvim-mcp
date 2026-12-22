@@ -23,7 +23,11 @@ For authorized repair handoff and asynchronous plugin completion read
 2. **List candidates.**
    - Read `nvim-instances://` or call `list_instances` for the verified
      process set. It works without a plugin and without an existing
-     connection.
+     connection. A known custom socket path (for example the user's
+     `--listen` address) may not be auto-discovered: pass it in `targets`, or
+     call `resolve_instance` with `target` directly. Omitting `targets` or
+     passing `[]` keeps default discovery, and `all` only controls the
+     project filter.
    - Read `nvim-connections://` or call `connection_status` for this
      session's bindings.
    - Call `resolve_instance` with the pid, target, project or file the user
@@ -195,11 +199,13 @@ report.
 
 Modern Neovim exposes a native runtime socket even when the plugin is absent.
 `list_instances` and `resolve_instance` probe those runtime directories and
-`$NVIM`; an explicit `--listen` address can also be passed to `connect` or
-`connect_tcp`. A native address carries no project name, so confirm the
-working directory and project root before claiming the instance belongs to the
-user's project. Debug sandboxes (`NVIM_MCP_DISABLE`) are excluded from
-discovery and must never be offered as the user's instance.
+`$NVIM`; a known custom `--listen` address may not be auto-discovered, so add
+it with `list_instances` `targets` or resolve it directly with
+`resolve_instance` `target`, and pass it to `connect` or `connect_tcp`. A
+native address carries no project name, so confirm the working directory and
+project root before claiming the instance belongs to the user's project.
+Debug sandboxes (`NVIM_MCP_DISABLE`) are excluded from discovery and must
+never be offered as the user's instance.
 
 When the MCP server cannot be reached at all, use the standalone CLI:
 `nvim-mcp instances list` (add `--all` for every project), `inspect`, `status`,
@@ -210,13 +216,18 @@ registers a connection.
 
 A successful registration only proves that the MCP client can start the
 server. An empty instance list means no live Neovim process was verified; it
-does not mean the project is connected.
+does not mean the project is connected. Read `warnings` and `complete`:
+no candidates found, candidates that could not be verified (unreachable,
+another project or excluded sandbox), and probing that did not finish are
+different states.
 
 1. Check that Neovim is running in the project.
 2. Call `list_instances` again. If the plugin is not installed, look for the
    native runtime socket and `$NVIM` before concluding that nothing exists.
-3. If no target is found, ask the user to start Neovim with `--listen` and use
-   that address.
+3. If the user already started an instance with a custom `--listen` path, add
+   it with `list_instances` `targets` or call `resolve_instance` with
+   `target`. If no target is found at all, ask the user to start Neovim with
+   `--listen` and use that address.
 4. Connect and repeat the identity verification in step 3 of the workflow.
 
 ## Stale or replaced connection

@@ -367,7 +367,7 @@ pub fn candidate_targets(options: &DiscoveryOptions) -> (Vec<Candidate>, Vec<Str
 
     if candidates.is_empty() {
         warnings.push(
-            "No Neovim candidate addresses were found; start one with --listen or pass an explicit address"
+            "No Neovim candidate addresses were found; start an instance with --listen or supply an explicit address (for example an explicit target or targets argument)"
                 .to_string(),
         );
     }
@@ -537,6 +537,7 @@ pub async fn discover_instances(options: &DiscoveryOptions) -> DiscoveryReport {
             complete: true,
         };
     }
+    let candidate_count = candidates.len();
 
     let target_project = if options.all_projects {
         None
@@ -605,6 +606,10 @@ pub async fn discover_instances(options: &DiscoveryOptions) -> DiscoveryReport {
             "Discovery did not finish within its budget; the reported instances are still valid but the list may be incomplete"
                 .to_string(),
         );
+    } else if instances.is_empty() {
+        warnings.push(format!(
+            "{candidate_count} candidate address(es) were probed but none could be verified; candidates may be unreachable, belong to another project, or be debug sandbox instances"
+        ));
     }
 
     DiscoveryReport {
@@ -755,6 +760,14 @@ mod tests {
         assert!(
             stale.exists(),
             "discovery must never delete a stale socket file"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("none could be verified")),
+            "unverified candidates must be distinguished from no candidates: {:?}",
+            report.warnings
         );
     }
 

@@ -20,7 +20,7 @@ use super::core::{ExpectedIdentity, NeovimMcpServer, connect_target, find_get_al
 use super::execution::{
     ExecutionStatus, ExecutionTask, INITIAL_RETURN_BUDGET, InitialRequestGuard, InteractionMode,
     MAX_TIMEOUT_MS, PROBE_BUDGET, ResultFormat, execution_unavailable, format_result,
-    spawn_execution, wait_for_execution,
+    lua_module_load_hint, spawn_execution, wait_for_execution,
 };
 use super::lua_tools;
 use crate::{
@@ -102,6 +102,10 @@ pub struct ListInstancesRequest {
     /// Include instances from every project. Defaults to the current project.
     #[serde(default)]
     pub all: bool,
+    /// Explicit socket paths or TCP addresses added to the default discovery
+    /// candidates. Omit or pass an empty array to keep default discovery.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
 }
 
 /// Criteria used to resolve exactly one instance
@@ -305,6 +309,24 @@ fn context_changed_error(error: crate::neovim::NeovimError) -> McpError {
     error.into()
 }
 
+/// Preserve the original MCP error and append a module-load hint when a Lua
+/// execution API error reports a previous module load failure.
+fn exec_lua_error(error: crate::neovim::NeovimError) -> McpError {
+    let hint = match &error {
+        crate::neovim::NeovimError::Api(message) => lua_module_load_hint(message),
+        _ => None,
+    };
+    let mut mcp: McpError = error.into();
+    if let Some(hint) = hint {
+        let mut data = mcp.data.take().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(object) = data.as_object_mut() {
+            object.insert("hint".to_string(), hint);
+        }
+        mcp.data = Some(data);
+    }
+    mcp
+}
+
 fn summarize_document(document: &DocumentIdentifier) -> String {
     match document {
         DocumentIdentifier::BufferId(buffer_id) => format!("buffer_id={buffer_id}"),
@@ -373,9 +395,21 @@ impl NeovimMcpServer {
     #[instrument(skip_all)]
     pub async fn list_instances(
         &self,
-        Parameters(ListInstancesRequest { all }): Parameters<ListInstancesRequest>,
+        Parameters(ListInstancesRequest { all, targets }): Parameters<ListInstancesRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let list = selection::list_instances(all).await;
+        let targets = targets.unwrap_or_default();
+        for target in &targets {
+            if target.trim().is_empty() {
+                return Err(McpError::invalid_params(
+                    "targets entries must be non-empty socket paths or TCP addresses",
+                    Some(serde_json::json!({
+                        "error_type": "invalid_params",
+                        "field": "targets"
+                    })),
+                ));
+            }
+        }
+        let list = selection::list_instances_with_targets(all, &targets).await;
         Ok(CallToolResult::success(vec![Content::json(list)?]))
     }
 
@@ -931,12 +965,11 @@ impl NeovimMcpServer {
         }
         let client = self.get_connection_pinned(&connection_id)?.client;
         let result = match timeout_ms {
-            Some(ms) => {
-                client
-                    .execute_lua_bounded(&code, Vec::new(), std::time::Duration::from_millis(ms))
-                    .await?
-            }
-            None => client.execute_lua(&code).await?,
+            Some(ms) => client
+                .execute_lua_bounded(&code, Vec::new(), std::time::Duration::from_millis(ms))
+                .await
+                .map_err(exec_lua_error)?,
+            None => client.execute_lua(&code).await.map_err(exec_lua_error)?,
         };
         crate::server::debug::recording::drain_for_exec_lua(self, &connection_id, &client).await;
         tracing::debug!(context_id = %context_id, "Lua executed successfully");
@@ -1874,6 +1907,9 @@ mod tests {
             "references/live-debug.md",
             "references/lua-runtime-debug.md",
             "references/interaction-state.md",
+            "vim.schedule",
+            "on_lines",
+            "lua_module_load_failed",
             "waiting_for_input",
             "result_unknown",
             "execution_unavailable",
