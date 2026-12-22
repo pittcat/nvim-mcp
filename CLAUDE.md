@@ -16,6 +16,20 @@ resources.
 - **Never create a new branch without explicit user permission.** Stay on the
   current branch and do the work there unless the user asks for a new branch.
 
+## Post-Update Build, Install and Skill Sync
+
+After completing any feature update, always rebuild and reinstall the binary,
+and overwrite the previously installed skills with the updated bundled copies:
+
+```bash
+cargo install --path . --force --locked
+nvim-mcp skills install --dir "$HOME/.agents/skills" --force
+```
+
+Reinstall skills to every directory the user has them installed in (for example
+`~/.agents/skills` or `~/.claude/skills`) using `--force` so existing files are
+replaced with the new versions.
+
 ## Skill compatibility
 
 - **Planning** — Assess every change against the bundled Skills in `skills/`.

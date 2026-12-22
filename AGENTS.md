@@ -16,6 +16,20 @@ Use `nix develop .` for the pinned toolchain and test dependencies.
 ## Coding Style & Naming Conventions
 Follow Rust 2024 idioms and keep `cargo fmt`/`rustfmt` output authoritative. The repo enforces `clippy --all-targets --all-features -D warnings`, so treat warnings as failures. Use `snake_case` for functions, modules, and test names; `CamelCase` for types; and keep tool parameter structs descriptive, for example `ReadDocumentRequest`. Lua files are formatted with StyLua using 4-space indentation and a 120-column width.
 
+## Post-Update Build, Install and Skill Sync
+
+After completing any feature update, always rebuild and reinstall the binary,
+and overwrite the previously installed skills with the updated bundled copies:
+
+```bash
+cargo install --path . --force --locked
+nvim-mcp skills install --dir "$HOME/.agents/skills" --force
+```
+
+Reinstall skills to every directory the user has them installed in (for example
+`~/.agents/skills` or `~/.claude/skills`) using `--force` so existing files are
+replaced with the new versions.
+
 ## Skill compatibility
 
 - **Planning** — Assess every change against the bundled Skills in `skills/`.
