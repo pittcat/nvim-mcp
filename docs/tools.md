@@ -1221,6 +1221,11 @@ index values; unknown colors keep a reason instead of inventing a value.
     change returns `continuation_invalidated` with `reread_required: true`
   - Side effects: none
 
+- **`theme_inspect_region`**: Count colors across a buffer range
+  - Parameters: `connection_id`, `window_id`, `start` ({`row`, `col`} zero-based line and UTF-8 byte column, left-closed), `end` ({`row`, `col`} UTF-8 byte column, right-open), optional `cursor`, optional `limit` (default and maximum 512 codepoints per page)
+  - Returns a page of at most 512 codepoints counted individually (newlines excluded), with separate foreground and background color totals plus unknown counts and reasons, so known plus unknown equals the sampled codepoint count for each attribute. Adjacent codepoints on the same row with the same resolved attributes and sources merge into continuous ranges. Counts are explicitly labelled as page scope with `complete: false` when a continuation follows; `next_position` and `next_cursor` describe where to continue. Paging checks each page in one probe, and the continuation is rejected with `continuation_invalidated` when the buffer text, window buffer, query parameters or connection generation change. Byte columns inside a multibyte character, reversed ranges and invalid or closed windows are refused, and an empty range returns zero counts
+  - Side effects: none
+
 ### Theme tools and tool groups
 
 Theme tools are read-only and require a subscribed connection. They follow

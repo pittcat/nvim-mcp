@@ -463,7 +463,8 @@ local function captures_at(parser, buf, row, col, out_warnings)
     return captures
 end
 
-local function collect_layers(buf, win, row, col)
+local function collect_layers(buf, win, row, col, out_warnings)
+    out_warnings = out_warnings or warnings
     local layers = {}
     local windows = {}
     local win_map = {}
@@ -507,7 +508,7 @@ local function collect_layers(buf, win, row, col)
             end
         end
     else
-        table.insert(warnings, "syntax groups could not be read: " .. tostring(stack))
+        table.insert(out_warnings, "syntax groups could not be read: " .. tostring(stack))
     end
 
     local map_ok, active = pcall(function()
@@ -519,7 +520,7 @@ local function collect_layers(buf, win, row, col)
     end
     local captures = {}
     if parser then
-        captures = captures_at(parser, buf, row, col, warnings)
+        captures = captures_at(parser, buf, row, col, out_warnings)
     else
         table.insert(layers, {
             kind = "treesitter",
@@ -528,7 +529,7 @@ local function collect_layers(buf, win, row, col)
             source = "unknown",
             basis = "no treesitter parser is attached to the buffer; the probe never creates one",
         })
-        table.insert(warnings, "no treesitter parser is attached to the buffer; treesitter layers are unknown")
+        table.insert(out_warnings, "no treesitter parser is attached to the buffer; treesitter layers are unknown")
     end
     if #captures > 0 then
         local hl_map = nil
@@ -590,31 +591,51 @@ local function collect_layers(buf, win, row, col)
             if marks_ok then
                 for _, mark in ipairs(marks) do
                     local details = mark[4] or {}
-                    total_marks = total_marks + 1
-                    local group = details.hl_group
-                    local effective = type(group) == "string" and (win_map[group] or group) or nil
-                    table.insert(layers, {
-                        kind = "extmark",
-                        id = mark[1],
-                        namespace = name,
-                        start = { row = mark[2], col = mark[3] },
-                        ["end"] = { row = details.end_row, col = details.end_col },
-                        hl_group = group or vim.NIL,
-                        effective_group = effective or vim.NIL,
-                        priority = type(details.priority) == "number" and details.priority
-                            or (group ~= nil and syntax_priority or vim.NIL),
-                        sign_text = details.sign_text or vim.NIL,
-                        sign_hl_group = details.sign_hl_group or vim.NIL,
-                        source = "observed",
-                        basis = "nvim_buf_get_extmarks with details",
-                        group_source = type(group) == "string" and "observed" or "unknown",
-                    })
+                    local applies = true
+                    if mark[2] == row and mark[3] > col then
+                        applies = false
+                    end
+                    if applies then
+                        local has_end = type(details.end_row) == "number"
+                            and type(details.end_col) == "number"
+                            and details.end_col >= 0
+                        if has_end then
+                            -- Extmark end positions are exclusive.
+                            if details.end_row < row or (details.end_row == row and details.end_col <= col) then
+                                applies = false
+                            end
+                        elseif mark[2] ~= row or mark[3] ~= col then
+                            -- Without an explicit end the mark applies at its start only.
+                            applies = false
+                        end
+                    end
+                    if applies then
+                        total_marks = total_marks + 1
+                        local group = details.hl_group
+                        local effective = type(group) == "string" and (win_map[group] or group) or nil
+                        table.insert(layers, {
+                            kind = "extmark",
+                            id = mark[1],
+                            namespace = name,
+                            start = { row = mark[2], col = mark[3] },
+                            ["end"] = { row = details.end_row, col = details.end_col },
+                            hl_group = group or vim.NIL,
+                            effective_group = effective or vim.NIL,
+                            priority = type(details.priority) == "number" and details.priority
+                                or (group ~= nil and syntax_priority or vim.NIL),
+                            sign_text = details.sign_text or vim.NIL,
+                            sign_hl_group = details.sign_hl_group or vim.NIL,
+                            source = "observed",
+                            basis = "nvim_buf_get_extmarks with details",
+                            group_source = type(group) == "string" and "observed" or "unknown",
+                        })
+                    end
                 end
             end
         end
     end
     if total_marks >= 100 then
-        table.insert(warnings, "extmark listing was limited to 100 marks")
+        table.insert(out_warnings, "extmark listing was limited to 100 marks")
     end
     return layers, windows, win_map
 end
@@ -711,7 +732,7 @@ local function resolve_attribute(layers, definitions, role)
                     })
                 else
                     local value = definition.display and definition.display[role]
-                    if value and is_color(value.color) then
+                    if value and is_color(value.color) and value.source == "observed" then
                         table.insert(candidates, {
                             layer = layer.kind,
                             index = index,
@@ -908,7 +929,7 @@ local function inspect_cursor()
         end
     end
 
-    local layers, windows, win_map = collect_layers(buf, win, row, col)
+    local layers, windows, win_map = collect_layers(buf, win, row, col, warnings)
     local names = collect_definition_names(layers, win_map)
     local definitions_list = {}
     local definitions = {}
@@ -1397,6 +1418,467 @@ local function get_palette()
     }
 end
 
+local function codepoint_boundaries(line)
+    local positions = {}
+    local index = 1
+    while index <= #line do
+        local byte = line:byte(index)
+        local length = 1
+        if byte >= 0xF0 then
+            length = 4
+        elseif byte >= 0xE0 then
+            length = 3
+        elseif byte >= 0xC0 then
+            length = 2
+        end
+        local stop = math.min(index + length - 1, #line)
+        table.insert(positions, {
+            start = index - 1,
+            finish = stop,
+            text = line:sub(index, stop),
+        })
+        index = stop + 1
+    end
+    return positions
+end
+
+local function validate_buffer_position(buf, pos, line_count)
+    if type(pos) ~= "table" then
+        return nil, "position must be an object with row and col"
+    end
+    local row = opt_id(pos.row)
+    local col = opt_id(pos.col)
+    if row == nil or col == nil or row < 0 or col < 0 then
+        return nil, "position row and col must be non-negative integers"
+    end
+    if row > line_count then
+        return nil, string.format("row %d is outside the buffer (0..%d)", row, line_count)
+    end
+    if row == line_count then
+        if col ~= 0 then
+            return nil, string.format("position (%d,%d): end-of-buffer position must use col 0", row, col)
+        end
+        return { row = row, col = col, line = "" }, nil
+    end
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    if col > #line then
+        return nil, string.format("col %d is outside line %d (0..%d bytes)", col, row, #line)
+    end
+    if col < #line then
+        local boundary = false
+        for _, cp in ipairs(codepoint_boundaries(line)) do
+            if cp.start == col then
+                boundary = true
+                break
+            end
+            if cp.start > col then
+                break
+            end
+        end
+        if not boundary then
+            return nil, string.format("byte column %d falls inside a character on row %d", col, row)
+        end
+    end
+    return { row = row, col = col, line = line }, nil
+end
+
+local function position_in_range(pos, start_pos, end_pos)
+    if pos.row < start_pos.row or pos.row > end_pos.row then
+        return false
+    end
+    if pos.row == start_pos.row and pos.col < start_pos.col then
+        return false
+    end
+    if pos.row == end_pos.row and pos.col > end_pos.col then
+        return false
+    end
+    return true
+end
+
+local function find_next_codepoint(buf, line_count, start_row, start_col, start_pos, end_pos)
+    local row = start_row
+    local col = start_col
+    while row <= end_pos.row and row < line_count do
+        local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+        local row_begin = col
+        if row > start_pos.row or row == start_pos.row then
+            if row == start_pos.row and row_begin < start_pos.col then
+                row_begin = start_pos.col
+            end
+        end
+        local row_end = #line + 1
+        if row == end_pos.row then
+            row_end = end_pos.col
+        end
+        if row_begin < row_end then
+            for _, cp in ipairs(codepoint_boundaries(line)) do
+                if cp.start >= row_begin and cp.start < row_end then
+                    return { row = row, col = cp.start }
+                end
+                if cp.start >= row_end then
+                    break
+                end
+            end
+        end
+        row = row + 1
+        col = 0
+    end
+    return nil
+end
+
+local function inspect_region()
+    local win = opt_id(params.window_id)
+    if win == nil then
+        return fail("invalid_params", "window_id is required")
+    end
+    if not vim.api.nvim_win_is_valid(win) then
+        return fail("invalid_window", string.format("window %d is not valid or was closed", win))
+    end
+    local buf = vim.api.nvim_win_get_buf(win)
+    if not vim.api.nvim_buf_is_valid(buf) then
+        return fail("invalid_buffer", "the window buffer is no longer valid")
+    end
+    local line_count = vim.api.nvim_buf_line_count(buf)
+    local changedtick = vim.api.nvim_buf_get_changedtick(buf)
+    local expected = opt(params.expected)
+    if expected then
+        local expected_buffer = opt_id(expected.buffer_id)
+        local expected_tick = opt_id(expected.changedtick)
+        if expected_buffer ~= nil and expected_buffer ~= buf then
+            return fail(
+                "continuation_invalidated",
+                string.format(
+                    "window %d now shows buffer %d instead of buffer %d; re-read from the first page",
+                    win,
+                    buf,
+                    expected_buffer
+                )
+            )
+        end
+        if expected_tick ~= nil and expected_tick ~= changedtick then
+            return fail(
+                "continuation_invalidated",
+                string.format(
+                    "buffer %d changedtick %d differs from the page baseline %d; re-read from the first page",
+                    buf,
+                    changedtick,
+                    expected_tick
+                )
+            )
+        end
+    end
+    local start_pos, start_err = validate_buffer_position(buf, opt(params.start), line_count)
+    if not start_pos then
+        return fail("invalid_position", "start: " .. tostring(start_err))
+    end
+    local end_pos, end_err = validate_buffer_position(buf, opt(params["end"]), line_count)
+    if not end_pos then
+        return fail("invalid_position", "end: " .. tostring(end_err))
+    end
+    if start_pos.row > end_pos.row
+        or (start_pos.row == end_pos.row and start_pos.col > end_pos.col)
+    then
+        return fail("invalid_range", "start position must not come after end position")
+    end
+    local resume = nil
+    local resume_raw = opt(params.resume)
+    if resume_raw ~= nil then
+        local resume_pos, resume_err = validate_buffer_position(buf, resume_raw, line_count)
+        if not resume_pos then
+            return fail("invalid_position", "resume: " .. tostring(resume_err))
+        end
+        if not position_in_range(resume_pos, start_pos, end_pos) then
+            return fail("invalid_position", "resume position is outside the requested range")
+        end
+        resume = resume_pos
+    end
+
+    local limit = opt_id(params.limit) or 512
+    limit = math.max(1, math.min(limit, 512))
+    local state = {
+        window_id = win,
+        buffer_id = buf,
+        changedtick = changedtick,
+        line_count = line_count,
+    }
+    local data_base = {
+        window_id = win,
+        buffer = {
+            id = buf,
+            name = vim.api.nvim_buf_get_name(buf),
+            changedtick = changedtick,
+            line_count = line_count,
+        },
+        state = state,
+        range = {
+            start = { row = start_pos.row, col = start_pos.col },
+            ["end"] = { row = end_pos.row, col = end_pos.col },
+            coordinate_system = "zero_based_row_and_utf8_byte_column",
+            left_closed = true,
+            right_open = true,
+        },
+        coordinate_system = "zero_based_row_and_utf8_byte_column",
+        source = "observed",
+    }
+
+    if start_pos.row == end_pos.row and start_pos.col == end_pos.col then
+        data_base.sample = {
+            ["from"] = { row = start_pos.row, col = start_pos.col },
+            to = { row = start_pos.row, col = start_pos.col },
+            code_points = 0,
+            max_code_points = limit,
+            scope = "page",
+            complete = true,
+        }
+        data_base.counts = {
+            code_points = 0,
+            scope = "page",
+            foreground = {
+                colors = {},
+                known_total = 0,
+                unknown = 0,
+                unknown_reasons = {},
+                total = 0,
+            },
+            background = {
+                colors = {},
+                known_total = 0,
+                unknown = 0,
+                unknown_reasons = {},
+                total = 0,
+            },
+        }
+        data_base.ranges = {}
+        data_base.next_position = vim.NIL
+        data_base.complete = true
+        data_base.basis = "page sampled codepoint by codepoint with per-line highlight evidence and cached definitions; counts cover this page only"
+        return { data = data_base, warnings = warnings }
+    end
+
+    local begin_pos = resume or start_pos
+    local from_position = { row = begin_pos.row, col = begin_pos.col }
+    local sampled = 0
+    local last_position = from_position
+    local next_position = nil
+    local stopped = false
+    local ranges = {}
+    local foreground_colors = {}
+    local background_colors = {}
+    local foreground_reasons = {}
+    local background_reasons = {}
+    local definition_cache = {}
+    local definitions_view = setmetatable({}, {
+        __index = function(_, key)
+            return definition_cache[key]
+        end,
+    })
+    local seen_warnings = {}
+    local function remember_warning(warning)
+        if not seen_warnings[warning] then
+            seen_warnings[warning] = true
+            table.insert(warnings, warning)
+        end
+    end
+
+    local function add_count(colors, reasons, result)
+        if is_color(result.color) and result.source ~= "unknown" then
+            local entry = colors[result.color]
+            if not entry then
+                entry = { color = result.color, count = 0, sources = {} }
+                colors[result.color] = entry
+            end
+            entry.count = entry.count + 1
+            entry.sources[result.source] = true
+        else
+            local reason = result.reason or result.basis or "unknown"
+            reasons[reason] = (reasons[reason] or 0) + 1
+        end
+    end
+
+    local function attr_json(result)
+        local out = {
+            color = is_color(result.color) and result.color or vim.NIL,
+            source = result.source,
+            basis = result.basis,
+        }
+        if result.source == "unknown" then
+            if result.reason then
+                out.reason = result.reason
+            end
+            if type(result.candidates) == "table" then
+                out.candidates = result.candidates
+            end
+        end
+        return out
+    end
+
+    local function color_key(result)
+        if is_color(result.color) and result.source ~= "unknown" then
+            return result.color .. "|" .. tostring(result.source)
+        end
+        return "unknown|" .. tostring(result.reason or result.basis)
+    end
+
+    local row = begin_pos.row
+    local col_begin = begin_pos.col
+    while row <= end_pos.row and row < line_count do
+        local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+        local row_limit = #line + 1
+        if row == end_pos.row then
+            row_limit = end_pos.col
+        end
+        if col_begin < row_limit then
+            for _, cp in ipairs(codepoint_boundaries(line)) do
+                if cp.start >= col_begin and cp.start < row_limit then
+                    if sampled >= limit then
+                        next_position = { row = row, col = cp.start }
+                        stopped = true
+                        break
+                    end
+                    local local_warnings = {}
+                    local layers, _, win_map = collect_layers(buf, win, row, cp.start, local_warnings)
+                    for _, warning in ipairs(local_warnings) do
+                        remember_warning(warning)
+                    end
+                    for _, name in ipairs(collect_definition_names(layers, win_map)) do
+                        if definition_cache[name] == nil then
+                            definition_cache[name] = detailed_definition(name)
+                        end
+                    end
+                    local foreground = resolve_attribute(layers, definitions_view, "foreground")
+                    local background = resolve_attribute(layers, definitions_view, "background")
+                    add_count(foreground_colors, foreground_reasons, foreground)
+                    add_count(background_colors, background_reasons, background)
+                    local key = color_key(foreground) .. ";" .. color_key(background)
+                    local last_range = ranges[#ranges]
+                    if
+                        last_range
+                        and last_range.row == row
+                        and last_range.end_col == cp.start
+                        and last_range._key == key
+                    then
+                        last_range.end_col = cp.finish
+                        last_range.text = last_range.text .. cp.text
+                        last_range.code_points = last_range.code_points + 1
+                    else
+                        local source = "inferred"
+                        if foreground.source == "unknown" or background.source == "unknown" then
+                            source = "unknown"
+                        elseif foreground.source == "observed" and background.source == "observed" then
+                            source = "observed"
+                        end
+                        table.insert(ranges, {
+                            row = row,
+                            start_col = cp.start,
+                            end_col = cp.finish,
+                            text = cp.text,
+                            code_points = 1,
+                            foreground = attr_json(foreground),
+                            background = attr_json(background),
+                            source = source,
+                            basis = "adjacent codepoints with the same resolved attributes and sources are merged",
+                            _key = key,
+                        })
+                    end
+                    sampled = sampled + 1
+                    last_position = { row = row, col = cp.finish }
+                elseif cp.start >= row_limit then
+                    break
+                end
+            end
+        end
+        if stopped then
+            break
+        end
+        row = row + 1
+        col_begin = 0
+    end
+
+    if not stopped then
+        local next_row = last_position.row
+        local next_col = last_position.col
+        if sampled == 0 then
+            next_row = from_position.row
+            next_col = from_position.col
+        end
+        local line = ""
+        if next_row < line_count then
+            line = vim.api.nvim_buf_get_lines(buf, next_row, next_row + 1, false)[1] or ""
+        end
+        if next_col >= #line then
+            next_row = next_row + 1
+            next_col = 0
+        end
+        next_position = find_next_codepoint(buf, line_count, next_row, next_col, start_pos, end_pos)
+    end
+
+    for _, range in ipairs(ranges) do
+        range._key = nil
+    end
+
+    local function finalize_colors(color_map, reason_map)
+        local colors = {}
+        for _, color in ipairs(sorted_keys(color_map)) do
+            local entry = color_map[color]
+            local sources = {}
+            for _, source in ipairs(sorted_keys(entry.sources)) do
+                table.insert(sources, source)
+            end
+            table.insert(colors, {
+                color = entry.color,
+                count = entry.count,
+                sources = sources,
+                source = #sources == 1 and sources[1] or "mixed",
+                basis = "counted from this page's sampled codepoints",
+            })
+        end
+        local unknown_reasons = {}
+        local unknown_total = 0
+        for _, reason in ipairs(sorted_keys(reason_map)) do
+            local count = reason_map[reason]
+            unknown_total = unknown_total + count
+            table.insert(unknown_reasons, {
+                reason = reason,
+                count = count,
+                source = "unknown",
+            })
+        end
+        local known_total = 0
+        for _, entry in ipairs(colors) do
+            known_total = known_total + entry.count
+        end
+        return {
+            colors = colors,
+            known_total = known_total,
+            unknown = unknown_total,
+            unknown_reasons = unknown_reasons,
+            total = known_total + unknown_total,
+        }
+    end
+
+    local complete = next_position == nil
+    data_base.sample = {
+        ["from"] = from_position,
+        to = last_position,
+        code_points = sampled,
+        max_code_points = limit,
+        scope = "page",
+        complete = complete,
+        full_result = false,
+    }
+    data_base.counts = {
+        code_points = sampled,
+        scope = "page",
+        foreground = finalize_colors(foreground_colors, foreground_reasons),
+        background = finalize_colors(background_colors, background_reasons),
+    }
+    data_base.ranges = ranges
+    data_base.next_position = next_position or vim.NIL
+    data_base.complete = complete
+    data_base.basis = "page sampled codepoint by codepoint with per-line highlight evidence and cached definitions; counts cover this page only, not the full selection"
+    return { data = data_base, warnings = warnings }
+end
+
 local op = opt(params.op) or "inspect_cursor"
 if op == "inspect_cursor" then
     return inspect_cursor()
@@ -1404,5 +1886,7 @@ elseif op == "get_highlight" then
     return get_highlight()
 elseif op == "get_palette" then
     return get_palette()
+elseif op == "inspect_region" then
+    return inspect_region()
 end
 return fail("invalid_params", "unknown op: " .. tostring(op))

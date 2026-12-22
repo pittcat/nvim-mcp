@@ -1462,6 +1462,21 @@ impl NeovimMcpServer {
         let result = super::theme::get_palette(self, &request).await?;
         super::debug::tool_result(result)
     }
+
+    #[tool(
+        name = "theme_inspect_region",
+        description = "Read-only: paginate a window buffer range in zero-based line and UTF-8 byte columns, sampling at most 512 codepoints per page and returning per-page foreground/background color counts, unknown reasons and merged adjacent attribute ranges",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: inspect region", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_inspect_region(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemeRegionRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::inspect_region(self, &request).await?;
+        super::debug::tool_result(result)
+    }
 }
 
 const EDITOR_WINDOW_CLUES_LUA: &str = r#"

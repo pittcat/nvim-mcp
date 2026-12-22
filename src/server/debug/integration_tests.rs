@@ -2989,3 +2989,407 @@ async fn theme_get_palette_pages_large_set_and_invalidates_old_continuation() ->
     assert!(total_entries > 60);
     Ok(())
 }
+
+// =============================================================================
+// Theme region inspection (U3)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_region_counts_codepoints_and_merges_ranges() -> TestResult {
+    let live = live("NONE").await;
+    let window_id = lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "中文ab", "", "e\u{0301}x" })
+        vim.api.nvim_set_hl(0, "RegionRed", { fg = 0xff0000, bg = 0x000000, bold = true })
+        vim.api.nvim_set_hl(0, "RegionConflictA", { fg = 0x00ff00 })
+        vim.api.nvim_set_hl(0, "RegionConflictB", { fg = 0x0000ff })
+        local ns = vim.api.nvim_create_namespace("theme_region_u3")
+        vim.api.nvim_buf_set_extmark(0, ns, 0, 0, {
+            end_row = 0,
+            end_col = 8,
+            hl_group = "RegionRed",
+            priority = 40,
+        })
+        local a = vim.api.nvim_create_namespace("theme_region_conflict_a")
+        local b = vim.api.nvim_create_namespace("theme_region_conflict_b")
+        vim.api.nvim_buf_set_extmark(0, a, 0, 0, {
+            end_row = 0,
+            end_col = 3,
+            hl_group = "RegionConflictA",
+            priority = 50,
+        })
+        vim.api.nvim_buf_set_extmark(0, b, 0, 0, {
+            end_row = 0,
+            end_col = 3,
+            hl_group = "RegionConflictB",
+            priority = 50,
+        })
+        return vim.api.nvim_get_current_win()
+        "#,
+    )
+    .await;
+    let window_id = window_id.as_u64().expect("window id");
+    let result = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 2, "col": 4 },
+        }),
+    )
+    .await?;
+    let data = &result["data"];
+    assert_eq!(data["sample"]["code_points"], json!(7));
+    assert_eq!(data["sample"]["scope"], json!("page"));
+    assert_eq!(data["complete"], json!(true));
+    assert_eq!(data["next_position"], Value::Null);
+
+    let counts = &data["counts"];
+    assert_eq!(counts["code_points"], json!(7));
+    for role in ["foreground", "background"] {
+        let role_counts = &counts[role];
+        let known = role_counts["known_total"].as_u64().unwrap();
+        let unknown = role_counts["unknown"].as_u64().unwrap();
+        let color_sum: u64 = role_counts["colors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            color_sum, known,
+            "known_total must equal color sum for {role}"
+        );
+        assert_eq!(known + unknown, 7, "counts plus unknown for {role}");
+        assert_eq!(role_counts["total"], json!(7));
+    }
+    let fg = &counts["foreground"];
+    assert_eq!(fg["unknown"], json!(1), "conflicting 中 is unknown: {fg}");
+    let reasons = fg["unknown_reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert!(
+        reasons[0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("equal priority"),
+        "{reasons:?}"
+    );
+    let red = find(fg["colors"].as_array().unwrap(), |entry| {
+        entry["color"] == json!("#FF0000")
+    });
+    assert_eq!(red["count"], json!(3), "文ab use red foreground: {red}");
+    let bg = &counts["background"];
+    assert_eq!(bg["unknown"], json!(0));
+    let black = find(bg["colors"].as_array().unwrap(), |entry| {
+        entry["color"] == json!("#000000")
+    });
+    assert_eq!(
+        black["count"],
+        json!(4),
+        "line 0 uses RegionRed background: {black}"
+    );
+
+    let ranges = data["ranges"].as_array().unwrap();
+    assert!(
+        ranges.iter().all(|range| range.get("_key").is_none()),
+        "internal merge keys must not leak"
+    );
+    let merged = find(ranges, |range| range["text"] == json!("文ab"));
+    assert_eq!(merged["row"], json!(0));
+    assert_eq!(merged["start_col"], json!(3));
+    assert_eq!(merged["end_col"], json!(8));
+    assert_eq!(merged["code_points"], json!(3));
+    assert_eq!(merged["foreground"]["color"], json!("#FF0000"));
+    assert_eq!(merged["background"]["color"], json!("#000000"));
+    let unknown_range = find(ranges, |range| range["text"] == json!("中"));
+    assert_eq!(unknown_range["foreground"]["source"], json!("unknown"));
+    assert_eq!(unknown_range["foreground"]["color"], Value::Null);
+    let candidates = unknown_range["foreground"]["candidates"]
+        .as_array()
+        .expect("candidates");
+    let groups: Vec<&str> = candidates
+        .iter()
+        .filter_map(|candidate| candidate["group"].as_str())
+        .collect();
+    assert!(groups.contains(&"RegionConflictA"), "{unknown_range}");
+    assert!(groups.contains(&"RegionConflictB"), "{unknown_range}");
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| candidate["priority"] == json!(50)),
+        "{unknown_range}"
+    );
+    let combining = find(ranges, |range| range["row"] == json!(2));
+    assert_eq!(combining["code_points"], json!(3));
+    assert_eq!(combining["text"], json!("e\u{301}x"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_region_validates_positions_windows_and_empty_ranges() -> TestResult {
+    let live = live("NONE").await;
+    let windows = lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "中文ab", "second" })
+        local current = vim.api.nvim_get_current_win()
+        vim.cmd("split")
+        local extra = vim.api.nvim_get_current_win()
+        vim.api.nvim_win_close(extra, true)
+        return { current, extra }
+        "#,
+    )
+    .await;
+    let window_id = windows[0].as_u64().unwrap();
+    let closed_window = windows[1].as_u64().unwrap();
+
+    // Byte column 1 falls inside the 3-byte character 中.
+    let middle = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 1 },
+            "end": { "row": 0, "col": 8 },
+        }),
+    )
+    .await
+    .expect_err("byte inside a character must be rejected");
+    assert_eq!(
+        middle.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_position")),
+        "{middle:?}"
+    );
+    assert!(middle.message.contains("inside a character"), "{middle}");
+
+    // Reversed range.
+    let reversed = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 1, "col": 0 },
+            "end": { "row": 0, "col": 0 },
+        }),
+    )
+    .await
+    .expect_err("reversed range must be rejected");
+    assert_eq!(
+        reversed
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_range")),
+        "{reversed:?}"
+    );
+
+    // Closed window.
+    let closed = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": closed_window,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1 },
+        }),
+    )
+    .await
+    .expect_err("closed window must be rejected");
+    assert_eq!(
+        closed.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("invalid_window")),
+        "{closed:?}"
+    );
+
+    // Empty range returns zero counts with no continuation.
+    let empty = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 3 },
+            "end": { "row": 0, "col": 3 },
+        }),
+    )
+    .await?;
+    assert_eq!(empty["data"]["sample"]["code_points"], json!(0));
+    assert_eq!(empty["data"]["counts"]["code_points"], json!(0));
+    assert_eq!(
+        empty["data"]["counts"]["foreground"]["known_total"],
+        json!(0)
+    );
+    assert_eq!(empty["data"]["counts"]["foreground"]["unknown"], json!(0));
+    assert_eq!(empty["data"]["ranges"], json!([]));
+    assert_eq!(empty["data"]["complete"], json!(true));
+    assert_eq!(empty["page"]["next_cursor"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_region_paginates_and_rejects_changed_state() -> TestResult {
+    let live = live("NONE").await;
+    let window_id = lua(
+        &live,
+        r#"
+        local line = string.rep("a", 1200)
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { line })
+        return vim.api.nvim_get_current_win()
+        "#,
+    )
+    .await
+    .as_u64()
+    .unwrap();
+    let mut cursor: Option<String> = None;
+    let mut sampled_total = 0u64;
+    let mut pages = 0u64;
+    let started = std::time::Instant::now();
+    loop {
+        let mut arguments = json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1200 },
+        });
+        if let Some(token) = &cursor {
+            arguments["cursor"] = json!(token);
+        }
+        let page = call(&live.service, "theme_inspect_region", arguments).await?;
+        pages += 1;
+        assert!(pages <= 3, "1200 codepoints must finish in 3 pages of 512");
+        let sampled = page["data"]["sample"]["code_points"].as_u64().unwrap();
+        assert!(
+            sampled <= 512,
+            "each page samples at most 512 codepoints: {page}"
+        );
+        assert_eq!(page["data"]["sample"]["scope"], json!("page"));
+        assert_eq!(
+            page["data"]["counts"]["foreground"]["known_total"]
+                .as_u64()
+                .unwrap()
+                + page["data"]["counts"]["foreground"]["unknown"]
+                    .as_u64()
+                    .unwrap(),
+            sampled
+        );
+        sampled_total += sampled;
+        if let Some(next) = page["data"]["next_position"]["row"].as_u64() {
+            assert!(next <= 1, "next position stays inside the buffer");
+        }
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            assert_eq!(page["data"]["complete"], json!(true));
+            break;
+        }
+        assert_eq!(page["data"]["complete"], json!(false));
+    }
+    assert_eq!(pages, 3, "1200 codepoints use three RPC pages");
+    assert_eq!(sampled_total, 1200);
+    let elapsed = started.elapsed();
+    tracing::info!(
+        elapsed_ms = elapsed.as_millis(),
+        pages,
+        "region pagination timing"
+    );
+
+    // Editing between pages rejects the continuation.
+    let first = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1200 },
+            "limit": 100,
+        }),
+    )
+    .await?;
+    let token = first["page"]["next_cursor"].as_str().unwrap().to_string();
+    lua(&live, "vim.api.nvim_buf_set_lines(0, 0, 0, false, { 'x' })").await;
+    let edited = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1200 },
+            "limit": 100,
+            "cursor": token,
+        }),
+    )
+    .await
+    .expect_err("buffer edit between pages must reject continuation");
+    assert_eq!(
+        edited.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("continuation_invalidated")),
+        "{edited:?}"
+    );
+    assert_eq!(
+        edited.data.as_ref().and_then(|data| data.get("reason")),
+        Some(&json!("region_state_changed")),
+        "{edited:?}"
+    );
+
+    // Switching the window to another buffer rejects the continuation too.
+    lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { string.rep("b", 1200) })
+        "#,
+    )
+    .await;
+    let first = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1200 },
+            "limit": 100,
+        }),
+    )
+    .await?;
+    let token = first["page"]["next_cursor"].as_str().unwrap().to_string();
+    lua(
+        &live,
+        &format!(
+            "local other = vim.api.nvim_create_buf(false, true); vim.api.nvim_buf_set_lines(other, 0, -1, false, {{ string.rep('c', 1200) }}); vim.api.nvim_win_set_buf({window_id}, other)"
+        ),
+    )
+    .await;
+    let switched = call(
+        &live.service,
+        "theme_inspect_region",
+        json!({
+            "connection_id": live.id,
+            "window_id": window_id,
+            "start": { "row": 0, "col": 0 },
+            "end": { "row": 0, "col": 1200 },
+            "limit": 100,
+            "cursor": token,
+        }),
+    )
+    .await
+    .expect_err("window buffer switch between pages must reject continuation");
+    assert_eq!(
+        switched
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("continuation_invalidated")),
+        "{switched:?}"
+    );
+    Ok(())
+}

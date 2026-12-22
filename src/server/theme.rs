@@ -768,3 +768,279 @@ mod tests {
         assert_eq!(err.data.as_ref().unwrap()["error_type"], "record_too_large");
     }
 }
+
+/// Zero-based buffer position: row and UTF-8 byte column.
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub struct BufferPosition {
+    /// Zero-based line number
+    pub row: u64,
+    /// Zero-based UTF-8 byte column
+    pub col: u64,
+}
+
+/// Inspect color distribution across a buffer range.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ThemeRegionRequest {
+    /// Unique identifier for the target Neovim instance
+    pub connection_id: String,
+    /// Window showing the buffer to inspect
+    pub window_id: u64,
+    /// Left-closed start position in zero-based line and UTF-8 byte column
+    pub start: BufferPosition,
+    /// Right-open end position in zero-based line and UTF-8 byte column
+    pub end: BufferPosition,
+    /// Opaque continuation cursor returned by a previous page
+    pub cursor: Option<String>,
+    /// Maximum codepoints inspected on this page (default and maximum 512)
+    pub limit: Option<usize>,
+}
+
+struct RegionToken {
+    row: u64,
+    col: u64,
+    buffer_id: u64,
+    changedtick: u64,
+}
+
+fn encode_region_token(
+    generation: u64,
+    buffer_id: u64,
+    changedtick: u64,
+    params: &str,
+    row: u64,
+    col: u64,
+) -> String {
+    let params_tag = short_hash(&[params]);
+    let mac = short_hash(&[
+        "region",
+        &row.to_string(),
+        &col.to_string(),
+        &generation.to_string(),
+        &buffer_id.to_string(),
+        &changedtick.to_string(),
+        params,
+    ]);
+    format!("{row}:{col}:{generation}:{buffer_id}:{changedtick}:{params_tag}:{mac}")
+}
+
+fn decode_region_token(
+    token: &str,
+    generation: u64,
+    params: &str,
+) -> Result<RegionToken, McpError> {
+    let invalid = || {
+        invalid_params(
+            "region continuation cursor is malformed or failed validation; restart the query",
+            json!({
+                "error_type": "invalid_continuation",
+                "reread_required": true,
+            }),
+        )
+    };
+    let parts: Vec<&str> = token.split(':').collect();
+    if parts.len() != 7 {
+        return Err(invalid());
+    }
+    let row: u64 = parts[0].parse().map_err(|_| invalid())?;
+    let col: u64 = parts[1].parse().map_err(|_| invalid())?;
+    let token_generation: u64 = parts[2].parse().map_err(|_| invalid())?;
+    let buffer_id: u64 = parts[3].parse().map_err(|_| invalid())?;
+    let changedtick: u64 = parts[4].parse().map_err(|_| invalid())?;
+    if token_generation != generation {
+        return Err(stale_continuation(
+            "connection_generation_changed",
+            "continuation belongs to a different connection generation; re-read the first page"
+                .to_string(),
+        ));
+    }
+    let params_tag = short_hash(&[params]);
+    if parts[5] != params_tag {
+        return Err(stale_continuation(
+            "query_parameters_changed",
+            "query parameters changed since the previous page; re-read from the first page"
+                .to_string(),
+        ));
+    }
+    let expected = short_hash(&[
+        "region",
+        &row.to_string(),
+        &col.to_string(),
+        &generation.to_string(),
+        &buffer_id.to_string(),
+        &changedtick.to_string(),
+        params,
+    ]);
+    if parts[6] != expected {
+        return Err(invalid());
+    }
+    Ok(RegionToken {
+        row,
+        col,
+        buffer_id,
+        changedtick,
+    })
+}
+
+fn region_page_data(mut data: Value, token: Option<&str>) -> Value {
+    let token_value = token.map_or(Value::Null, |value| json!(value));
+    if let Some(object) = data.as_object_mut() {
+        object.insert("next_cursor".to_string(), token_value.clone());
+        object.insert(
+            "continuation".to_string(),
+            json!({
+                "next_cursor": token_value,
+                "bound_to": "query parameters, connection generation, window, buffer and changedtick",
+                "reread_on_change": true,
+            }),
+        );
+    }
+    data
+}
+
+fn limit_region_ranges(mut envelope_value: Value, budget: usize) -> Value {
+    if json_len(&envelope_value) <= budget {
+        return envelope_value;
+    }
+    let total_ranges = envelope_value["data"]["ranges"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut returned = total_ranges;
+    loop {
+        if json_len(&envelope_value) <= budget || returned == 0 {
+            break;
+        }
+        returned -= 1;
+        if let Some(ranges) = envelope_value["data"]["ranges"].as_array_mut() {
+            ranges.truncate(returned);
+        }
+        if let Some(data) = envelope_value["data"].as_object_mut() {
+            data.insert(
+                "ranges_truncated".to_string(),
+                json!({ "returned": returned, "total": total_ranges }),
+            );
+        }
+        if let Some(warnings) = envelope_value["warnings"].as_array_mut() {
+            let note = "this page's ranges were truncated to fit the response budget; counts still cover the sampled page";
+            if !warnings.iter().any(|item| item.as_str() == Some(note)) {
+                warnings.push(json!(note));
+            }
+        }
+    }
+    if json_len(&envelope_value) > budget {
+        crate::server::debug::fit_envelope(envelope_value)
+    } else {
+        envelope_value
+    }
+}
+
+/// Inspect a buffer range page by page, counting codepoints per color.
+pub async fn inspect_region(
+    server: &NeovimMcpServer,
+    request: &ThemeRegionRequest,
+) -> Result<Value, McpError> {
+    let limit = request.limit.unwrap_or(512).clamp(1, 512);
+    let pinned = server.get_connection_pinned(&request.connection_id)?;
+    let target = target_value(&request.connection_id, pinned.client.target().as_deref());
+    let params_key = format!(
+        "window_id={};start={}:{};end={}:{};limit={}",
+        request.window_id,
+        request.start.row,
+        request.start.col,
+        request.end.row,
+        request.end.col,
+        limit
+    );
+    let region_token = match &request.cursor {
+        Some(token) => Some(decode_region_token(token, pinned.generation, &params_key)?),
+        None => None,
+    };
+    let mut probe_params = json!({
+        "op": "inspect_region",
+        "window_id": request.window_id,
+        "start": request.start,
+        "end": request.end,
+        "limit": limit,
+    });
+    if let Some(token) = &region_token {
+        probe_params["resume"] = json!({ "row": token.row, "col": token.col });
+        probe_params["expected"] = json!({
+            "buffer_id": token.buffer_id,
+            "changedtick": token.changedtick,
+        });
+    }
+    let probe = run_probe(
+        pinned.client.as_ref(),
+        LUA_THEME,
+        &probe_params,
+        DEFAULT_PROBE_TIMEOUT,
+    )
+    .await;
+    let (data, warnings) = match probe {
+        Ok(answer) => answer,
+        Err(error)
+            if region_token.is_some()
+                && error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("error_type"))
+                    .and_then(Value::as_str)
+                    == Some("continuation_invalidated") =>
+        {
+            return Err(stale_continuation(
+                "region_state_changed",
+                "the window, buffer or text changed since the previous page; re-read from the first page"
+                    .to_string(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    ensure_generation(server, &request.connection_id, pinned.generation)?;
+    let state = &data["state"];
+    let buffer_id = state["buffer_id"].as_u64().unwrap_or(0);
+    let changedtick = state["changedtick"].as_u64().unwrap_or(0);
+    if let Some(token) = &region_token
+        && (buffer_id != token.buffer_id || changedtick != token.changedtick)
+    {
+        return Err(stale_continuation(
+            "region_state_changed",
+            "the window, buffer or text changed since the previous page; re-read from the first page"
+                .to_string(),
+        ));
+    }
+    let next_position = data.get("next_position").cloned().unwrap_or(Value::Null);
+    let next_token = if let (Some(row), Some(col)) = (
+        next_position.get("row").and_then(Value::as_u64),
+        next_position.get("col").and_then(Value::as_u64),
+    ) {
+        Some(encode_region_token(
+            pinned.generation,
+            buffer_id,
+            changedtick,
+            &params_key,
+            row,
+            col,
+        ))
+    } else {
+        None
+    };
+    let complete = next_token.is_none();
+    let sampled = data["sample"]["code_points"].as_u64().unwrap_or(0);
+    let data = region_page_data(data, next_token.as_deref());
+    let page = json!({
+        "cursor": request.cursor,
+        "limit": limit,
+        "returned": sampled,
+        "total": null,
+        "next_cursor": next_token,
+        "next_position": next_position,
+        "complete": complete,
+        "scope": "page",
+        "truncated": !complete,
+    });
+    let mut envelope_value = envelope(target, data, warnings, Some(page));
+    envelope_value["data"]["complete"] = json!(complete);
+    let budget = THEME_TEXT_BUDGET.min(MAX_RESPONSE_BYTES.saturating_sub(1024));
+    let envelope_value = limit_region_ranges(envelope_value, budget);
+    Ok(envelope_value)
+}
