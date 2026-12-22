@@ -2221,3 +2221,343 @@ async fn test_debug_trace_stop_handles_expiry_retention_and_clear() -> TestResul
     assert!(gone.unwrap_err().contains("unknown trace"));
     Ok(())
 }
+
+// =============================================================================
+// Theme inspection (U1)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_cursor_reports_pinned_window_coordinates_and_colors() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        r#"
+        vim.g.colors_name = "demo-theme"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "中abc" })
+        vim.api.nvim_set_hl(0, "DemoColor", { fg = 0xff0000, bold = true })
+        vim.api.nvim_set_hl(0, "DemoWord", { link = "DemoColor" })
+        vim.api.nvim_set_hl(0, "MappedWord", { link = "DemoColor" })
+        local ns = vim.api.nvim_create_namespace("theme_u1")
+        vim.api.nvim_buf_set_extmark(0, ns, 0, 0, {
+            end_row = 0,
+            end_col = 4,
+            hl_group = "DemoWord",
+            priority = 50,
+        })
+        vim.wo[0].winhighlight = "DemoWord:MappedWord"
+        vim.cmd("split")
+        local wins = vim.api.nvim_tabpage_list_wins(0)
+        for _, win in ipairs(wins) do
+            if win == vim.api.nvim_get_current_win() then
+                vim.api.nvim_win_set_cursor(win, { 1, 3 })
+            else
+                vim.api.nvim_win_set_cursor(win, { 1, 0 })
+            end
+        end
+        return vim.api.nvim_get_current_win()
+        "#,
+    )
+    .await;
+    let before = lua(
+        &live,
+        "return { win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf(), cursor = vim.api.nvim_win_get_cursor(0), wins = vim.api.nvim_tabpage_list_wins(0) }",
+    )
+    .await;
+    let current_win = before["win"].as_u64().expect("current window");
+
+    let result = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert_eq!(result["data"]["theme"]["name"], json!("demo-theme"));
+    assert_eq!(result["data"]["window"]["id"], json!(current_win));
+    assert_eq!(
+        result["data"]["window"]["mapping"]["DemoWord"],
+        json!("MappedWord")
+    );
+    assert_eq!(result["data"]["cursor"]["buffer_position"]["row"], json!(0));
+    assert_eq!(result["data"]["cursor"]["buffer_position"]["col"], json!(3));
+    assert_eq!(
+        result["data"]["cursor"]["buffer_position"]["char"],
+        json!("a")
+    );
+    assert_eq!(
+        result["data"]["cursor"]["buffer_position"]["word"],
+        json!("中abc")
+    );
+    assert_eq!(result["data"]["cursor"]["screen_available"], json!(false));
+    assert_eq!(result["data"]["cursor"]["screen_position"], Value::Null);
+    assert!(
+        result["data"]["cursor"]["screen_basis"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no UI"),
+        "{result}"
+    );
+
+    let definitions = array(&result["data"]["definitions"]);
+    let demo = find(definitions, |item| item["group"] == json!("DemoWord"));
+    assert_eq!(demo["known"], json!(true));
+    assert_eq!(demo["chain"], json!(["DemoWord", "DemoColor"]));
+    assert_eq!(demo["definition"]["fg"], json!("#FF0000"));
+    assert_eq!(demo["definition"]["bold"], json!(true));
+    assert_eq!(demo["definition"]["bg"], Value::Null);
+    assert_eq!(demo["display"]["foreground"]["color"], json!("#FF0000"));
+    let mapped = find(definitions, |item| item["group"] == json!("MappedWord"));
+    assert_eq!(mapped["chain"], json!(["MappedWord", "DemoColor"]));
+
+    assert_eq!(
+        result["data"]["resolved"]["foreground"]["color"],
+        json!("#FF0000")
+    );
+    assert_eq!(
+        result["data"]["resolved"]["foreground"]["source"],
+        json!("inferred")
+    );
+    assert!(
+        array(&result["warnings"])
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or_default().contains("treesitter")),
+        "missing parser must be reported: {result}"
+    );
+
+    let after = lua(
+        &live,
+        "return { win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf(), cursor = vim.api.nvim_win_get_cursor(0), wins = vim.api.nvim_tabpage_list_wins(0) }",
+    )
+    .await;
+    assert_eq!(
+        before, after,
+        "theme_inspect_cursor must not move the cursor"
+    );
+
+    // Querying a missing group during inspection must not create it.
+    lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "x" })
+        vim.api.nvim_win_set_cursor(0, { 1, 0 })
+        vim.api.nvim_win_set_hl_ns(0, 0)
+        local ns = vim.api.nvim_create_namespace("theme_u1_missing")
+        vim.api.nvim_buf_clear_namespace(0, vim.api.nvim_get_namespaces()["theme_u1"], 0, -1)
+        vim.wo[0].winhighlight = ""
+        vim.api.nvim_buf_set_extmark(0, ns, 0, 0, {
+            end_row = 0,
+            end_col = 1,
+            hl_group = "ThemeNeverDefined",
+            priority = 50,
+        })
+        "#,
+    )
+    .await;
+    let missing = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    let missing_def = find(array(&missing["data"]["definitions"]), |item| {
+        item["group"] == json!("ThemeNeverDefined")
+    });
+    assert_eq!(missing_def["known"], json!(false));
+    assert!(
+        missing_def["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not defined"),
+        "{missing_def}"
+    );
+    let created = lua(
+        &live,
+        "return vim.api.nvim_get_hl(0, {})['ThemeNeverDefined'] ~= nil",
+    )
+    .await;
+    assert_eq!(
+        created,
+        json!(false),
+        "queries must not create highlight groups"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_cursor_handles_empty_tabs_combining_and_missing_parser() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "", "a\tb", "e\u{0301}x" })
+        "#,
+    )
+    .await;
+
+    // Empty line: usable position fields with empty character and word.
+    let empty = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert_eq!(empty["data"]["cursor"]["buffer_position"]["row"], json!(0));
+    assert_eq!(empty["data"]["cursor"]["buffer_position"]["col"], json!(0));
+    assert_eq!(
+        empty["data"]["cursor"]["buffer_position"]["char"],
+        json!("")
+    );
+    assert_eq!(
+        empty["data"]["cursor"]["buffer_position"]["word"],
+        json!("")
+    );
+    assert_eq!(empty["data"]["cursor"]["screen_position"], Value::Null);
+    assert!(
+        empty["data"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|layer| layer["kind"] == json!("treesitter") && layer["available"] == json!(false)),
+        "{empty}"
+    );
+
+    // Tab byte column 1 is the tab character; column 2 is `b`.
+    lua(&live, "vim.api.nvim_win_set_cursor(0, { 2, 1 })").await;
+    let tab = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert_eq!(tab["data"]["cursor"]["buffer_position"]["row"], json!(1));
+    assert_eq!(tab["data"]["cursor"]["buffer_position"]["col"], json!(1));
+    assert_eq!(
+        tab["data"]["cursor"]["buffer_position"]["char"],
+        json!("\t")
+    );
+
+    // Combining mark follows the base character in byte columns.
+    lua(&live, "vim.api.nvim_win_set_cursor(0, { 3, 3 })").await;
+    let combining = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert_eq!(
+        combining["data"]["cursor"]["buffer_position"]["row"],
+        json!(2)
+    );
+    assert_eq!(
+        combining["data"]["cursor"]["buffer_position"]["col"],
+        json!(3)
+    );
+    assert_eq!(
+        combining["data"]["cursor"]["buffer_position"]["char"],
+        json!("x")
+    );
+    assert_eq!(
+        combining["data"]["cursor"]["buffer_position"]["word"],
+        json!("e\u{301}x")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_cursor_keeps_conflicting_equal_priority_candidates() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        r#"
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { "x" })
+        vim.api.nvim_set_hl(0, "ConflictRed", { fg = 0xff0000 })
+        vim.api.nvim_set_hl(0, "ConflictGreen", { fg = 0x00ff00 })
+        local a = vim.api.nvim_create_namespace("theme_conflict_a")
+        local b = vim.api.nvim_create_namespace("theme_conflict_b")
+        vim.api.nvim_buf_set_extmark(0, a, 0, 0, {
+            end_row = 0,
+            end_col = 1,
+            hl_group = "ConflictRed",
+            priority = 50,
+        })
+        vim.api.nvim_buf_set_extmark(0, b, 0, 0, {
+            end_row = 0,
+            end_col = 1,
+            hl_group = "ConflictGreen",
+            priority = 50,
+        })
+        vim.api.nvim_win_set_cursor(0, { 1, 0 })
+        "#,
+    )
+    .await;
+    let result = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    let foreground = &result["data"]["resolved"]["foreground"];
+    assert_eq!(foreground["source"], json!("unknown"));
+    assert_eq!(foreground["color"], Value::Null);
+    let candidates = foreground["candidates"].as_array().expect("candidates");
+    let groups: Vec<&str> = candidates
+        .iter()
+        .filter_map(|item| item["group"].as_str())
+        .collect();
+    assert!(groups.contains(&"ConflictRed"), "{foreground}");
+    assert!(groups.contains(&"ConflictGreen"), "{foreground}");
+    let colors: Vec<&str> = candidates
+        .iter()
+        .filter_map(|item| item["color"].as_str())
+        .collect();
+    assert!(colors.contains(&"#FF0000"), "{foreground}");
+    assert!(colors.contains(&"#00FF00"), "{foreground}");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_inspect_cursor_rejects_disconnected_and_old_probe_still_works() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'hello' })",
+    )
+    .await;
+    let highlight = call(
+        &live.service,
+        "debug_inspect_highlight",
+        json!({ "connection_id": live.id, "row": 0, "col": 1 }),
+    )
+    .await?;
+    assert_eq!(highlight["data"]["position"]["row"], json!(0));
+    assert_eq!(highlight["data"]["position"]["col"], json!(1));
+
+    let disconnect = call(
+        &live.service,
+        "disconnect",
+        json!({ "connection_id": live.id }),
+    )
+    .await?;
+    assert!(
+        disconnect["status"].is_string()
+            || disconnect["disconnected"].is_boolean()
+            || disconnect.is_object()
+    );
+    let error = call(
+        &live.service,
+        "theme_inspect_cursor",
+        json!({ "connection_id": live.id }),
+    )
+    .await
+    .expect_err("disconnected connection must be rejected");
+    assert!(
+        error.message.contains("not found")
+            || error.message.contains("stale")
+            || error.message.contains("No Neovim connection"),
+        "{error}"
+    );
+    Ok(())
+}

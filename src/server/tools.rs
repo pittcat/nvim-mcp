@@ -1417,6 +1417,21 @@ impl NeovimMcpServer {
         tracing::debug!(context_id = %context_id, "Navigation complete: {}", preview_text(&result.path, 120));
         Ok(CallToolResult::success(vec![Content::json(result)?]))
     }
+
+    #[tool(
+        name = "theme_inspect_cursor",
+        description = "Read-only: in one call return the theme name, current window and buffer, the cursor character and word, zero-based buffer position, available zero-based screen position and highlight sources at that point",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: inspect cursor", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_inspect_cursor(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemeCursorRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::inspect_cursor(self, &request).await?;
+        super::debug::tool_result(result)
+    }
 }
 
 const EDITOR_WINDOW_CLUES_LUA: &str = r#"
@@ -2796,6 +2811,15 @@ mod tests {
         }
         assert!(doc.contains("omitted or"));
         assert!(doc.contains("`auto` returns native JSON"));
+    }
+
+    #[test]
+    fn theme_tools_are_hidden_by_restricted_tool_groups() {
+        let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
+            .with_tool_groups(vec!["diagnostics".to_string()]);
+        assert!(!server.tool_group_allows("theme_inspect_cursor"));
+        let unrestricted = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
+        assert!(unrestricted.tool_group_allows("theme_inspect_cursor"));
     }
 
     #[test]

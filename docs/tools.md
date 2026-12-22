@@ -1178,6 +1178,31 @@ markers. Truncated responses never claim to be complete.
 Assertion operators: `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `contains`,
 `truthy`, `falsy`, `exists`.
 
+## Theme Inspection
+
+Read-only theme and color inspection tools answer from one bounded probe and
+never move the cursor, create highlight groups, load parsers or run user
+expressions. Colors are reported as uppercase `#RRGGBB` with separate terminal
+index values; unknown colors keep a reason instead of inventing a value.
+
+- **`theme_inspect_cursor`**: Inspect the active cursor in one call
+  - Parameters: `connection_id`
+  - Returns the theme name, current window and buffer, cursor character and
+    word, a zero-based buffer position, the zero-based screen position when a
+    UI is attached (otherwise null with a reason) and the highlight layers,
+    link chains and per-attribute color sources at that point. Conflicting
+    equal-priority sources keep both candidates and report the color as
+    unknown
+  - Side effects: none; the cursor is never moved
+
+### Theme tools and tool groups
+
+Theme tools are read-only and require a subscribed connection. They follow
+the same connection generation pinning as other connection-aware tools: a
+replaced connection is rejected. Under `--tool-group diagnostics`, tools
+outside the fixed diagnostics allowlist, including the theme tools, are
+hidden from `tools/list` and direct calls return `tool_group_denied`.
+
 ## Dynamic tools
 
 Tools registered from Neovim Lua are listed next to the built-in tools. They

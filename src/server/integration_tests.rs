@@ -7280,6 +7280,17 @@ mod agent_debugging_workflow_tests {
             Some(&json!("connection_id"))
         );
 
+        // The theme surface is outside the diagnostics group and is denied
+        // before any connection lookup or parameter validation.
+        let theme_denied = call_json_tool(&service, "theme_inspect_cursor", json!({}))
+            .await
+            .expect_err("theme tools are not in the diagnostics group");
+        assert_eq!(
+            theme_denied.data.as_ref().unwrap()["error_type"],
+            "tool_group_denied",
+            "{theme_denied:?}"
+        );
+
         // A tool without required connection_id stays callable.
         let listed = call_json_tool(&service, "list_instances", json!({})).await?;
         assert!(listed["instances"].is_array(), "{listed}");

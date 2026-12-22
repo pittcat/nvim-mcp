@@ -61,8 +61,38 @@ local function resolve_position(request, buf)
     return row, col, nil
 end
 
+local function existing_hl_table()
+    local ok, all = pcall(vim.api.nvim_get_hl, 0, { link = true })
+    if ok and type(all) == "table" then
+        return all
+    end
+    return nil
+end
+
+local function query_hl(group)
+    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = group, link = true, create = false })
+    if ok then
+        if type(hl) == "table" and next(hl) == nil then
+            local all = existing_hl_table()
+            if all and all[group] == nil then
+                return false, hl
+            end
+        end
+        return true, hl
+    end
+    local all = existing_hl_table()
+    if all then
+        local existing = all[group]
+        if existing == nil then
+            return false, existing
+        end
+        return true, existing
+    end
+    return false, hl
+end
+
 local function definition(group)
-    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = group, link = true })
+    local ok, hl = query_hl(group)
     if not ok then
         return { group = group, known = false, basis = tostring(hl) }
     end
@@ -80,7 +110,7 @@ local function definition(group)
         end
         seen[link] = true
         table.insert(chain, link)
-        local link_ok, next_hl = pcall(vim.api.nvim_get_hl, 0, { name = link, link = true })
+        local link_ok, next_hl = query_hl(link)
         if not link_ok then
             break
         end

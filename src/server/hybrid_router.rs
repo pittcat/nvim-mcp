@@ -421,6 +421,7 @@ impl HybridToolRouter {
                 | "debug_session"
                 | "debug_breakpoint"
                 | "debug_stack"
+                | "theme_inspect_cursor"
         ) {
             return result.map(attach_structured_content);
         }

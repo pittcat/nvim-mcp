@@ -8,6 +8,7 @@ pub(crate) mod lua_tools;
 pub mod reduction;
 mod resources;
 pub(crate) mod subscriptions;
+pub mod theme;
 pub(crate) mod tools;
 
 #[cfg(test)]
