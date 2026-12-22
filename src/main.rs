@@ -290,7 +290,7 @@ enum SkillsCommand {
 
 #[derive(Args)]
 struct InstallArgs {
-    /// Skill names to install; omit to install all nine
+    /// Skill names to install; omit to install all ten
     #[arg(value_name = "NAME")]
     names: Vec<String>,
 

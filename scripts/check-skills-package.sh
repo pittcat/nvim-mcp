@@ -18,6 +18,7 @@ expected=(
   "skills/nvim-debug/SKILL.md"
   "skills/nvim-debug/references/symptoms.md"
   "skills/nvim-plugin-dev/SKILL.md"
+  "skills/nvim-theme-dev/SKILL.md"
   "skills/nvim-plugin-dev/references/exploration.md"
   "skills/nvim-plugin-dev/references/ui-testing.md"
   "skills/nvim-plugin-dev/references/mini-test.md"
@@ -42,6 +43,7 @@ names=(
   nvim-context
   nvim-debug
   nvim-plugin-dev
+  nvim-theme-dev
   nvim-config-fix
   nvim-lsp-debug
   nvim-performance
@@ -87,13 +89,13 @@ check_binary() {
     bin="$run_dir/bin/nvim-mcp"
 
     "$bin" skills list >list.txt
-    test "$(wc -l <list.txt)" -eq 9
+    test "$(wc -l <list.txt)" -eq 10
     for name in "${names[@]}"; do
       grep -q "^${name}	" list.txt
     done
 
     "$bin" skills install --dir "$run_dir/skills" >install.txt
-    test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 9
+    test "$(find "$run_dir/skills" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 10
     for name in "${names[@]}"; do
       test -s "$run_dir/skills/$name/SKILL.md"
     done
@@ -106,6 +108,8 @@ check_binary() {
     test -s "$run_dir/skills/nvim-performance/references/lua-runtime-debug.md"
     test -s "$run_dir/skills/nvim-lsp-debug/references/lua-runtime-debug.md"
     test -s "$run_dir/skills/nvim-mcp/references/connection-safety.md"
+    test -s "$run_dir/skills/nvim-theme-dev/references/ui-automation.md"
+    test -s "$run_dir/skills/nvim-theme-dev/references/connection-operations.md"
     for rel in \
       nvim-plugin-dev/references/exploration.md \
       nvim-plugin-dev/references/ui-testing.md \

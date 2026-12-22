@@ -30,6 +30,14 @@ sandbox and the working instance are the same. Never send sandbox-only code
 to the working instance and never "fix" the user's editor by editing it from
 the sandbox.
 
+For colorscheme or highlight-group work, collect definition before/after
+evidence with `debug_snapshot` (`highlights`) and verify visible colors in a
+persistent experiment with `theme_get_screen`; compare resolved colors and
+styles rather than raw attribute ids, and check explicit pairs with
+`theme_check_contrast`. Read the bundled `nvim-theme-dev` skill when available;
+if the server or backend lacks those tools, report the missing capability
+instead of approximating colors from text.
+
 ## The loop
 
 Follow this order. Every step names the tool and parameters that implement

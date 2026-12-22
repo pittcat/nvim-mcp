@@ -199,6 +199,28 @@ pub const SKILLS: &[Skill] = &[
         ],
     },
     Skill {
+        name: "nvim-theme-dev",
+        summary: "Inspect theme colors and highlights read-only, verify visual changes in a persistent sandbox and check contrast",
+        files: &[
+            SkillFile {
+                relative_path: "SKILL.md",
+                contents: include_str!("../../skills/nvim-theme-dev/SKILL.md"),
+            },
+            SkillFile {
+                relative_path: CONNECTION_SAFETY_PATH,
+                contents: CONNECTION_SAFETY,
+            },
+            SkillFile {
+                relative_path: CONNECTION_OPERATIONS_PATH,
+                contents: CONNECTION_OPERATIONS,
+            },
+            SkillFile {
+                relative_path: UI_AUTOMATION_PATH,
+                contents: UI_AUTOMATION,
+            },
+        ],
+    },
+    Skill {
         name: "nvim-config-fix",
         summary: "Diagnose a configuration read-only, verify a fix in a sandbox copy and output a diff suggestion",
         files: &[
@@ -352,13 +374,14 @@ mod tests {
     fn names_are_unique_and_complete() {
         let names: Vec<_> = SKILLS.iter().map(|skill| skill.name).collect();
         let unique: HashSet<_> = names.iter().copied().collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert_eq!(unique.len(), names.len());
         for expected in [
             "nvim-mcp",
             "nvim-context",
             "nvim-debug",
             "nvim-plugin-dev",
+            "nvim-theme-dev",
             "nvim-config-fix",
             "nvim-lsp-debug",
             "nvim-performance",

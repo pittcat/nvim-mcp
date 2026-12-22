@@ -89,6 +89,18 @@ and produce no input; fixed-frame resources are not subscribable. Treat
 authorization failures as JSON-RPC errors with stable `error_type` data and
 never bypass them with `exec_lua`.
 
+## Theme and color tools
+
+Read-only theme tools (`theme_inspect_cursor`, `theme_get_highlight`,
+`theme_get_palette`, `theme_inspect_region`, `theme_get_screen`) take a pinned
+connection or a session-owned experiment; `theme_check_contrast` needs no
+connection. Working-instance queries never move the cursor or modify the
+editor, and screen reads never renew a sandbox lease. These theme tools are
+outside the fixed `--tool-group diagnostics` allowlist: discovery hides them
+and direct calls return `tool_group_denied`. When an older server lacks them,
+report which tool is missing rather than approximating colors through
+`exec_lua`. Route colorscheme, palette and contrast tasks to `nvim-theme-dev`.
+
 ## Remote and runtime capability checks
 
 When the MCP server is launched over SSH, every target, socket, project root

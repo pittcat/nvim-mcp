@@ -165,6 +165,18 @@ later re-read:
 - Existing screen resources keep their text-only payload. Color inspection is
   a separate tool surface; do not expect `nvim://sandbox/{id}/screen` pages to
   include attribute dictionaries.
+- Compare definition changes with the `highlights` section of
+  `debug_snapshot` or with `theme_get_highlight`; compare visual changes by
+  aligning the same fixed scenario and text cells across two fixed frames and
+  comparing resolved colors and styles. Never compare raw highlight attribute
+  ids across frames or restarts: Neovim may reuse an id for a different
+  definition. If text or layout differs, report that the frames are not
+  directly comparable before concluding anything about color.
+- Feed explicit foreground/background evidence from resolved definitions or
+  fixed-frame attributes to `theme_check_contrast` with source labels and
+  optional group/frame ids. Unknown or transparent evidence returns `unknown`;
+  do not convert it into a pass. The contrast result covers only the supplied
+  pairs, not the whole theme.
 
 ## Live capture UI scope
 

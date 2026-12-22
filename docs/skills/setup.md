@@ -10,11 +10,11 @@ path. `nvim-mcp skills install --help` explains file operations.
 
 ## 1. Install the skills
 
-The binary contains all nine skills. Listing, previewing and installing do
+The binary contains all ten skills. Listing, previewing and installing do
 not need the source tree or the network.
 
 ```bash
-# List the nine entries and their purpose
+# List the ten entries and their purpose
 nvim-mcp skills list
 
 # Install everything for Codex
@@ -26,7 +26,7 @@ nvim-mcp skills install nvim-debug --dir "$HOME/.claude/skills" --dry-run
 
 Remove `--dry-run` to write. Each entry is installed as
 `DIR/<name>/SKILL.md` plus its `references/` (and `templates/` for
-`nvim-plugin-dev`). Omit the names to install all nine. Installing
+`nvim-plugin-dev`). Omit the names to install all ten. Installing
 `nvim-plugin-dev` alone provides the main guide, five references
 (`connection-safety.md`, `exploration.md`, `ui-testing.md`, `mini-test.md`,
 `regression.md`) and three regression templates (`minimal_init.lua`,

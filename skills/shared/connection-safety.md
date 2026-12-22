@@ -8,9 +8,10 @@ installed alone.
 
 Match the request to the most specific skill. Connection recovery and instance
 identity belong to `nvim-mcp`; cursor, selection and unsaved content belong to
-`nvim-context`; general editor behavior belongs to `nvim-debug`; language
-server state belongs to `nvim-lsp-debug`; plugin changes belong to
-`nvim-plugin-dev`; timing and plugin conflicts belong to `nvim-performance`.
+`nvim-context`; general editor behavior belongs to `nvim-debug`; theme colors,
+palette usage and contrast belong to `nvim-theme-dev`; language server state
+belongs to `nvim-lsp-debug`; plugin changes belong to `nvim-plugin-dev`; timing
+and plugin conflicts belong to `nvim-performance`.
 
 When a companion skill is not installed, run this skill's core flow and say
 which companion would add depth. Do not invent evidence that a missing tool or
@@ -164,6 +165,12 @@ Never assume a binary or MCP host matches the skill version.
   older, say which capability is missing and use static probes or the older
   bounded trace/snapshot workflow; never fabricate an event sequence or
   simulate consent.
+- **Theme colors:** use the `theme_*` tools only when the schema advertises
+  them (the contrast check needs no connection). Working-instance theme
+  queries are read-only; verify rendering in an owned persistent sandbox and
+  never edit the working theme through a read request. Report missing tools or
+  unsupported backends instead of fabricating HEX values or bypassing them
+  with `exec_lua`.
 - **External sync:** hooks and the `open` command are standalone CLI actions
   the user configures explicitly. Skill installation never edits client
   configuration, enables hooks, enables marks or starts subscriptions. If the

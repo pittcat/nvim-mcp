@@ -29,7 +29,7 @@ fn installed_names(stdout: &str) -> Vec<String> {
 }
 
 #[test]
-fn lists_nine_unique_skills_outside_the_source_tree() {
+fn lists_ten_unique_skills_outside_the_source_tree() {
     let temp = tempfile::TempDir::new().unwrap();
     let output = Command::new(BIN)
         .args(["skills", "list"])
@@ -46,9 +46,9 @@ fn lists_nine_unique_skills_outside_the_source_tree() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     let names = installed_names(&stdout);
-    assert_eq!(names.len(), 9, "listed: {names:?}");
+    assert_eq!(names.len(), 10, "listed: {names:?}");
     let unique: HashSet<_> = names.iter().cloned().collect();
-    assert_eq!(unique.len(), 9);
+    assert_eq!(unique.len(), 10);
     assert!(!unique.contains("shared"), "shared is not an entry");
 
     let source = source_skill_names();
@@ -89,7 +89,10 @@ fn catalog_does_not_depend_on_the_current_directory() {
         .output()
         .expect("run skills list");
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 9);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().lines().count(),
+        10
+    );
 }
 
 fn frontmatter_name(contents: &str) -> Option<String> {
@@ -180,7 +183,7 @@ fn plugin_dev_skill_ships_references_and_templates() {
 }
 
 #[test]
-fn ui_automation_reference_is_distributed_to_the_four_role_skills() {
+fn ui_automation_reference_is_distributed_to_the_role_skills() {
     let shared = fs::read_to_string(source_root().join("shared").join("ui-automation.md")).unwrap();
     for needle in [
         "refresh_basis",
@@ -200,6 +203,7 @@ fn ui_automation_reference_is_distributed_to_the_four_role_skills() {
         "nvim-mcp",
         "nvim-debug",
         "nvim-plugin-dev",
+        "nvim-theme-dev",
         "nvim-config-fix",
     ] {
         let contents = fs::read_to_string(source_root().join(name).join("SKILL.md")).unwrap();
@@ -357,4 +361,59 @@ fn shared_safety_defines_old_server_fallbacks() {
             "async-execution lacks: {needle}"
         );
     }
+}
+
+#[test]
+fn theme_skill_packages_workflow_errors_and_examples() {
+    let skill_dir = source_root().join("nvim-theme-dev");
+    let skill_md = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+    for needle in [
+        "theme_inspect_cursor",
+        "theme_get_highlight",
+        "theme_get_palette",
+        "theme_inspect_region",
+        "theme_get_screen",
+        "theme_check_contrast",
+        "debug_snapshot",
+        "nvim://sandbox/",
+        "references/connection-safety.md",
+        "references/connection-operations.md",
+        "references/ui-automation.md",
+        "continuation_invalidated",
+        "unsupported_capability",
+        "experiment_unavailable",
+        "frame_evicted",
+        "region_boundary",
+        "exec_lua",
+    ] {
+        assert!(skill_md.contains(needle), "nvim-theme-dev lacks {needle}");
+    }
+    for shared in [
+        "shared/connection-safety.md",
+        "shared/connection-operations.md",
+        "shared/ui-automation.md",
+    ] {
+        assert!(source_root().join(shared).is_file(), "missing {shared}");
+    }
+    // Embedded JSON examples parse and name only bundled theme tools.
+    let mut examples = 0usize;
+    for block in skill_md.split("```json\n").skip(1) {
+        let Some((json, _)) = block.split_once("```") else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_str(json)
+            .unwrap_or_else(|error| panic!("invalid nvim-theme-dev example: {error}: {json}"));
+        if let Some(tool) = value.get("tool").and_then(|tool| tool.as_str()) {
+            assert!(tool.starts_with("theme_"), "unknown example tool {tool}");
+            assert!(
+                value.get("arguments").is_some(),
+                "example lacks arguments: {value}"
+            );
+            examples += 1;
+        }
+    }
+    assert!(
+        examples >= 4,
+        "expected executable theme examples, got {examples}"
+    );
 }

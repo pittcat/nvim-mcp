@@ -1240,6 +1240,12 @@ index values; unknown colors keep a reason instead of inventing a value.
 
 ### Theme tools and tool groups
 
+Use the `nvim-theme-dev` skill for the end-to-end workflow: cursor tracing,
+batch link resolution, palette and region exploration, fixed-frame visual
+comparison in a persistent sandbox, and explicit contrast checks. The six
+theme tools are read-only; visual changes and color edits are verified in an
+isolated experiment, never by modifying the working instance.
+
 Theme tools are read-only and require a subscribed connection. They follow
 the same connection generation pinning as other connection-aware tools: a
 replaced connection is rejected. Under `--tool-group diagnostics`, tools

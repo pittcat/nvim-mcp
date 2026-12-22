@@ -2187,6 +2187,24 @@ mod tests {
             "NVIM_MCP_RESULT_PATH",
             "NVIM_PLUGIN_DEPS",
             "NVIM_PLUGIN_ROOT",
+            "tool_group_denied",
+            "continuation_invalidated",
+            "experiment_unavailable",
+            "experiment_closed",
+            "experiment_expired",
+            "cross_experiment_frame",
+            "stale_generation",
+            "region_boundary",
+            "invalid_region",
+            "region_out_of_bounds",
+            "cterm_index",
+            "grid_background",
+            "grid_default_colors",
+            "input_error",
+            "invalid_threshold",
+            "too_many_pairs",
+            "record_too_large",
+            "frame_evicted",
         ]
         .into_iter()
         .collect();
@@ -2889,12 +2907,56 @@ mod tests {
     }
 
     #[test]
-    fn theme_tools_are_hidden_by_restricted_tool_groups() {
+    fn theme_tools_are_registered_and_hidden_by_restricted_tool_groups() {
         let server = NeovimMcpServer::with_connect_mode(Some("manual".to_string()))
             .with_tool_groups(vec!["diagnostics".to_string()]);
-        assert!(!server.tool_group_allows("theme_inspect_cursor"));
         let unrestricted = NeovimMcpServer::with_connect_mode(Some("manual".to_string()));
-        assert!(unrestricted.tool_group_allows("theme_inspect_cursor"));
+        let router = build_tool_router();
+        let tools = router.list_all();
+        for name in [
+            "theme_inspect_cursor",
+            "theme_get_highlight",
+            "theme_get_palette",
+            "theme_inspect_region",
+            "theme_get_screen",
+            "theme_check_contrast",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing theme tool {name}"));
+            assert!(
+                !server.tool_group_allows(name),
+                "{name} leaked in diagnostics group"
+            );
+            assert!(
+                unrestricted.tool_group_allows(name),
+                "{name} missing without groups"
+            );
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            let properties = schema["properties"].as_object().expect("schema properties");
+            if name == "theme_check_contrast" {
+                assert!(
+                    !properties.contains_key("connection_id"),
+                    "contrast check must not require a connection"
+                );
+                assert!(properties.contains_key("pairs"));
+                assert!(properties.contains_key("threshold"));
+            } else if name == "theme_get_screen" {
+                assert!(
+                    !properties.contains_key("connection_id"),
+                    "screen reads are scoped by experiment_id only"
+                );
+                assert!(properties.contains_key("experiment_id"));
+                assert!(properties.contains_key("frame_id"));
+                assert!(properties.contains_key("region"));
+            } else {
+                assert!(
+                    properties.contains_key("connection_id"),
+                    "{name} is connection-aware"
+                );
+            }
+        }
     }
 
     #[test]

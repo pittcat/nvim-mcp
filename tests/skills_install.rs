@@ -7,11 +7,12 @@ use std::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_nvim-mcp");
 
-const NEW_SKILLS: [&str; 9] = [
+const NEW_SKILLS: [&str; 10] = [
     "nvim-mcp",
     "nvim-context",
     "nvim-debug",
     "nvim-plugin-dev",
+    "nvim-theme-dev",
     "nvim-config-fix",
     "nvim-lsp-debug",
     "nvim-performance",
@@ -152,6 +153,7 @@ fn expected_installed(skill: &str) -> Vec<(PathBuf, PathBuf)> {
         "nvim-mcp",
         "nvim-debug",
         "nvim-plugin-dev",
+        "nvim-theme-dev",
         "nvim-config-fix",
     ]
     .contains(&skill)
@@ -782,6 +784,7 @@ fn each_single_skill_install_is_self_contained_outside_the_source_tree() {
             "nvim-mcp",
             "nvim-debug",
             "nvim-plugin-dev",
+            "nvim-theme-dev",
             "nvim-config-fix",
         ]
         .contains(&skill)

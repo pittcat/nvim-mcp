@@ -64,6 +64,26 @@ Example batch interaction (see each skill's `references/ui-automation.md`):
 }
 ```
 
+## Theme development and color inspection
+
+- `theme_inspect_cursor` resolves the active cursor in one read-only call:
+  theme name, current window/buffer, character and word, buffer and screen
+  coordinates, highlight layers and link-resolved definitions.
+- `theme_get_highlight` batch-resolves group definitions, links and display
+  colors; `theme_get_palette` deduplicates the global highlight table by color
+  and usage with direct groups, real link aliases, separate terminal indices
+  and continuations bound to parameters, generation and definition digest.
+- `theme_inspect_region` counts foreground/background colors per page (at
+  most 512 codepoints) and merges adjacent attribute ranges.
+- `theme_get_screen` reads fixed persistent sandbox frames with per-line runs,
+  page attribute dictionaries, grid defaults and cursor coordinates without
+  renewing the lease; existing text resources stay unchanged.
+- `theme_check_contrast` evaluates explicit sRGB pairs with WCAG 2.2 relative
+  luminance and unrounded contrast ratios.
+- The `nvim-theme-dev` skill (bundled with the other built-in skills) covers
+  cursor tracing, palette exploration, sandbox visual verification and
+  contrast checks.
+
 ## Live capture and Lua runtime debugging
 
 - `debug_session` records consent-gated, bounded live evidence from one
@@ -86,7 +106,7 @@ Example batch interaction (see each skill's `references/ui-automation.md`):
 - Remote hosts use a preconfigured fixed SSH stdio launch command: the MCP
   server and every path/sandbox run on the remote host, host-key checking is
   never disabled, and failures never fall back to a local instance.
-- Nine bundled Skills document the live-capture, runtime-debug and remote
+- Ten bundled Skills document the live-capture, runtime-debug and remote
   workflows; install them offline with `nvim-mcp skills install --dir ...`.
   Explicit interactive DAP pause/multi-language debugging remain P2 scope.
 
@@ -195,11 +215,11 @@ The plugin is optional for discovery: native sockets, `$NVIM` and explicit
 
 ### 3. Install the agent skills (optional)
 
-The binary ships nine agent skills and installs them without the source tree
+The binary ships ten agent skills and installs them without the source tree
 or the network:
 
 ```bash
-# List the nine entries and their purpose
+# List the ten entries and their purpose
 nvim-mcp skills list
 
 # Install everything for Codex
