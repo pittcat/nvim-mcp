@@ -1729,3 +1729,620 @@ pub async fn get_screen(
     let page = page_data["page"].clone();
     Ok(envelope(target, page_data, warnings, Some(page)))
 }
+
+/// Maximum explicit color pairs accepted by one contrast check.
+pub const MAX_CONTRAST_PAIRS: usize = 128;
+/// Default WCAG contrast threshold.
+pub const DEFAULT_CONTRAST_THRESHOLD: f64 = 4.5;
+/// Minimum accepted contrast threshold.
+pub const MIN_CONTRAST_THRESHOLD: f64 = 1.0;
+/// Maximum accepted contrast threshold.
+pub const MAX_CONTRAST_THRESHOLD: f64 = 21.0;
+
+/// One explicit foreground/background pair with optional source labels.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ContrastPairRequest {
+    /// Optional caller identifier echoed in the result
+    #[serde(default)]
+    pub id: Option<Value>,
+    /// Optional caller label echoed in the result
+    #[serde(default, alias = "name")]
+    pub label: Option<Value>,
+    /// Foreground color as `#RRGGBB` or `{ color, source, basis }`
+    #[serde(default, alias = "fg")]
+    pub foreground: Option<Value>,
+    /// Background color as `#RRGGBB` or `{ color, source, basis }`
+    #[serde(default, alias = "bg")]
+    pub background: Option<Value>,
+    /// Optional highlight group or scenario name echoed for comparison
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional foreground group name echoed for comparison
+    #[serde(default, alias = "fg_group")]
+    pub foreground_group: Option<String>,
+    /// Optional background group name echoed for comparison
+    #[serde(default, alias = "bg_group")]
+    pub background_group: Option<String>,
+    /// Optional frame identifier echoed for comparison
+    #[serde(default, alias = "frame")]
+    pub frame_id: Option<String>,
+    /// Optional fallback foreground source when no object source is supplied
+    #[serde(default)]
+    pub foreground_source: Option<String>,
+    /// Optional fallback background source when no object source is supplied
+    #[serde(default)]
+    pub background_source: Option<String>,
+}
+
+/// Batch contrast-check request.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ThemeContrastRequest {
+    /// Explicit sRGB foreground/background pairs (maximum 128)
+    pub pairs: Vec<ContrastPairRequest>,
+    /// Contrast threshold between 1 and 21 (default 4.5)
+    #[serde(default)]
+    pub threshold: Option<f64>,
+}
+
+/// WCAG 2.2 relative luminance for an sRGB 24-bit color.
+pub fn relative_luminance(rgb: u32) -> f64 {
+    fn linear(channel: u8) -> f64 {
+        let srgb = f64::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let red = linear(((rgb >> 16) & 0xFF) as u8);
+    let green = linear(((rgb >> 8) & 0xFF) as u8);
+    let blue = linear((rgb & 0xFF) as u8);
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+/// WCAG 2.2 contrast ratio between two sRGB colors using unrounded values.
+pub fn contrast_ratio(first: u32, second: u32) -> f64 {
+    let a = relative_luminance(first);
+    let b = relative_luminance(second);
+    let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+fn parse_hex_rgb(text: &str) -> Result<u32, String> {
+    let trimmed = text.trim();
+    if trimmed.len() != 7 || !trimmed.starts_with('#') {
+        return Err(format!("invalid HEX color '{text}' (expected #RRGGBB)"));
+    }
+    let digits = &trimmed[1..];
+    if !digits.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(format!("invalid HEX color '{text}' (expected #RRGGBB)"));
+    }
+    u32::from_str_radix(digits, 16).map_err(|_| format!("invalid HEX color '{text}'"))
+}
+
+fn normalized_hex(rgb: u32) -> String {
+    format!("#{rgb:06X}")
+}
+
+struct ParsedColor {
+    rgb: Option<u32>,
+    source: String,
+    basis: String,
+    error_kind: Option<&'static str>,
+    reason: Option<String>,
+    original: Value,
+}
+
+fn is_transparent_token(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "" | "none" | "transparent" | "n/a" | "null")
+}
+
+fn parse_contrast_color(
+    input: Option<&Value>,
+    fallback_source: Option<&str>,
+    role: &str,
+) -> ParsedColor {
+    let original = input.cloned().unwrap_or(Value::Null);
+    let default_source = fallback_source
+        .filter(|source| !source.trim().is_empty())
+        .unwrap_or("observed")
+        .to_string();
+    let unknown = |reason: String, source: String, basis: String| ParsedColor {
+        rgb: None,
+        source,
+        basis,
+        error_kind: Some("unknown"),
+        reason: Some(reason),
+        original: original.clone(),
+    };
+    let invalid = |reason: String, source: String, basis: String| ParsedColor {
+        rgb: None,
+        source,
+        basis,
+        error_kind: Some("input_error"),
+        reason: Some(reason),
+        original: original.clone(),
+    };
+    let Some(value) = input else {
+        return unknown(
+            format!("{role} color is missing; an explicit HEX pair is required"),
+            "unknown".to_string(),
+            format!("no {role} color was supplied"),
+        );
+    };
+    if value.is_null() {
+        return unknown(
+            format!("{role} color is missing; an explicit HEX pair is required"),
+            "unknown".to_string(),
+            format!("no {role} color was supplied"),
+        );
+    }
+    match value {
+        Value::String(text) => {
+            if is_transparent_token(text) {
+                return unknown(
+                    format!("{role} color '{text}' is transparent or unset; no HEX is assumed"),
+                    "unknown".to_string(),
+                    format!("{role} input is transparent or unset"),
+                );
+            }
+            match parse_hex_rgb(text) {
+                Ok(rgb) => ParsedColor {
+                    rgb: Some(rgb),
+                    source: default_source,
+                    basis: format!("explicit {role} sRGB HEX input"),
+                    error_kind: None,
+                    reason: None,
+                    original: original.clone(),
+                },
+                Err(reason) => invalid(
+                    reason,
+                    default_source,
+                    format!("{role} input failed HEX validation"),
+                ),
+            }
+        }
+        Value::Object(map) => {
+            let source = map
+                .get("source")
+                .and_then(Value::as_str)
+                .or(fallback_source)
+                .filter(|source| !source.trim().is_empty())
+                .unwrap_or("observed")
+                .to_string();
+            let basis = map
+                .get("basis")
+                .and_then(Value::as_str)
+                .unwrap_or("explicit color input")
+                .to_string();
+            let color_value = map
+                .get("color")
+                .or_else(|| map.get("hex"))
+                .or_else(|| map.get("value"));
+            if source.eq_ignore_ascii_case("unknown") {
+                let reason = map
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| map.get("basis").and_then(Value::as_str))
+                    .unwrap_or("input marks this color source as unknown")
+                    .to_string();
+                return unknown(reason, "unknown".to_string(), basis);
+            }
+            let Some(color_value) = color_value else {
+                return unknown(
+                    format!("{role} color object has no color field"),
+                    source,
+                    basis,
+                );
+            };
+            if color_value.is_null() {
+                return unknown(
+                    format!("{role} color is null; an explicit HEX pair is required"),
+                    source,
+                    basis,
+                );
+            }
+            let Some(text) = color_value.as_str() else {
+                return invalid(
+                    format!("{role} color must be a #RRGGBB string"),
+                    source,
+                    basis,
+                );
+            };
+            if is_transparent_token(text) {
+                return unknown(
+                    format!("{role} color '{text}' is transparent or unset; no HEX is assumed"),
+                    source,
+                    basis,
+                );
+            }
+            match parse_hex_rgb(text) {
+                Ok(rgb) => ParsedColor {
+                    rgb: Some(rgb),
+                    source,
+                    basis,
+                    error_kind: None,
+                    reason: None,
+                    original: original.clone(),
+                },
+                Err(reason) => invalid(reason, source, basis),
+            }
+        }
+        _ => invalid(
+            format!("{role} color must be a #RRGGBB string or object with color/source"),
+            default_source,
+            format!("{role} input is not a color value"),
+        ),
+    }
+}
+
+fn parsed_color_json(color: &ParsedColor) -> Value {
+    let mut object = Map::new();
+    object.insert("input".to_string(), color.original.clone());
+    object.insert(
+        "color".to_string(),
+        color
+            .rgb
+            .map_or(Value::Null, |rgb| json!(normalized_hex(rgb))),
+    );
+    object.insert("source".to_string(), json!(color.source));
+    object.insert("basis".to_string(), json!(color.basis));
+    if let Some(reason) = &color.reason {
+        object.insert("reason".to_string(), json!(reason));
+    }
+    Value::Object(object)
+}
+
+/// Evaluate explicit sRGB foreground/background pairs against WCAG 2.2.
+pub fn check_contrast(request: &ThemeContrastRequest) -> Result<Value, McpError> {
+    if request.pairs.len() > MAX_CONTRAST_PAIRS {
+        return Err(invalid_params(
+            format!("at most {MAX_CONTRAST_PAIRS} contrast pairs may be checked in one batch"),
+            json!({
+                "error_type": "too_many_pairs",
+                "max": MAX_CONTRAST_PAIRS,
+                "count": request.pairs.len(),
+            }),
+        ));
+    }
+    let threshold = request.threshold.unwrap_or(DEFAULT_CONTRAST_THRESHOLD);
+    if !threshold.is_finite()
+        || !(MIN_CONTRAST_THRESHOLD..=MAX_CONTRAST_THRESHOLD).contains(&threshold)
+    {
+        return Err(invalid_params(
+            format!(
+                "contrast threshold must be between {MIN_CONTRAST_THRESHOLD} and {MAX_CONTRAST_THRESHOLD}; got {threshold}"
+            ),
+            json!({
+                "error_type": "invalid_threshold",
+                "threshold": threshold,
+                "min": MIN_CONTRAST_THRESHOLD,
+                "max": MAX_CONTRAST_THRESHOLD,
+            }),
+        ));
+    }
+    let mut results = Vec::with_capacity(request.pairs.len());
+    let mut pass_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut input_error_count = 0usize;
+    for (index, pair) in request.pairs.iter().enumerate() {
+        let foreground = parse_contrast_color(
+            pair.foreground.as_ref(),
+            pair.foreground_source.as_deref(),
+            "foreground",
+        );
+        let background = parse_contrast_color(
+            pair.background.as_ref(),
+            pair.background_source.as_deref(),
+            "background",
+        );
+        let mut object = Map::new();
+        object.insert("index".to_string(), json!(index));
+        if let Some(id) = &pair.id {
+            object.insert("id".to_string(), id.clone());
+        }
+        if let Some(label) = &pair.label {
+            object.insert("label".to_string(), label.clone());
+        }
+        if let Some(group) = &pair.group {
+            object.insert("group".to_string(), json!(group));
+        }
+        if let Some(group) = &pair.foreground_group {
+            object.insert("foreground_group".to_string(), json!(group));
+        }
+        if let Some(group) = &pair.background_group {
+            object.insert("background_group".to_string(), json!(group));
+        }
+        if let Some(frame_id) = &pair.frame_id {
+            object.insert("frame_id".to_string(), json!(frame_id));
+        }
+        object.insert("threshold".to_string(), json!(threshold));
+        object.insert("foreground".to_string(), parsed_color_json(&foreground));
+        object.insert("background".to_string(), parsed_color_json(&background));
+        object.insert(
+            "standard".to_string(),
+            json!("WCAG 2.2 relative luminance and contrast ratio"),
+        );
+        let has_input_error = foreground.error_kind == Some("input_error")
+            || background.error_kind == Some("input_error");
+        if has_input_error {
+            input_error_count += 1;
+            object.insert("status".to_string(), json!("input_error"));
+            object.insert("verdict".to_string(), json!("input_error"));
+            object.insert("pass".to_string(), Value::Null);
+            object.insert("ratio".to_string(), Value::Null);
+            let reason = foreground
+                .reason
+                .clone()
+                .or_else(|| background.reason.clone())
+                .unwrap_or_else(|| "invalid color input".to_string());
+            object.insert("reason".to_string(), json!(reason));
+            object.insert(
+                "basis".to_string(),
+                json!("per-item HEX validation; the batch continues for other pairs"),
+            );
+        } else if let (Some(fg), Some(bg)) = (foreground.rgb, background.rgb) {
+            let ratio = contrast_ratio(fg, bg);
+            let passed = ratio + 1e-12 >= threshold;
+            if passed {
+                pass_count += 1;
+            } else {
+                fail_count += 1;
+            }
+            object.insert("ratio".to_string(), json!(ratio));
+            object.insert(
+                "status".to_string(),
+                json!(if passed { "pass" } else { "fail" }),
+            );
+            object.insert(
+                "verdict".to_string(),
+                json!(if passed { "pass" } else { "fail" }),
+            );
+            object.insert("pass".to_string(), json!(passed));
+            object.insert(
+                "comparison".to_string(),
+                json!(format!(
+                    "ratio {} {} threshold {}",
+                    ratio,
+                    if passed { ">=" } else { "<" },
+                    threshold
+                )),
+            );
+            object.insert(
+                "basis".to_string(),
+                json!("WCAG 2.2 relative luminance and contrast ratio; comparison uses unrounded values"),
+            );
+        } else {
+            unknown_count += 1;
+            object.insert("status".to_string(), json!("unknown"));
+            object.insert("verdict".to_string(), json!("unknown"));
+            object.insert("pass".to_string(), Value::Null);
+            object.insert("ratio".to_string(), Value::Null);
+            let reason = foreground
+                .reason
+                .clone()
+                .or_else(|| background.reason.clone())
+                .unwrap_or_else(|| "foreground or background could not be determined".to_string());
+            object.insert("reason".to_string(), json!(reason));
+            object.insert(
+                "basis".to_string(),
+                json!("insufficient color evidence; no HEX is invented and no pass conclusion is given"),
+            );
+        }
+        results.push(Value::Object(object));
+    }
+    let data = json!({
+        "threshold": threshold,
+        "standard": "WCAG 2.2 relative luminance and contrast ratio",
+        "formula": {
+            "relative_luminance": "linearize each sRGB channel (<=0.04045 -> c/12.92, else ((c+0.055)/1.055)^2.4), then 0.2126*R + 0.7152*G + 0.0722*B",
+            "contrast_ratio": "(L_lighter + 0.05) / (L_darker + 0.05)",
+            "comparison": "unrounded ratio >= threshold",
+        },
+        "threshold_range": { "min": MIN_CONTRAST_THRESHOLD, "max": MAX_CONTRAST_THRESHOLD },
+        "max_pairs": MAX_CONTRAST_PAIRS,
+        "scope_note": "only the supplied explicit sRGB pairs are evaluated; this does not claim theme-wide accessibility compliance",
+        "pairs": results,
+        "summary": {
+            "total": request.pairs.len(),
+            "pass": pass_count,
+            "fail": fail_count,
+            "unknown": unknown_count,
+            "input_error": input_error_count,
+        },
+        "source": "computed",
+        "basis": "WCAG 2.2 relative luminance and contrast ratio definitions",
+    });
+    Ok(envelope(
+        json!({ "kind": "contrast" }),
+        data,
+        Vec::new(),
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    #[test]
+    fn u6_wcag_luminance_and_contrast_formula() {
+        assert!((relative_luminance(0x000000) - 0.0).abs() < 1e-12);
+        assert!((relative_luminance(0xFFFFFF) - 1.0).abs() < 1e-12);
+        assert!((contrast_ratio(0x000000, 0xFFFFFF) - 21.0).abs() < 1e-12);
+        assert!((contrast_ratio(0xFFFFFF, 0x000000) - 21.0).abs() < 1e-12);
+        assert!((contrast_ratio(0x123456, 0x123456) - 1.0).abs() < 1e-12);
+        let grey_white = contrast_ratio(0x777777, 0xFFFFFF);
+        assert!(
+            (4.4..4.5).contains(&grey_white),
+            "#777777 on white should fail 4.5, got {grey_white}"
+        );
+        assert!(
+            (contrast_ratio(0x777777, 0xFFFFFF) - contrast_ratio(0xFFFFFF, 0x777777)).abs() < 1e-12
+        );
+    }
+
+    fn pair(id: &str, fg: Value, bg: Value) -> ContrastPairRequest {
+        ContrastPairRequest {
+            id: Some(json!(id)),
+            label: None,
+            foreground: Some(fg),
+            background: Some(bg),
+            group: None,
+            foreground_group: None,
+            background_group: None,
+            frame_id: None,
+            foreground_source: None,
+            background_source: None,
+        }
+    }
+
+    #[test]
+    fn u6_batch_preserves_ids_sources_and_per_item_errors() {
+        let mut grey = pair("grey", json!("#777777"), json!("#FFFFFF"));
+        grey.group = Some("Comment".to_string());
+        grey.frame_id = Some("sess:exp:g1:f2".to_string());
+        grey.label = Some(json!("before"));
+        let mut ok_grey = pair("grey-at-threshold", json!("#777777"), json!("#FFFFFF"));
+        let _ = &mut ok_grey;
+        let request = ThemeContrastRequest {
+            threshold: Some(4.5),
+            pairs: vec![
+                pair("black-white", json!("#000000"), json!("#FFFFFF")),
+                grey,
+                pair("bad-hex", json!("not-a-hex"), json!("#FFFFFF")),
+                pair("transparent", json!("transparent"), json!("#FFFFFF")),
+                pair(
+                    "unknown-source",
+                    json!({"color": "#000000", "source": "unknown", "reason": "not observed"}),
+                    json!("#FFFFFF"),
+                ),
+                pair(
+                    "inferred",
+                    json!({"color": "#112233", "source": "inferred", "basis": "from frame"}),
+                    json!("#ffffff"),
+                ),
+            ],
+        };
+        let envelope = check_contrast(&request).unwrap();
+        assert_eq!(envelope["data"]["threshold"], json!(4.5));
+        let results = envelope["data"]["pairs"].as_array().unwrap();
+        assert_eq!(results.len(), 6);
+
+        let black = &results[0];
+        assert_eq!(black["id"], json!("black-white"));
+        assert_eq!(black["status"], json!("pass"));
+        assert_eq!(black["pass"], json!(true));
+        assert!((black["ratio"].as_f64().unwrap() - 21.0).abs() < 1e-12);
+
+        let grey = &results[1];
+        assert_eq!(grey["id"], json!("grey"));
+        assert_eq!(grey["group"], json!("Comment"));
+        assert_eq!(grey["frame_id"], json!("sess:exp:g1:f2"));
+        assert_eq!(grey["label"], json!("before"));
+        assert_eq!(grey["status"], json!("fail"));
+        assert_eq!(grey["pass"], json!(false));
+        assert!(
+            grey["basis"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unrounded")
+        );
+
+        let bad = &results[2];
+        assert_eq!(bad["id"], json!("bad-hex"));
+        assert_eq!(bad["status"], json!("input_error"));
+        assert_eq!(bad["pass"], Value::Null);
+        assert_eq!(bad["ratio"], Value::Null);
+        assert!(bad["reason"].as_str().unwrap_or_default().contains("HEX"));
+
+        let transparent = &results[3];
+        assert_eq!(transparent["status"], json!("unknown"));
+        assert_eq!(transparent["pass"], Value::Null);
+        assert_eq!(transparent["ratio"], Value::Null);
+        assert!(
+            transparent["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("transparent")
+        );
+
+        let unknown = &results[4];
+        assert_eq!(unknown["status"], json!("unknown"));
+        assert_eq!(unknown["foreground"]["color"], Value::Null);
+        assert_eq!(unknown["foreground"]["source"], json!("unknown"));
+        assert_eq!(unknown["reason"], json!("not observed"));
+
+        let inferred = &results[5];
+        assert_eq!(inferred["status"], json!("pass"));
+        assert_eq!(inferred["foreground"]["color"], json!("#112233"));
+        assert_eq!(inferred["foreground"]["source"], json!("inferred"));
+        assert_eq!(inferred["background"]["color"], json!("#FFFFFF"));
+        assert_eq!(inferred["background"]["source"], json!("observed"));
+
+        let summary = &envelope["data"]["summary"];
+        assert_eq!(summary["total"], json!(6));
+        assert_eq!(summary["pass"], json!(2));
+        assert_eq!(summary["fail"], json!(1));
+        assert_eq!(summary["unknown"], json!(2));
+        assert_eq!(summary["input_error"], json!(1));
+        assert!(
+            envelope["data"]["scope_note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not claim theme-wide")
+        );
+    }
+
+    #[test]
+    fn u6_threshold_boundary_and_batch_validation() {
+        let grey_white = contrast_ratio(0x777777, 0xFFFFFF);
+        let at_threshold = ThemeContrastRequest {
+            threshold: Some(grey_white),
+            pairs: vec![pair("grey", json!("#777777"), json!("#FFFFFF"))],
+        };
+        let result = check_contrast(&at_threshold).unwrap();
+        assert_eq!(result["data"]["pairs"][0]["status"], json!("pass"));
+        assert_eq!(result["data"]["pairs"][0]["pass"], json!(true));
+
+        let below_four_five = ThemeContrastRequest {
+            threshold: Some(4.5),
+            pairs: vec![pair("grey", json!("#777777"), json!("#FFFFFF"))],
+        };
+        let result = check_contrast(&below_four_five).unwrap();
+        assert_eq!(result["data"]["pairs"][0]["status"], json!("fail"));
+
+        // Swapping foreground and background preserves the ratio.
+        let a = contrast_ratio(0x112233, 0xFEDCBA);
+        let b = contrast_ratio(0xFEDCBA, 0x112233);
+        assert!((a - b).abs() < 1e-12);
+
+        for bad_threshold in [0.5, 0.0, -1.0, 21.5, f64::NAN, f64::INFINITY] {
+            let request = ThemeContrastRequest {
+                threshold: Some(bad_threshold),
+                pairs: vec![pair("black", json!("#000000"), json!("#FFFFFF"))],
+            };
+            let error = check_contrast(&request).unwrap_err();
+            assert_eq!(
+                error.data.as_ref().unwrap()["error_type"],
+                json!("invalid_threshold"),
+                "threshold {bad_threshold}"
+            );
+        }
+
+        let too_many = ThemeContrastRequest {
+            threshold: None,
+            pairs: (0..=MAX_CONTRAST_PAIRS)
+                .map(|index| pair(&format!("p{index}"), json!("#000000"), json!("#FFFFFF")))
+                .collect(),
+        };
+        let error = check_contrast(&too_many).unwrap_err();
+        assert_eq!(
+            error.data.as_ref().unwrap()["error_type"],
+            json!("too_many_pairs")
+        );
+        assert_eq!(error.data.as_ref().unwrap()["max"], json!(128));
+    }
+}

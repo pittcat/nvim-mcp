@@ -1232,6 +1232,12 @@ index values; unknown colors keep a reason instead of inventing a value.
   - Returns `frame_id`, sequence and generation, frame size, validated region, cursor grid coordinates with a note that pixels under the cursor are not inferred, separate `grid_default_colors` and `grid_background`, per-line compressed runs (`col`, `width`, `text`, `hl_id`) and this page's attribute dictionary with resolved foreground, background, special colors, terminal indices, styles and reverse application. Continuation tokens stay bound to the resolved fixed frame and reject parameter changes; new frames never mix into old frame pages. Region boundaries follow `FrameRegion` rules, so a rectangle starting or ending inside a wide-character continuation cell returns `region_boundary`
   - Side effects: none; never triggers terminal synchronization or renews the experiment lease
 
+- **`theme_check_contrast`**: Check explicit color pairs for contrast
+  - Parameters: `pairs` (array, maximum 128), optional `threshold` (1..21, default 4.5)
+  - Each pair accepts `#RRGGBB` strings or objects with `color`, `source`, `basis` and optional `reason`, plus identifier fields (`id`, `label`, `group`, `foreground_group`, `background_group`, `frame_id`) echoed in the result. Sources are preserved and distinguished from `unknown`; transparent, missing or unknown-source colors return `unknown` with a reason and no HEX or pass conclusion. Malformed HEX is a per-item `input_error` and does not affect known pairs in the same batch
+  - Uses WCAG 2.2 relative luminance and contrast ratio definitions with unrounded values; swapping foreground and background keeps the same ratio. An invalid threshold or more than 128 pairs rejects the whole batch before any item is evaluated. Results only evaluate the supplied pairs and never claim theme-wide accessibility compliance
+  - No connection is required and the tool has no side effects
+
 ### Theme tools and tool groups
 
 Theme tools are read-only and require a subscribed connection. They follow

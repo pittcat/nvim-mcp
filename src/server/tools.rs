@@ -1492,6 +1492,21 @@ impl NeovimMcpServer {
         let result = super::theme::get_screen(self, &request).await?;
         super::debug::tool_result(result)
     }
+
+    #[tool(
+        name = "theme_check_contrast",
+        description = "Read-only: evaluate explicit sRGB foreground/background color pairs with WCAG 2.2 relative luminance and contrast ratio using a threshold between 1 and 21 (default 4.5), preserving identifiers, group names, frame ids and source labels; invalid HEX is a per-item input error and insufficient evidence is unknown",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: check contrast", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_check_contrast(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemeContrastRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::check_contrast(&request)?;
+        super::debug::tool_result(result)
+    }
 }
 
 const EDITOR_WINDOW_CLUES_LUA: &str = r#"

@@ -9693,6 +9693,44 @@ async fn theme_get_screen_reads_persistent_frame_colors_and_float() -> TestResul
     assert_eq!(float_attr["foreground"], json!("#A0B0C0"), "{float_attr}");
     assert_eq!(float_attr["background"], json!("#D0E0F0"), "{float_attr}");
 
+    // Frame colors feed the contrast tool; swapping foreground/background
+    // yields the same ratio.
+    let contrast = call(
+        &service,
+        "theme_check_contrast",
+        json!({
+            "pairs": [
+                {
+                    "id": "direct",
+                    "frame_id": frame_id,
+                    "foreground": {
+                        "color": body_attr["foreground"],
+                        "source": body_attr["display"]["foreground"]["source"],
+                        "basis": body_attr["display"]["foreground"]["basis"]
+                    },
+                    "background": {
+                        "color": body_attr["background"],
+                        "source": body_attr["display"]["background"]["source"]
+                    }
+                },
+                {
+                    "id": "swapped",
+                    "frame_id": frame_id,
+                    "foreground": body_attr["background"],
+                    "background": body_attr["foreground"]
+                }
+            ]
+        }),
+    )
+    .await?;
+    let direct = &contrast["data"]["pairs"][0];
+    let swapped = &contrast["data"]["pairs"][1];
+    assert_eq!(direct["status"], swapped["status"], "{contrast}");
+    assert!(
+        (direct["ratio"].as_f64().unwrap() - swapped["ratio"].as_f64().unwrap()).abs() < 1e-12,
+        "{contrast}"
+    );
+
     // Reading the fixed frame by id returns the same frame content.
     let fixed = call(
         &service,

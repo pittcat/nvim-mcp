@@ -7943,3 +7943,110 @@ return { win_valid = win_valid_after, buf_valid = buf_valid_after, cleared = _G.
         Ok(())
     }
 }
+
+#[tokio::test]
+#[traced_test]
+async fn theme_check_contrast_reports_pairs_without_connection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let service = create_mcp_service!();
+    let mut args = Map::new();
+    args.insert(
+        "pairs".to_string(),
+        json!([
+            {
+                "id": "black-on-white",
+                "group": "Normal",
+                "frame_id": "sess:exp:g1:f1",
+                "foreground": {"color": "#000000", "source": "observed", "basis": "frozen frame attribute"},
+                "background": "#FFFFFF"
+            },
+            {
+                "id": "white-on-white",
+                "foreground": "#FFFFFF",
+                "background": "#FFFFFF"
+            },
+            {
+                "id": "grey-on-white",
+                "foreground": "#777777",
+                "background": "#FFFFFF"
+            },
+            {
+                "id": "invalid",
+                "foreground": "#GGGGGG",
+                "background": "#FFFFFF"
+            },
+            {
+                "id": "unknown",
+                "foreground": {"color": null, "source": "unknown", "reason": "no default color"},
+                "background": "#FFFFFF"
+            }
+        ]),
+    );
+    args.insert("threshold".to_string(), json!(4.5));
+    let result = service
+        .call_tool(call_tool_req("theme_check_contrast", Some(args)))
+        .await?;
+    let text = result.content[0].as_text().unwrap().text.clone();
+    let payload: Value = serde_json::from_str(&text)?;
+    assert_eq!(payload["data"]["threshold"], json!(4.5));
+    let pairs = payload["data"]["pairs"].as_array().unwrap();
+    let by_id = |id: &str| {
+        pairs
+            .iter()
+            .find(|pair| pair["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing pair {id}: {payload}"))
+    };
+    assert_eq!(by_id("black-on-white")["status"], json!("pass"));
+    assert_eq!(by_id("black-on-white")["group"], json!("Normal"));
+    assert_eq!(by_id("black-on-white")["frame_id"], json!("sess:exp:g1:f1"));
+    assert_eq!(
+        by_id("black-on-white")["foreground"]["source"],
+        json!("observed")
+    );
+    assert!((by_id("black-on-white")["ratio"].as_f64().unwrap() - 21.0).abs() < 1e-12);
+    assert_eq!(by_id("white-on-white")["status"], json!("fail"));
+    assert!((by_id("white-on-white")["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    assert_eq!(by_id("grey-on-white")["status"], json!("fail"));
+    assert_eq!(by_id("invalid")["status"], json!("input_error"));
+    assert_eq!(by_id("unknown")["status"], json!("unknown"));
+    assert_eq!(by_id("unknown")["pass"], Value::Null);
+    assert_eq!(by_id("unknown")["ratio"], Value::Null);
+    assert!(by_id("unknown")["reason"].as_str().is_some());
+
+    // Swapping the pair yields the same ratio.
+    let mut swapped_args = Map::new();
+    swapped_args.insert(
+        "pairs".to_string(),
+        json!([
+            {"id": "white-on-black", "foreground": "#FFFFFF", "background": "#000000"}
+        ]),
+    );
+    let swapped = service
+        .call_tool(call_tool_req("theme_check_contrast", Some(swapped_args)))
+        .await?;
+    let swapped_text = swapped.content[0].as_text().unwrap().text.clone();
+    let swapped_payload: Value = serde_json::from_str(&swapped_text)?;
+    assert_eq!(swapped_payload["data"]["pairs"][0]["status"], json!("pass"));
+    assert!(
+        (swapped_payload["data"]["pairs"][0]["ratio"]
+            .as_f64()
+            .unwrap()
+            - by_id("black-on-white")["ratio"].as_f64().unwrap())
+        .abs()
+            < 1e-12
+    );
+
+    // An invalid threshold rejects the whole batch before per-item work.
+    let mut bad_threshold = Map::new();
+    bad_threshold.insert("pairs".to_string(), json!([]));
+    bad_threshold.insert("threshold".to_string(), json!(22));
+    assert!(
+        service
+            .call_tool(call_tool_req("theme_check_contrast", Some(bad_threshold)))
+            .await
+            .is_err(),
+        "threshold above 21 must be rejected"
+    );
+    service.cancel().await?;
+    Ok(())
+}
