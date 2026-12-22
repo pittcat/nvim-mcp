@@ -9603,3 +9603,683 @@ mod u4_prompt_tests {
         .await
     }
 }
+
+// =============================================================================
+// Theme screen inspection (U5)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_screen_reads_persistent_frame_colors_and_float() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 10,
+            "cols": 40
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'BODY-TEXT'}); vim.api.nvim_set_hl(0, 'ThemeBody', { fg = 0x102030, bg = 0x405060, bold = true }); local ns = vim.api.nvim_create_namespace('theme_u5_body'); vim.api.nvim_buf_set_extmark(0, ns, 0, 0, { end_row = 0, end_col = 9, hl_group = 'ThemeBody' }); return true"
+            },
+            {
+                "type": "lua",
+                "code": "local b = vim.api.nvim_create_buf(false, true); vim.api.nvim_buf_set_lines(b, 0, -1, false, {'FLOAT'}); vim.api.nvim_set_hl(0, 'ThemeFloat', { fg = 0xA0B0C0, bg = 0xD0E0F0 }); local ns = vim.api.nvim_create_namespace('theme_u5_float'); vim.api.nvim_buf_set_extmark(b, ns, 0, 0, { end_row = 0, end_col = 5, hl_group = 'ThemeFloat' }); vim.api.nvim_open_win(b, false, { relative = 'editor', row = 2, col = 2, width = 12, height = 1, style = 'minimal' }); vim.cmd('redraw!'); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(report["data"]["run"]["completed"], json!(true), "{report}");
+    let result = call(&service, "theme_get_screen", json!({ "experiment_id": id })).await?;
+    let frame_id = result["data"]["frame_id"]
+        .as_str()
+        .expect("frame id")
+        .to_string();
+    assert!(!frame_id.is_empty(), "{result}");
+    assert_eq!(result["data"]["backend"], json!("persistent"));
+    assert_eq!(
+        result["data"]["frame_size"],
+        json!({"width": 40, "height": 10})
+    );
+    assert_eq!(
+        result["data"]["grid_default_colors"]["source"],
+        json!("observed")
+    );
+    assert!(
+        result["data"]["grid_background"]["color"].is_string(),
+        "{result}"
+    );
+    assert!(
+        result["data"]["cursor_note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not inferred"),
+        "{result}"
+    );
+    let lines = result["data"]["lines"].as_array().unwrap();
+    let attributes = result["data"]["attributes"].as_object().unwrap();
+    let find_run = |needle: &str| {
+        lines
+            .iter()
+            .flat_map(|line| line["runs"].as_array().unwrap())
+            .find(|run| run["text"].as_str().unwrap_or_default().contains(needle))
+            .unwrap_or_else(|| panic!("missing run containing {needle}: {result}"))
+    };
+    let body = find_run("BODY");
+    let body_attr = &attributes[&body["hl_id"].to_string()];
+    assert_eq!(body_attr["foreground"], json!("#102030"), "{body_attr}");
+    assert_eq!(body_attr["background"], json!("#405060"), "{body_attr}");
+    assert_eq!(
+        body_attr["display"]["foreground"]["source"],
+        json!("observed")
+    );
+    assert_eq!(body_attr["styles"], json!(["bold"]));
+    let float = find_run("FLOAT");
+    let float_attr = &attributes[&float["hl_id"].to_string()];
+    assert_eq!(float_attr["foreground"], json!("#A0B0C0"), "{float_attr}");
+    assert_eq!(float_attr["background"], json!("#D0E0F0"), "{float_attr}");
+
+    // Reading the fixed frame by id returns the same frame content.
+    let fixed = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "frame_id": frame_id }),
+    )
+    .await?;
+    assert_eq!(fixed["data"]["lines"], result["data"]["lines"]);
+    assert_eq!(fixed["data"]["frame_id"], json!(frame_id));
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_screen_frames_keep_old_colors_and_update_new_frames() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 8,
+            "cols": 30
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'COLOR'}); vim.api.nvim_set_hl(0, 'ThemeBody', { fg = 0x102030, bg = 0x405060 }); local ns = vim.api.nvim_create_namespace('theme_u5_frame'); vim.api.nvim_buf_set_extmark(0, ns, 0, 0, { end_row = 0, end_col = 5, hl_group = 'ThemeBody' }); vim.api.nvim_set_hl(0, 'Normal', { fg = 0xFFFFFF, bg = 0x000000 }); vim.cmd('redraw!'); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(report["data"]["run"]["completed"], json!(true), "{report}");
+    let first = call(&service, "theme_get_screen", json!({ "experiment_id": id })).await?;
+    let first_frame = first["data"]["frame_id"]
+        .as_str()
+        .expect("frame id")
+        .to_string();
+
+    let report2 = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_set_hl(0, 'ThemeBody', { fg = 0xF0E0D0, bg = 0x112233 }); vim.api.nvim_set_hl(0, 'Normal', { fg = 0x111111, bg = 0xFFFFFF }); vim.cmd('redraw!'); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        report2["data"]["run"]["completed"],
+        json!(true),
+        "{report2}"
+    );
+    let latest = call(&service, "theme_get_screen", json!({ "experiment_id": id })).await?;
+    let second_frame = latest["data"]["frame_id"]
+        .as_str()
+        .expect("frame id")
+        .to_string();
+    assert_ne!(first_frame, second_frame);
+
+    // Re-reading the older fixed frame keeps its original colors and defaults.
+    let old = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "frame_id": first_frame }),
+    )
+    .await?;
+    let old_body = old["data"]["lines"][0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["text"] == json!("COLOR"))
+        .expect("COLOR run");
+    let old_attr = &old["data"]["attributes"][&old_body["hl_id"].to_string()];
+    assert_eq!(old_attr["foreground"], json!("#102030"), "{old_attr}");
+    assert_eq!(old_attr["background"], json!("#405060"), "{old_attr}");
+    assert_eq!(
+        old["data"]["grid_default_colors"]["background"],
+        json!("#000000"),
+        "{old}"
+    );
+    assert_eq!(old["data"]["grid_background"]["color"], json!("#000000"));
+
+    // The newer frame carries the redefined colors and default background.
+    let new = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "frame_id": second_frame }),
+    )
+    .await?;
+    let new_body = new["data"]["lines"][0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["text"] == json!("COLOR"))
+        .expect("COLOR run");
+    let new_attr = &new["data"]["attributes"][&new_body["hl_id"].to_string()];
+    assert_eq!(new_attr["foreground"], json!("#F0E0D0"), "{new_attr}");
+    assert_eq!(new_attr["background"], json!("#112233"), "{new_attr}");
+    assert_eq!(
+        new["data"]["grid_default_colors"]["background"],
+        json!("#FFFFFF"),
+        "{new}"
+    );
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_screen_regions_paginate_fixed_frames_without_drift() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 8,
+            "cols": 30
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let report = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'中文ab', 'line-two', 'line-three'}); vim.api.nvim_set_hl(0, 'ThemeWide', { fg = 0xAA0000 }); local ns = vim.api.nvim_create_namespace('theme_u5_wide'); vim.api.nvim_buf_set_extmark(0, ns, 0, 3, { end_row = 0, end_col = 6, hl_group = 'ThemeWide' }); vim.cmd('redraw!'); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(report["data"]["run"]["completed"], json!(true), "{report}");
+    let full_line = call(
+        &service,
+        "theme_get_screen",
+        json!({
+            "experiment_id": id,
+            "region": {"row": 0, "col": 0, "width": 8, "height": 1}
+        }),
+    )
+    .await?;
+    let first_frame = full_line["data"]["frame_id"]
+        .as_str()
+        .expect("frame id")
+        .to_string();
+    let runs = full_line["data"]["lines"][0]["runs"].as_array().unwrap();
+    let wide_first = runs
+        .iter()
+        .find(|run| run["text"] == json!("中"))
+        .expect("中 run");
+    assert_eq!(wide_first["col"], json!(0));
+    assert_eq!(wide_first["width"], json!(2));
+    let wide_second = runs
+        .iter()
+        .find(|run| run["text"] == json!("文"))
+        .expect("文 run");
+    assert_eq!(
+        wide_second["col"],
+        json!(2),
+        "wide glyph column must not drift"
+    );
+    assert_eq!(wide_second["width"], json!(2));
+    let ascii = runs
+        .iter()
+        .find(|run| {
+            run["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("ab"))
+        })
+        .expect("ab run");
+    assert_eq!(ascii["col"], json!(4));
+    assert!(
+        ascii["width"].as_u64().unwrap() >= 2,
+        "ab run covers at least two cells: {ascii}"
+    );
+
+    // Starting at the continuation cell is refused as a region boundary.
+    let boundary = call(
+        &service,
+        "theme_get_screen",
+        json!({
+            "experiment_id": id,
+            "region": {"row": 0, "col": 1, "width": 1, "height": 1}
+        }),
+    )
+    .await
+    .expect_err("continuation cell start must be a boundary error");
+    assert_eq!(
+        boundary
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("region_boundary")),
+        "{boundary:?}"
+    );
+
+    // Starting at the next wide glyph keeps its absolute display column.
+    let after_wide = call(
+        &service,
+        "theme_get_screen",
+        json!({
+            "experiment_id": id,
+            "region": {"row": 0, "col": 2, "width": 2, "height": 1}
+        }),
+    )
+    .await?;
+    assert_eq!(after_wide["data"]["region"]["col"], json!(2));
+    let wide_run = &after_wide["data"]["lines"][0]["runs"][0];
+    assert_eq!(wide_run["col"], json!(2));
+    assert_eq!(wide_run["text"], json!("文"));
+    assert_eq!(wide_run["width"], json!(2));
+    let attr = &after_wide["data"]["attributes"][&wide_run["hl_id"].to_string()];
+    assert_eq!(attr["foreground"], json!("#AA0000"));
+
+    // Pagination binds the resolved frame even when a newer frame arrives.
+    let first_page = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "limit": 1 }),
+    )
+    .await?;
+    let token = first_page["page"]["next_cursor"]
+        .as_str()
+        .expect("screen page token")
+        .to_string();
+    assert_eq!(first_page["data"]["frame_id"], json!(first_frame));
+
+    let report2 = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_buf_set_lines(0, 1, 2, false, {'CHANGED'}); vim.cmd('redraw!'); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        report2["data"]["run"]["completed"],
+        json!(true),
+        "{report2}"
+    );
+    let latest_after = call(&service, "theme_get_screen", json!({ "experiment_id": id })).await?;
+    let second_frame = latest_after["data"]["frame_id"]
+        .as_str()
+        .expect("frame id")
+        .to_string();
+    assert_ne!(first_frame, second_frame);
+
+    let second_page = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "limit": 1, "cursor": token }),
+    )
+    .await?;
+    assert_eq!(
+        second_page["data"]["frame_id"],
+        json!(first_frame),
+        "continuation must read the fixed first frame"
+    );
+    assert_eq!(second_page["data"]["lines"][0]["row"], json!(1));
+    let second_page_text: String = second_page["data"]["lines"][0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|run| run["text"].as_str())
+        .collect();
+    assert!(
+        second_page_text.contains("line-two"),
+        "new frame content must not mix into old frame pages: {second_page}"
+    );
+    assert!(!second_page_text.contains("CHANGED"));
+
+    // Walking every page keeps one frame id and covers the region rows once.
+    let mut cursor: Option<String> = None;
+    let mut rows = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let mut arguments = json!({ "experiment_id": id, "limit": 1 });
+        if let Some(token) = &cursor {
+            arguments["cursor"] = json!(token);
+        }
+        let page = call(&service, "theme_get_screen", arguments).await?;
+        pages += 1;
+        assert!(pages <= 8, "height 8 should finish within 8 pages");
+        assert_eq!(page["data"]["frame_id"], json!(second_frame));
+        for line in array(&page["data"]["lines"]) {
+            rows.push(line["row"].as_u64().unwrap());
+        }
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rows, (0..8).collect::<Vec<u64>>());
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_screen_isolates_sessions_and_reports_capability_and_lease() -> TestResult {
+    let _serial = serial();
+    let service = mcp_service().await;
+    let other_service = mcp_service().await;
+    let created = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 6,
+            "cols": 20
+        }),
+    )
+    .await?;
+    let id = created["data"]["experiment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 6,
+            "cols": 20
+        }),
+    )
+    .await?;
+    let other_id = other["data"]["experiment_id"].as_str().unwrap().to_string();
+    let report = run(
+        &service,
+        &id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'FRAME'}); vim.cmd('redraw!'); return true" },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(report["data"]["run"]["completed"], json!(true), "{report}");
+    let frame_id = report["data"]["run"]["steps"][1]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Cross-session and unknown experiment identifiers return the same
+    // unavailable error so existence is not leaked.
+    let cross_session = call(
+        &other_service,
+        "theme_get_screen",
+        json!({ "experiment_id": id }),
+    )
+    .await
+    .expect_err("other session must not read the experiment");
+    let unknown = call(
+        &other_service,
+        "theme_get_screen",
+        json!({ "experiment_id": "exp-does-not-exist" }),
+    )
+    .await
+    .expect_err("unknown experiment must be unavailable");
+    assert_eq!(cross_session.message, unknown.message);
+    assert_eq!(cross_session.data, unknown.data);
+    assert_eq!(
+        cross_session
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("experiment_unavailable"))
+    );
+
+    // A frame belonging to another experiment in the same session.
+    let cross_experiment = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": other_id, "frame_id": frame_id }),
+    )
+    .await
+    .expect_err("other experiment frame must be rejected");
+    assert_eq!(
+        cross_experiment
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("cross_experiment_frame")),
+        "{cross_experiment:?}"
+    );
+
+    // An older generation reference is stale.
+    let stale_id = frame_id
+        .rsplit_once(":g")
+        .and_then(|(prefix, rest)| {
+            rest.split_once(':').map(|(generation, seq)| {
+                let generation: u64 = generation.parse().unwrap_or(1);
+                format!("{prefix}:g{}:{}", generation.saturating_sub(1), seq)
+            })
+        })
+        .expect("frame id carries generation");
+    let stale = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "frame_id": stale_id }),
+    )
+    .await
+    .expect_err("stale generation must be rejected");
+    assert_eq!(
+        stale.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("stale_generation")),
+        "{stale:?}"
+    );
+
+    // Destroyed experiment reports a closed error inside the same session.
+    destroy(&service, &other_id).await?;
+    let closed = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": other_id }),
+    )
+    .await
+    .expect_err("destroyed experiment must be closed");
+    assert_eq!(
+        closed.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("experiment_closed")),
+        "{closed:?}"
+    );
+
+    // PTY and temporary backends do not provide grid color attributes.
+    for (backend, expected) in [("pty", "pty"), ("temporary", "temporary")] {
+        let experiment = create(
+            &service,
+            json!({
+                "mode": "clean",
+                "ui_backend": backend,
+                "rows": 6,
+                "cols": 20
+            }),
+        )
+        .await?;
+        let experiment_id = experiment["data"]["experiment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let missing = call(
+            &service,
+            "theme_get_screen",
+            json!({ "experiment_id": experiment_id }),
+        )
+        .await
+        .expect_err("backend without color attributes must be rejected");
+        assert_eq!(
+            missing
+                .data
+                .as_ref()
+                .and_then(|data| data.get("error_type")),
+            Some(&json!("unsupported_capability")),
+            "{missing:?}"
+        );
+        assert_eq!(
+            missing.data.as_ref().and_then(|data| data.get("backend")),
+            Some(&json!(expected)),
+            "{missing:?}"
+        );
+        destroy(&service, &experiment_id).await?;
+    }
+
+    // Reading a frame never renews the experiment lease: the sandbox expires
+    // after its TTL even though the screen was read just before the reaper.
+    let lease = create(
+        &service,
+        json!({
+            "mode": "clean",
+            "ui_backend": "persistent",
+            "rows": 6,
+            "cols": 20,
+            "ttl_ms": 600
+        }),
+    )
+    .await?;
+    let lease_id = lease["data"]["experiment_id"].as_str().unwrap().to_string();
+    let lease_run = run(
+        &service,
+        &lease_id,
+        json!([
+            { "type": "lua", "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'LEASE'}); vim.cmd('redraw!'); return true" },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(lease_run["data"]["run"]["completed"], json!(true));
+    let lease_frame = lease_run["data"]["run"]["steps"][1]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let before_reap = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": lease_id, "frame_id": lease_frame }),
+    )
+    .await?;
+    assert_eq!(before_reap["data"]["frame_id"], json!(lease_frame));
+    let listed = call(&service, "debug_sandbox", json!({ "action": "list" })).await?;
+    let lease_entry = listed["data"]["experiments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["experiment_id"] == json!(lease_id))
+        .expect("lease record remains listed until final cleanup");
+    assert_eq!(lease_entry["expired"], json!(true), "{listed}");
+    assert_eq!(lease_entry["reclaimed"], json!(true), "{listed}");
+    let expired = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": lease_id }),
+    )
+    .await
+    .expect_err("expired sandbox must report expiry");
+    assert_eq!(
+        expired
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("experiment_expired")),
+        "{expired:?}"
+    );
+
+    // Evicting the bounded history makes the old fixed frame reference fail
+    // explicitly instead of falling back to a newer frame.
+    let evict = run(
+        &service,
+        &id,
+        json!([
+            {
+                "type": "lua",
+                "code": "for index = 1, 40 do vim.api.nvim_buf_set_lines(0, 0, 1, false, { tostring(index) }); vim.cmd('redraw!'); vim.wait(5) end return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(evict["data"]["run"]["completed"], json!(true), "{evict}");
+    let evicted = call(
+        &service,
+        "theme_get_screen",
+        json!({ "experiment_id": id, "frame_id": frame_id }),
+    )
+    .await
+    .expect_err("evicted frame must fail explicitly");
+    assert_eq!(
+        evicted
+            .data
+            .as_ref()
+            .and_then(|data| data.get("error_type")),
+        Some(&json!("frame_evicted")),
+        "{evicted:?}"
+    );
+
+    destroy(&service, &id).await?;
+    service.cancel().await?;
+    other_service.cancel().await?;
+    Ok(())
+}

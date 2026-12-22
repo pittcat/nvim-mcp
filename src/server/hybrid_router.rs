@@ -425,6 +425,7 @@ impl HybridToolRouter {
                 | "theme_get_highlight"
                 | "theme_get_palette"
                 | "theme_inspect_region"
+                | "theme_get_screen"
         ) {
             return result.map(attach_structured_content);
         }

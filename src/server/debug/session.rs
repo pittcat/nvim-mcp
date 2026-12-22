@@ -206,6 +206,9 @@ pub struct DebugSession {
     recordings: DashMap<String, Arc<RecordingSession>>,
     /// Image evidence owned by this MCP session (KTD9).
     pub artifacts: Arc<ArtifactStore>,
+    /// Experiment identifiers destroyed in this session, used to report a
+    /// closed experiment without leaking other sessions' identifiers.
+    closed_sandboxes: DashMap<String, ()>,
 }
 
 impl Drop for DebugSession {
@@ -274,6 +277,7 @@ impl DebugSession {
             live_grants: DashMap::new(),
             recordings: DashMap::new(),
             artifacts: Arc::new(ArtifactStore::new(session_id_for_artifacts)),
+            closed_sandboxes: DashMap::new(),
         });
 
         // The reaper only keeps a weak reference, so it ends with the session.
@@ -447,7 +451,13 @@ impl DebugSession {
     // ----- sandboxes -----
 
     pub fn insert_sandbox(&self, handle: Arc<SandboxHandle>) {
+        self.closed_sandboxes.remove(&handle.id);
         self.sandboxes.insert(handle.id.clone(), handle);
+    }
+
+    /// Whether this session destroyed the named experiment.
+    pub fn is_closed_sandbox(&self, experiment_id: &str) -> bool {
+        self.closed_sandboxes.contains_key(experiment_id)
     }
 
     pub fn sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
@@ -514,9 +524,17 @@ impl DebugSession {
     }
 
     pub fn remove_sandbox(&self, experiment_id: &str) -> Option<Arc<SandboxHandle>> {
-        self.sandboxes
+        let removed = self
+            .sandboxes
             .remove(experiment_id)
-            .map(|(_, handle)| handle)
+            .map(|(_, handle)| handle);
+        if removed.is_some() {
+            if self.closed_sandboxes.len() >= 256 {
+                self.closed_sandboxes.clear();
+            }
+            self.closed_sandboxes.insert(experiment_id.to_string(), ());
+        }
+        removed
     }
 
     pub fn list_sandboxes(&self) -> Vec<serde_json::Value> {

@@ -140,6 +140,32 @@ later re-read:
   subscribe or cancel your sandbox resources, and errors do not reveal the
   other session's screen or existence.
 
+## Color evidence from fixed frames
+
+- Use `theme_get_screen` for explicit color evidence on a persistent sandbox
+  frame. It reads only experiments owned by the current session, does not
+  trigger terminal synchronization and does not renew the experiment lease.
+  PTY, Kitty, temporary and color-less frames report `unsupported_capability`.
+- Read the returned `frame_id`, `frame_size`, `region`, `cursor`,
+  `grid_default_colors` and `grid_background` separately from `attributes`.
+  Per-line runs carry display columns, widths, text and `hl_id`; the page
+  attribute dictionary resolves each referenced id with foreground/background/
+  special colors, styles and reverse applied last. Missing or undefined ids
+  stay `unknown` with a reason. Cursor evidence is grid coordinates only: do
+  not infer pixels under or around the cursor.
+- `region` uses the same zero-based right-open `FrameRegion` rectangle as
+  screen steps. A rectangle starting or ending inside a wide-character
+  continuation cell returns `region_boundary`, never a silently shifted
+  column.
+- Page with `cursor` only on the resolved fixed frame: the continuation is
+  bound to that frame and its parameters, and a newer frame can never mix into
+  older pages. Frame eviction, stale generations, cross-experiment frames,
+  closed or expired experiments report explicit error types instead of
+  falling back to the latest frame.
+- Existing screen resources keep their text-only payload. Color inspection is
+  a separate tool surface; do not expect `nvim://sandbox/{id}/screen` pages to
+  include attribute dictionaries.
+
 ## Live capture UI scope
 
 `debug_session` with the `ui` capture scope attaches the server's own

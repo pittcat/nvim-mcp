@@ -1649,7 +1649,7 @@ fn parse_bool_field(value: &rmpv::Value, field: &str) -> Result<bool, String> {
 
 fn set_style_flag(attr: &mut HighlightAttr, key: &str, enabled: bool) -> bool {
     let slot = match key {
-        "reverse" => &mut attr.reverse,
+        "reverse" | "inverse" => &mut attr.reverse,
         "bold" => &mut attr.bold,
         "italic" => &mut attr.italic,
         "underline" => &mut attr.underline,

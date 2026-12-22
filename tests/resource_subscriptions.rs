@@ -1255,6 +1255,17 @@ async fn c4_c6_c7_sandbox_screen_resources_and_subscriptions_stdio()
             .unwrap_or_default();
         if text.contains("BURST-100") || Instant::now() >= deadline {
             assert!(text.contains("BURST-100"), "final screen: {text:?}");
+            for key in [
+                "attributes",
+                "grid_default_colors",
+                "grid_background",
+                "color_table",
+            ] {
+                assert!(
+                    final_screen.get(key).is_none(),
+                    "screen resource must not add color payload {key}: {final_screen}"
+                );
+            }
             break;
         }
         sleep(Duration::from_millis(25)).await;

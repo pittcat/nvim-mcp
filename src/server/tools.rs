@@ -1477,6 +1477,21 @@ impl NeovimMcpServer {
         let result = super::theme::inspect_region(self, &request).await?;
         super::debug::tool_result(result)
     }
+
+    #[tool(
+        name = "theme_get_screen",
+        description = "Read-only: read a fixed frame from a persistent sandbox owned by this session, returning the frame id, size, cursor, grid default background, per-line compressed runs with attribute ids and the page attribute dictionary; supports display-cell regions and fixed-frame pagination without renewing the sandbox lease or inferring cursor pixels",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: get screen", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_get_screen(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemeScreenRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::get_screen(self, &request).await?;
+        super::debug::tool_result(result)
+    }
 }
 
 const EDITOR_WINDOW_CLUES_LUA: &str = r#"

@@ -869,3 +869,53 @@ async fn b8_region_wait_timeout_after_resize_never_leaks_outside_text()
     session.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn theme_get_screen_reads_fixed_region_with_attributes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = McpSession::start().await?;
+    let id = create(&mut session, "persistent", 20, 5).await?;
+    let report = run(
+        &mut session,
+        &id,
+        serde_json::json!([
+            {
+                "type": "lua",
+                "code": "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'COLOR-ROW'}); vim.api.nvim_set_hl(0, 'ThemeRegion', { fg = 0x123456, bg = 0x654321 }); local ns = vim.api.nvim_create_namespace('theme_ui_regions'); vim.api.nvim_buf_set_extmark(0, ns, 0, 0, { end_row = 0, end_col = 5, hl_group = 'ThemeRegion' }); return true"
+            },
+            { "type": "screen" }
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        report["data"]["run"]["completed"],
+        serde_json::json!(true),
+        "{report}"
+    );
+    let frame_id = report["data"]["run"]["steps"][1]["result"]["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let screen = session
+        .call(
+            "theme_get_screen",
+            serde_json::json!({
+                "experiment_id": id,
+                "frame_id": frame_id,
+                "region": {"row": 0, "col": 0, "width": 10, "height": 1}
+            }),
+        )
+        .await?;
+    assert_eq!(screen["data"]["frame_id"], serde_json::json!(frame_id));
+    let runs = screen["data"]["lines"][0]["runs"].as_array().unwrap();
+    let run = runs
+        .iter()
+        .find(|run| run["text"] == serde_json::json!("COLOR"))
+        .expect("COLOR run");
+    let attr = &screen["data"]["attributes"][&run["hl_id"].to_string()];
+    assert_eq!(attr["foreground"], serde_json::json!("#123456"));
+    assert_eq!(attr["background"], serde_json::json!("#654321"));
+    destroy(&mut session, &id).await?;
+    session.close().await;
+    Ok(())
+}

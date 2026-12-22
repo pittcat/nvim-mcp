@@ -240,6 +240,12 @@ impl UiBackend {
     pub fn is_terminal(self) -> bool {
         matches!(self, UiBackend::Pty | UiBackend::Kitty)
     }
+
+    /// Only the persistent grid backend freezes highlight attribute
+    /// definitions alongside every frame for explicit color inspection.
+    pub fn supports_color_attributes(self) -> bool {
+        matches!(self, UiBackend::Persistent)
+    }
 }
 
 /// Explicit terminal selection for the `terminal` plan/create field.

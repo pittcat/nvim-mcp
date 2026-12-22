@@ -1044,3 +1044,688 @@ pub async fn inspect_region(
     let envelope_value = limit_region_ranges(envelope_value, budget);
     Ok(envelope_value)
 }
+
+/// Zero-based display-cell rectangle for screen reads.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+pub struct ScreenRegionRequest {
+    /// Zero-based display row
+    pub row: i64,
+    /// Zero-based display column
+    pub col: i64,
+    /// Width in display cells
+    pub width: i64,
+    /// Height in display rows
+    pub height: i64,
+}
+
+/// Read a fixed persistent sandbox screen frame with per-cell attributes.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ThemeScreenRequest {
+    /// Experiment identifier owned by the current MCP session
+    pub experiment_id: String,
+    /// Fixed frame identifier to read back; omit to read the current latest frame
+    pub frame_id: Option<String>,
+    /// Zero-based display-cell rectangle inside the frame; omit for the whole frame
+    pub region: Option<ScreenRegionRequest>,
+    /// Opaque continuation cursor returned by a previous page
+    pub cursor: Option<String>,
+    /// Lines per page (default 50, maximum 200)
+    pub limit: Option<usize>,
+}
+
+const DEFAULT_SCREEN_PAGE_LINES: usize = 50;
+const MAX_SCREEN_PAGE_LINES: usize = 200;
+
+fn screen_unavailable() -> McpError {
+    McpError::invalid_request(
+        "experiment is not available in this session",
+        Some(json!({
+            "error_type": "experiment_unavailable",
+        })),
+    )
+}
+
+fn unsupported_color_screen(backend: &str, reason: &str) -> McpError {
+    McpError::invalid_request(
+        format!("color screen inspection is unavailable for backend '{backend}': {reason}"),
+        Some(json!({
+            "error_type": "unsupported_capability",
+            "capability": "color_attributes",
+            "backend": backend,
+            "reason": reason,
+        })),
+    )
+}
+
+fn history_error_to_mcp(error: crate::neovim::ui::HistoryError) -> McpError {
+    let message = error.message();
+    McpError::invalid_request(message, Some(error.to_json()))
+}
+
+#[allow(clippy::result_large_err)]
+fn color_screen_handle(
+    server: &NeovimMcpServer,
+    experiment_id: &str,
+) -> Result<std::sync::Arc<super::debug::session::SandboxHandle>, McpError> {
+    use super::debug::sandbox::UiBackend;
+    use super::debug::session::SandboxStatus;
+
+    let Some(handle) = server.debug_session.managed_sandbox(experiment_id) else {
+        let Some(record) = server.debug_session.sandbox(experiment_id) else {
+            if server.debug_session.is_closed_sandbox(experiment_id) {
+                return Err(McpError::invalid_request(
+                    format!("experiment '{experiment_id}' is closed and its frames are gone"),
+                    Some(json!({
+                        "error_type": "experiment_closed",
+                        "status": "closed",
+                    })),
+                ));
+            }
+            return Err(screen_unavailable());
+        };
+        let backend = record.spec.ui_backend();
+        if !backend.supports_color_attributes() {
+            return Err(unsupported_color_screen(
+                backend.as_str(),
+                "the persistent UI backend is required for color screen inspection",
+            ));
+        }
+        let (error_type, message) = match record.inner.try_lock() {
+            Ok(inner) => {
+                if inner.sandbox.is_none() || matches!(inner.status, SandboxStatus::Expired) {
+                    (
+                        "experiment_expired",
+                        format!("experiment '{experiment_id}' has expired and its frames are gone"),
+                    )
+                } else {
+                    (
+                        "experiment_closed",
+                        format!("experiment '{experiment_id}' is closed and its frames are gone"),
+                    )
+                }
+            }
+            Err(_) => (
+                "experiment_closed",
+                format!("experiment '{experiment_id}' is not available"),
+            ),
+        };
+        let status = match record.inner.try_lock() {
+            Ok(inner) => inner.status.as_str(),
+            Err(_) => "unavailable",
+        };
+        return Err(McpError::invalid_request(
+            message,
+            Some(json!({ "error_type": error_type, "status": status })),
+        ));
+    };
+    let backend = handle.spec.ui_backend();
+    if !backend.supports_color_attributes() || backend != UiBackend::Persistent {
+        return Err(unsupported_color_screen(
+            backend.as_str(),
+            "the persistent UI backend is required for color screen inspection",
+        ));
+    }
+    Ok(handle)
+}
+
+struct ScreenToken {
+    frame_id: String,
+    offset: usize,
+    frame_tag: String,
+}
+
+fn screen_frame_tag(frame_id: &str, seq: u64, generation: u64) -> String {
+    short_hash(&[frame_id, &seq.to_string(), &generation.to_string()])
+}
+
+fn encode_screen_token(
+    frame_id: &str,
+    seq: u64,
+    generation: u64,
+    params_key: &str,
+    offset: usize,
+) -> String {
+    let params_tag = short_hash(&[params_key]);
+    let frame_tag = screen_frame_tag(frame_id, seq, generation);
+    let mac = short_hash(&[
+        "screen",
+        frame_id,
+        &offset.to_string(),
+        &params_tag,
+        &frame_tag,
+    ]);
+    format!("{frame_id}#{offset}#{params_tag}#{frame_tag}#{mac}")
+}
+
+fn decode_screen_token(token: &str, params_key: &str) -> Result<ScreenToken, McpError> {
+    let invalid = || {
+        invalid_params(
+            "screen continuation cursor is malformed or failed validation; restart the query",
+            json!({
+                "error_type": "invalid_continuation",
+                "reread_required": true,
+            }),
+        )
+    };
+    let parts: Vec<&str> = token.split('#').collect();
+    if parts.len() != 5 {
+        return Err(invalid());
+    }
+    let frame_id = parts[0].to_string();
+    let offset: usize = parts[1].parse().map_err(|_| invalid())?;
+    let params_tag = parts[2];
+    let frame_tag = parts[3].to_string();
+    if params_tag != short_hash(&[params_key]) {
+        return Err(stale_continuation(
+            "query_parameters_changed",
+            "screen query parameters changed since the previous page; re-read from the first page"
+                .to_string(),
+        ));
+    }
+    let expected = short_hash(&[
+        "screen",
+        &frame_id,
+        &offset.to_string(),
+        params_tag,
+        &frame_tag,
+    ]);
+    if parts[4] != expected {
+        return Err(invalid());
+    }
+    Ok(ScreenToken {
+        frame_id,
+        offset,
+        frame_tag,
+    })
+}
+
+fn color_hex(value: Option<u32>) -> Value {
+    value
+        .map(|color| json!(format!("#{color:06X}")))
+        .unwrap_or(Value::Null)
+}
+
+fn attr_style_names(attr: &crate::neovim::ui::grid::HighlightAttr) -> Vec<&'static str> {
+    let mut styles = Vec::new();
+    for (name, enabled) in [
+        ("bold", attr.bold),
+        ("italic", attr.italic),
+        ("underline", attr.underline),
+        ("undercurl", attr.undercurl),
+        ("underdouble", attr.underdouble),
+        ("underdotted", attr.underdotted),
+        ("underdashed", attr.underdashed),
+        ("strikethrough", attr.strikethrough),
+        ("reverse", attr.reverse),
+        ("standout", attr.standout),
+        ("nocombine", attr.nocombine),
+        ("blink", attr.blink),
+        ("dim", attr.dim),
+        ("altfont", attr.altfont),
+    ] {
+        if enabled {
+            styles.push(name);
+        }
+    }
+    styles
+}
+
+fn attr_field_display(value: Option<u32>, default_value: Option<u32>, role: &str) -> Value {
+    if let Some(color) = value {
+        json!({
+            "color": format!("#{color:06X}"),
+            "source": "observed",
+            "basis": "frozen frame highlight attribute definition",
+        })
+    } else if let Some(color) = default_value {
+        json!({
+            "color": format!("#{color:06X}"),
+            "source": "default",
+            "basis": format!("default_colors_set {role}"),
+        })
+    } else {
+        json!({
+            "color": null,
+            "source": "unknown",
+            "basis": format!("attribute does not define {role} and no default color was observed"),
+        })
+    }
+}
+
+fn swapped_display(from: &Value) -> Value {
+    json!({
+        "color": from.get("color").cloned().unwrap_or(Value::Null),
+        "source": from.get("source").cloned().unwrap_or(Value::Null),
+        "basis": format!(
+            "reverse applied to {}",
+            from.get("basis").and_then(Value::as_str).unwrap_or("the other color field")
+        ),
+    })
+}
+
+fn screen_attribute_json(
+    id: u64,
+    attr: Option<&crate::neovim::ui::grid::HighlightAttr>,
+    defaults: Option<crate::neovim::ui::grid::DefaultColors>,
+) -> Value {
+    let Some(attr) = attr else {
+        return json!({
+            "hl_id": id,
+            "defined": false,
+            "source": "unknown",
+            "basis": "frozen frame attribute table",
+            "reason": format!("highlight attribute id {id} has no definition in this frame"),
+        });
+    };
+    let default_foreground = defaults.and_then(|value| value.foreground);
+    let default_background = defaults.and_then(|value| value.background);
+    let default_special = defaults.and_then(|value| value.special);
+    let mut foreground = attr_field_display(attr.foreground, default_foreground, "foreground");
+    let mut background = attr_field_display(attr.background, default_background, "background");
+    let special = attr_field_display(attr.special, default_special, "special");
+    if attr.reverse {
+        let original_foreground = foreground.clone();
+        let original_background = background.clone();
+        foreground = swapped_display(&original_background);
+        background = swapped_display(&original_foreground);
+    }
+    json!({
+        "hl_id": id,
+        "defined": true,
+        "source": "observed",
+        "basis": "highlight attribute definition frozen when the frame was flushed",
+        "foreground": color_hex(attr.foreground),
+        "background": color_hex(attr.background),
+        "special": color_hex(attr.special),
+        "cterm_foreground": attr.cterm_foreground,
+        "cterm_background": attr.cterm_background,
+        "styles": attr_style_names(attr),
+        "reverse": attr.reverse,
+        "blend": attr.blend,
+        "url": attr.url.clone().map_or(Value::Null, Value::String),
+        "display": {
+            "foreground": foreground,
+            "background": background,
+            "special": special,
+            "reverse_applied": attr.reverse,
+            "source": "inferred",
+            "basis": "resolved attribute fields with known default colors; reverse applied last",
+        },
+    })
+}
+
+fn default_colors_json(colors: Option<&crate::neovim::ui::grid::FrameColors>) -> Value {
+    match colors.and_then(|frame| frame.default_colors) {
+        Some(defaults) => json!({
+            "foreground": color_hex(defaults.foreground),
+            "background": color_hex(defaults.background),
+            "special": color_hex(defaults.special),
+            "cterm_foreground": defaults.cterm_foreground,
+            "cterm_background": defaults.cterm_background,
+            "source": "observed",
+            "basis": "default_colors_set frozen at frame flush",
+        }),
+        None => json!({
+            "foreground": null,
+            "background": null,
+            "special": null,
+            "cterm_foreground": null,
+            "cterm_background": null,
+            "source": "unknown",
+            "basis": "default_colors_set was not observed before this frame was flushed",
+        }),
+    }
+}
+
+fn screen_runs_for_region(
+    frame: &crate::neovim::ui::grid::Frame,
+    region: crate::neovim::ui::grid::FrameRegion,
+) -> Vec<Value> {
+    let mut lines = Vec::with_capacity(region.height);
+    for row in region.row..region.row + region.height {
+        let mut runs = Vec::new();
+        let mut col = region.col;
+        let end_col = region.col + region.width;
+        while col < end_col {
+            let Some(first) = frame.cell_at(row, col) else {
+                col += 1;
+                continue;
+            };
+            let hl_id = first.hl_id;
+            let start = col;
+            let mut width = 0usize;
+            let mut text = String::new();
+            while col < end_col {
+                let Some(cell) = frame.cell_at(row, col) else {
+                    break;
+                };
+                if cell.hl_id != hl_id {
+                    break;
+                }
+                if !cell.continuation {
+                    text.push_str(&cell.text);
+                }
+                width += 1;
+                col += 1;
+            }
+            runs.push(json!({
+                "col": start,
+                "width": width,
+                "text": text,
+                "hl_id": hl_id,
+            }));
+        }
+        lines.push(json!({ "row": row, "runs": runs }));
+    }
+    lines
+}
+
+fn screen_attributes_for_lines(
+    frame: &crate::neovim::ui::grid::Frame,
+    lines: &[Value],
+) -> (Value, Value) {
+    use std::collections::BTreeSet;
+
+    let mut ids = BTreeSet::new();
+    for line in lines {
+        if let Some(runs) = line.get("runs").and_then(Value::as_array) {
+            for run in runs {
+                if let Some(id) = run.get("hl_id").and_then(Value::as_u64) {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    let colors = frame.colors.as_ref();
+    let defaults = colors.and_then(|value| value.default_colors);
+    let implicit_zero = crate::neovim::ui::grid::HighlightAttr::default();
+    let mut attributes = Map::new();
+    for id in &ids {
+        let explicit = colors.and_then(|value| value.attributes.get(id));
+        let selected = match explicit {
+            Some(attr) => Some(attr),
+            None if *id == 0 => Some(&implicit_zero),
+            None => None,
+        };
+        let mut entry = screen_attribute_json(*id, selected, defaults);
+        if *id == 0
+            && explicit.is_none()
+            && let Some(object) = entry.as_object_mut()
+        {
+            object.insert(
+                "basis".to_string(),
+                json!("implicit default attribute 0 (no explicit definition)"),
+            );
+        }
+        attributes.insert(id.to_string(), entry);
+    }
+    let mut group_hints = Map::new();
+    if let Some(colors) = colors {
+        for (name, id) in &colors.group_to_attr {
+            if ids.contains(id) {
+                group_hints.insert(name.clone(), json!(id));
+            }
+        }
+    }
+    (Value::Object(attributes), Value::Object(group_hints))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_page_data(
+    experiment_id: &str,
+    backend: &str,
+    frame: &crate::neovim::ui::grid::Frame,
+    region: crate::neovim::ui::grid::FrameRegion,
+    page_lines: Vec<Value>,
+    token: Option<&str>,
+    total_lines: usize,
+    offset: usize,
+    limit: usize,
+    returned_lines: usize,
+) -> Value {
+    let (attributes, group_hints) = screen_attributes_for_lines(frame, &page_lines);
+    let defaults_json = default_colors_json(frame.colors.as_ref());
+    let background_color = frame
+        .colors
+        .as_ref()
+        .and_then(|colors| colors.default_colors)
+        .and_then(|defaults| defaults.background)
+        .map(|color| format!("#{color:06X}"))
+        .map_or(Value::Null, Value::String);
+    let background_source = if background_color.is_null() {
+        "unknown"
+    } else {
+        "default_colors_set"
+    };
+    let cursor = if frame.cursor_available {
+        json!({ "row": frame.cursor.row, "col": frame.cursor.col })
+    } else {
+        Value::Null
+    };
+    let color_table = frame.colors.as_ref().map(|colors| {
+        json!({
+            "complete": colors.complete,
+            "missing_ids": colors.missing_ids,
+            "reason": colors.reason,
+        })
+    });
+    let token_value = token.map_or(Value::Null, |value| json!(value));
+    json!({
+        "experiment_id": experiment_id,
+        "backend": backend,
+        "frame_id": frame.frame_id,
+        "seq": frame.seq,
+        "generation": frame.generation,
+        "source": frame.source,
+        "basis": frame.basis,
+        "frame_size": { "width": frame.width, "height": frame.height },
+        "region": region.to_json(),
+        "coordinate_system": "zero_based_display_cells_right_open",
+        "cursor": cursor,
+        "cursor_available": frame.cursor_available,
+        "cursor_note": "grid cursor coordinates only; pixels under or around the cursor are not inferred",
+        "columns_source": frame.columns_source,
+        "mode": frame.mode,
+        "grid_default_colors": defaults_json,
+        "grid_background": {
+            "color": background_color,
+            "source": background_source,
+            "basis": "grid background from frozen default_colors_set; per-cell backgrounds are in attributes",
+        },
+        "color_table": color_table,
+        "attributes": attributes,
+        "group_hints": group_hints,
+        "lines": page_lines,
+        "total_lines": total_lines,
+        "next_cursor": token_value,
+        "complete": token.is_none(),
+        "page": {
+            "frame_id": frame.frame_id,
+            "cursor": offset,
+            "limit": limit,
+            "returned": returned_lines,
+            "total": total_lines,
+            "next_cursor": token,
+            "next_line": (token.is_some()).then_some(offset + returned_lines),
+            "complete": token.is_none(),
+            "scope": "frame",
+            "note": "pages always read this fixed frame reference",
+        },
+    })
+}
+
+/// Read a fixed frame from a persistent sandbox without touching its lease.
+pub async fn get_screen(
+    server: &NeovimMcpServer,
+    request: &ThemeScreenRequest,
+) -> Result<Value, McpError> {
+    let limit = request
+        .limit
+        .unwrap_or(DEFAULT_SCREEN_PAGE_LINES)
+        .clamp(1, MAX_SCREEN_PAGE_LINES);
+    let handle = color_screen_handle(server, &request.experiment_id)?;
+    let backend = handle.spec.ui_backend().as_str();
+    let region_key = match &request.region {
+        Some(region) => format!(
+            "{},{},{},{}",
+            region.row, region.col, region.width, region.height
+        ),
+        None => "full".to_string(),
+    };
+    let params_key = format!("region={region_key};limit={limit}");
+    let decoded_token = match &request.cursor {
+        Some(token) => Some(decode_screen_token(token, &params_key)?),
+        None => None,
+    };
+    let frame = if let Some(token) = &decoded_token {
+        if let Some(requested) = &request.frame_id
+            && requested != &token.frame_id
+        {
+            return Err(stale_continuation(
+                "frame_parameter_changed",
+                "frame_id differs from the frame bound by the continuation cursor; re-read from the first page"
+                    .to_string(),
+            ));
+        }
+        handle
+            .ui
+            .get(&token.frame_id)
+            .map_err(history_error_to_mcp)?
+    } else if let Some(frame_id) = &request.frame_id {
+        handle.ui.get(frame_id).map_err(history_error_to_mcp)?
+    } else {
+        handle.ui.latest().map_err(history_error_to_mcp)?
+    };
+    if let Some(token) = &decoded_token {
+        let expected_tag = screen_frame_tag(&frame.frame_id, frame.seq, frame.generation);
+        if expected_tag != token.frame_tag {
+            return Err(stale_continuation(
+                "frame_identity_changed",
+                "the frame bound by the continuation cursor changed identity; re-read from the first page"
+                    .to_string(),
+            ));
+        }
+    }
+    let Some(frame_colors) = frame.colors.as_ref() else {
+        return Err(unsupported_color_screen(
+            backend,
+            "this frame carries no grid attribute table (terminal frames do not provide color data)",
+        ));
+    };
+    let region = match &request.region {
+        Some(region) => frame
+            .validate_region(region.row, region.col, region.width, region.height)
+            .map_err(|error| {
+                McpError::invalid_params(
+                    error.message().to_string(),
+                    Some(json!({ "error_type": error.code() })),
+                )
+            })?,
+        None => crate::neovim::ui::grid::FrameRegion {
+            row: 0,
+            col: 0,
+            width: usize::from(frame.width),
+            height: usize::from(frame.height),
+        },
+    };
+    let all_lines = screen_runs_for_region(&frame, region);
+    let total_lines = all_lines.len();
+    let start = decoded_token
+        .as_ref()
+        .map(|token| token.offset)
+        .unwrap_or(0);
+    if start > total_lines {
+        return Err(invalid_params(
+            "screen continuation cursor points past the region",
+            json!({ "error_type": "invalid_continuation", "reread_required": true }),
+        ));
+    }
+    let target = json!({
+        "experiment_id": request.experiment_id,
+        "backend": backend,
+        "frame_id": frame.frame_id,
+    });
+    let mut warnings: Vec<String> = frame_colors.warnings.clone();
+    if !frame_colors.complete {
+        warnings.push(format!(
+            "frame color table is incomplete: {}",
+            frame_colors
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("missing attribute ids {:?}", frame_colors.missing_ids))
+        ));
+    }
+    let mut page_lines: Vec<Value> = Vec::new();
+    let mut index = start;
+    let mut last_token: Option<String> = None;
+    let budget = THEME_TEXT_BUDGET.min(MAX_RESPONSE_BYTES.saturating_sub(1024));
+    while index < total_lines && page_lines.len() < limit {
+        page_lines.push(all_lines[index].clone());
+        let next_offset = index + 1;
+        let token = (next_offset < total_lines).then(|| {
+            encode_screen_token(
+                &frame.frame_id,
+                frame.seq,
+                frame.generation,
+                &params_key,
+                next_offset,
+            )
+        });
+        let page_data = screen_page_data(
+            &request.experiment_id,
+            backend,
+            &frame,
+            region,
+            page_lines.clone(),
+            token.as_deref(),
+            total_lines,
+            start,
+            limit,
+            page_lines.len(),
+        );
+        let page_info = page_data["page"].clone();
+        let trial = envelope(target.clone(), page_data, warnings.clone(), Some(page_info));
+        if json_len(&trial) > budget {
+            if page_lines.len() == 1 {
+                return Err(record_too_large(
+                    "the first screen line does not fit the response budget",
+                ));
+            }
+            page_lines.pop();
+            break;
+        }
+        last_token = token;
+        index = next_offset;
+    }
+    if page_lines.is_empty() && start < total_lines {
+        return Err(record_too_large("no screen line fit the response budget"));
+    }
+    let next_offset = start + page_lines.len();
+    let token = if next_offset < total_lines {
+        last_token.or_else(|| {
+            Some(encode_screen_token(
+                &frame.frame_id,
+                frame.seq,
+                frame.generation,
+                &params_key,
+                next_offset,
+            ))
+        })
+    } else {
+        None
+    };
+    let page_data = screen_page_data(
+        &request.experiment_id,
+        backend,
+        &frame,
+        region,
+        page_lines,
+        token.as_deref(),
+        total_lines,
+        start,
+        limit,
+        next_offset.min(total_lines) - start,
+    );
+    let page = page_data["page"].clone();
+    Ok(envelope(target, page_data, warnings, Some(page)))
+}
