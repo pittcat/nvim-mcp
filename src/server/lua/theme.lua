@@ -270,6 +270,7 @@ local function resolve_definition(group)
         chain = chain,
         cycle = false,
         truncated = false,
+        raw = current,
         definition = fmt_def(current),
         source = "observed",
         basis = "nvim_get_hl(0, { create = false, link = true }) followed to the final definition",
@@ -975,8 +976,433 @@ local function inspect_cursor()
     return { data = data, warnings = warnings }
 end
 
+local function sorted_keys(map)
+    local keys = {}
+    for key in pairs(map) do
+        table.insert(keys, key)
+    end
+    table.sort(keys, function(a, b)
+        return tostring(a) < tostring(b)
+    end)
+    return keys
+end
+
+local function canonical_value(value)
+    if value == vim.NIL then
+        return "null"
+    end
+    local value_type = type(value)
+    if value_type == "table" then
+        if vim.islist(value) then
+            local parts = {}
+            for _, item in ipairs(value) do
+                table.insert(parts, canonical_value(item))
+            end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local parts = {}
+        for _, key in ipairs(sorted_keys(value)) do
+            table.insert(parts, tostring(key) .. "=" .. canonical_value(value[key]))
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return value_type .. ":" .. tostring(value)
+end
+
+local function resolve_from_table(all, group)
+    local raw = all[group]
+    if raw == nil then
+        return {
+            known = false,
+            chain = { group },
+            cycle = false,
+            truncated = false,
+            missing_target = group,
+            reason = string.format("highlight group '%s' is not defined", group),
+            raw = vim.NIL,
+        }
+    end
+    local chain = { group }
+    local seen = { [group] = true }
+    local current = raw
+    local cycle = false
+    local truncated = false
+    local depth = 0
+    while type(current.link) == "string" and current.link ~= "" do
+        local target = current.link
+        if seen[target] then
+            table.insert(chain, target)
+            cycle = true
+            break
+        end
+        if depth >= MAX_LINK_DEPTH then
+            truncated = true
+            break
+        end
+        depth = depth + 1
+        seen[target] = true
+        table.insert(chain, target)
+        local next_raw = all[target]
+        if next_raw == nil then
+            return {
+                known = false,
+                chain = chain,
+                cycle = false,
+                truncated = false,
+                missing_target = target,
+                reason = string.format("link target '%s' is not defined", target),
+                raw = raw,
+            }
+        end
+        current = next_raw
+    end
+    if cycle then
+        return {
+            known = false,
+            chain = chain,
+            cycle = true,
+            truncated = false,
+            reason = "highlight link cycle detected; the final definition is unknown",
+            raw = raw,
+        }
+    end
+    if truncated then
+        return {
+            known = false,
+            chain = chain,
+            cycle = false,
+            truncated = true,
+            reason = string.format(
+                "highlight link chain exceeds %d levels; the final definition is unknown",
+                MAX_LINK_DEPTH
+            ),
+            raw = raw,
+        }
+    end
+    return {
+        known = true,
+        chain = chain,
+        cycle = false,
+        truncated = false,
+        target = chain[#chain],
+        raw = raw,
+        definition = fmt_def(current),
+    }
+end
+
+local function get_highlight()
+    local names = opt(params.names)
+    if type(names) ~= "table" then
+        return fail("invalid_params", "names must be an array of highlight group names")
+    end
+    local groups = {}
+    for _, name in ipairs(names) do
+        if type(name) ~= "string" or name == "" then
+            table.insert(groups, {
+                group = name == nil and vim.NIL or name,
+                known = false,
+                exists = vim.NIL,
+                chain = {},
+                cycle = false,
+                truncated = false,
+                source = "unknown",
+                basis = "input validation",
+                reason = "highlight group name must be a non-empty string",
+                definition = vim.NIL,
+                display = vim.NIL,
+            })
+        else
+            table.insert(groups, detailed_definition(name))
+        end
+    end
+    return {
+        data = {
+            groups = groups,
+            default_colors = default_colors(),
+            source = "observed",
+            basis = "nvim_get_hl(0, { create = false, link = true }) per requested group",
+        },
+        warnings = warnings,
+    }
+end
+
+local PALETTE_ROLES = { "foreground", "background", "special" }
+
+local function empty_usages()
+    local usages = {}
+    for _, role in ipairs(PALETTE_ROLES) do
+        usages[role] = { direct = {}, aliases = {} }
+    end
+    return usages
+end
+
+local function sort_group_refs(list)
+    table.sort(list, function(a, b)
+        if a.group ~= b.group then
+            return a.group < b.group
+        end
+        return tostring(a.role or "") < tostring(b.role or "")
+    end)
+end
+
+local function get_palette()
+    local all = all_groups()
+    if not all then
+        return fail("collect_failed", "nvim_get_hl(0, {}) is unavailable")
+    end
+    local groups = sorted_keys(all)
+
+    -- Canonical digest of the global table used to bind continuation pages.
+    local digest_lines = {}
+    for _, group in ipairs(groups) do
+        table.insert(digest_lines, tostring(group) .. "=" .. canonical_value(all[group]))
+    end
+    local digest = vim.fn.sha256(table.concat(digest_lines, "\n"))
+
+    local rgb = {}
+    local cterm = {}
+    local unresolved = {}
+    local uncolored = {}
+    local links = {}
+    local target_rgb_roles = {}
+    local target_cterm_roles = {}
+
+    for _, group in ipairs(groups) do
+        local raw = all[group]
+        if type(raw) ~= "table" then
+            raw = vim.empty_dict()
+        end
+        if type(raw.link) == "string" and raw.link ~= "" then
+            local info = resolve_from_table(all, group)
+            if info.known then
+                links[group] = info
+            else
+                table.insert(unresolved, {
+                    kind = "unresolved_link",
+                    group = group,
+                    chain = info.chain,
+                    cycle = info.cycle,
+                    truncated = info.truncated,
+                    target = info.missing_target or vim.NIL,
+                    source = "unknown",
+                    basis = "global highlight table link chain",
+                    reason = info.reason,
+                })
+            end
+        end
+    end
+
+    for _, group in ipairs(groups) do
+        local raw = all[group]
+        if type(raw) ~= "table" then
+            raw = vim.empty_dict()
+        end
+        if not (type(raw.link) == "string" and raw.link ~= "") then
+            local definition = fmt_def(raw)
+            local background_defined = is_color(definition.bg)
+            local ref = {
+                group = group,
+                source = "observed",
+                basis = "nvim_get_hl(0, {}) global definition",
+                styles = definition.styles,
+                reverse = definition.reverse,
+                background_defined = background_defined,
+                background_note = background_defined and vim.NIL
+                    or "background is not defined by this group (transparent or inherited); no HEX is assumed",
+            }
+            local used_color = false
+            local used_cterm = false
+            local rgb_roles = {}
+            local cterm_roles = {}
+
+            local function add_rgb(role, color)
+                if not is_color(color) then
+                    return
+                end
+                used_color = true
+                rgb_roles[role] = color
+                local record = rgb[color]
+                if not record then
+                    record = {
+                        kind = "rgb",
+                        color = color,
+                        usages = empty_usages(),
+                        source = "observed",
+                        basis = "global highlight definition colors deduplicated by RGB value",
+                    }
+                    rgb[color] = record
+                end
+                local item = vim.tbl_extend("force", {}, ref, { role = role })
+                table.insert(record.usages[role].direct, item)
+            end
+
+            local function add_cterm(role, index)
+                if type(index) ~= "number" then
+                    return
+                end
+                used_cterm = true
+                cterm_roles[role] = index
+                local key = tostring(index)
+                local record = cterm[key]
+                if not record then
+                    record = {
+                        kind = "cterm_index",
+                        cterm_index = index,
+                        color = vim.NIL,
+                        usages = empty_usages(),
+                        source = "observed",
+                        basis = "terminal color indices are kept separate from RGB values",
+                    }
+                    cterm[key] = record
+                end
+                local item = vim.tbl_extend("force", {}, ref, { role = role })
+                table.insert(record.usages[role].direct, item)
+            end
+
+            add_rgb("foreground", definition.fg)
+            add_rgb("background", definition.bg)
+            add_rgb("special", definition.sp)
+            add_cterm("foreground", definition.cterm_fg)
+            add_cterm("background", definition.cterm_bg)
+            target_rgb_roles[group] = rgb_roles
+            target_cterm_roles[group] = cterm_roles
+            if not used_color and not used_cterm then
+                table.insert(uncolored, {
+                    group = group,
+                    styles = definition.styles,
+                    reason = "group defines no RGB or terminal color; only styles or no attributes",
+                    source = "observed",
+                    basis = "nvim_get_hl(0, {}) global definition",
+                })
+            end
+        end
+    end
+
+    for _, alias_group in ipairs(sorted_keys(links)) do
+        local info = links[alias_group]
+        local target = info.target
+        local rgb_roles = target_rgb_roles[target] or {}
+        local cterm_roles = target_cterm_roles[target] or {}
+        for role, color in pairs(rgb_roles) do
+            local record = rgb[color]
+            if record then
+                table.insert(record.usages[role].aliases, {
+                    group = alias_group,
+                    target = target,
+                    via = info.chain[2] or target,
+                    chain = info.chain,
+                    source = "observed",
+                    basis = "group links to a definition that uses this color",
+                })
+            end
+        end
+        for role, index in pairs(cterm_roles) do
+            local record = cterm[tostring(index)]
+            if record then
+                table.insert(record.usages[role].aliases, {
+                    group = alias_group,
+                    target = target,
+                    via = info.chain[2] or target,
+                    chain = info.chain,
+                    source = "observed",
+                    basis = "group links to a definition that uses this terminal index",
+                })
+            end
+        end
+    end
+
+    local function finalize_record(record)
+        for _, role in ipairs(PALETTE_ROLES) do
+            local usage = record.usages[role]
+            sort_group_refs(usage.direct)
+            sort_group_refs(usage.aliases)
+        end
+        local direct_names = {}
+        local direct_seen = {}
+        local aliases = {}
+        local alias_seen = {}
+        for _, role in ipairs(PALETTE_ROLES) do
+            for _, item in ipairs(record.usages[role].direct) do
+                if not direct_seen[item.group] then
+                    direct_seen[item.group] = true
+                    table.insert(direct_names, item.group)
+                end
+            end
+            for _, item in ipairs(record.usages[role].aliases) do
+                if not alias_seen[item.group] then
+                    alias_seen[item.group] = true
+                    table.insert(aliases, {
+                        group = item.group,
+                        target = item.target,
+                        via = item.via,
+                        chain = item.chain,
+                        source = item.source,
+                        basis = item.basis,
+                    })
+                end
+            end
+        end
+        table.sort(direct_names)
+        table.sort(aliases, function(a, b)
+            return a.group < b.group
+        end)
+        record.direct_groups = direct_names
+        record.linked_groups = aliases
+        return record
+    end
+
+    local rgb_records = {}
+    for _, color in ipairs(sorted_keys(rgb)) do
+        table.insert(rgb_records, finalize_record(rgb[color]))
+    end
+    local cterm_indices = {}
+    for key in pairs(cterm) do
+        table.insert(cterm_indices, tonumber(key))
+    end
+    table.sort(cterm_indices)
+    local cterm_records = {}
+    for _, index in ipairs(cterm_indices) do
+        table.insert(cterm_records, finalize_record(cterm[tostring(index)]))
+    end
+    table.sort(unresolved, function(a, b)
+        return a.group < b.group
+    end)
+
+    local entries = {}
+    for _, record in ipairs(rgb_records) do
+        table.insert(entries, record)
+    end
+    for _, record in ipairs(cterm_records) do
+        table.insert(entries, record)
+    end
+    for _, record in ipairs(unresolved) do
+        table.insert(entries, record)
+    end
+
+    return {
+        data = {
+            entries = entries,
+            group_count = #groups,
+            color_count = #rgb_records,
+            cterm_index_count = #cterm_records,
+            unresolved_link_count = #unresolved,
+            uncolored_groups = uncolored,
+            default_colors = default_colors(),
+            digest = digest,
+            scope = "current global highlight table",
+            source = "observed",
+            basis = "nvim_get_hl(0, {}) grouped by color, usage and group name",
+        },
+        warnings = warnings,
+    }
+end
+
 local op = opt(params.op) or "inspect_cursor"
 if op == "inspect_cursor" then
     return inspect_cursor()
+elseif op == "get_highlight" then
+    return get_highlight()
+elseif op == "get_palette" then
+    return get_palette()
 end
 return fail("invalid_params", "unknown op: " .. tostring(op))

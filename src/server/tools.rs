@@ -1432,6 +1432,36 @@ impl NeovimMcpServer {
         let result = super::theme::inspect_cursor(self, &request).await?;
         super::debug::tool_result(result)
     }
+
+    #[tool(
+        name = "theme_get_highlight",
+        description = "Read-only: batch query highlight group definitions by name, returning raw definitions, link chains, resolved foreground/background/special colors and text styles; missing or unresolved groups are explained per item",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: get highlight", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_get_highlight(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemeHighlightRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::get_highlight(self, &request).await?;
+        super::debug::tool_result(result)
+    }
+
+    #[tool(
+        name = "theme_get_palette",
+        description = "Read-only: enumerate the current global highlight table deduplicated by color and classified by usage, with direct groups, real link aliases, terminal indices and a continuation cursor bound to query parameters, connection generation and definition digest",
+        output_schema = crate::server::debug::structured_output_schema(),
+        annotations(title = "Theme: get palette", read_only_hint = true)
+    )]
+    #[instrument(skip_all)]
+    pub async fn theme_get_palette(
+        &self,
+        Parameters(request): Parameters<super::theme::ThemePaletteRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = super::theme::get_palette(self, &request).await?;
+        super::debug::tool_result(result)
+    }
 }
 
 const EDITOR_WINDOW_CLUES_LUA: &str = r#"

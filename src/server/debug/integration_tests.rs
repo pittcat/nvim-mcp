@@ -2561,3 +2561,431 @@ async fn theme_inspect_cursor_rejects_disconnected_and_old_probe_still_works() -
     );
     Ok(())
 }
+
+// =============================================================================
+// Theme highlight resolution and palette (U2)
+// =============================================================================
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_highlight_resolves_aliases_missing_and_keeps_group_set() -> TestResult {
+    let live = live("NONE").await;
+    let before = lua(
+        &live,
+        r#"
+        vim.api.nvim_set_hl(0, "BatchAlias", { link = "BatchTarget" })
+        vim.api.nvim_set_hl(0, "BatchTarget", { fg = 0x000000, bold = true })
+        vim.api.nvim_set_hl(0, "BatchSelf", { link = "BatchSelf" })
+        for index = 0, 17 do
+            local target = index == 17 and "BatchTarget" or ("BatchDeep" .. (index + 1))
+            vim.api.nvim_set_hl(0, "BatchDeep" .. index, { link = target })
+        end
+        vim.api.nvim_set_hl(0, "BatchTransparent", { fg = 0x112233, bg = "NONE" })
+        vim.api.nvim_set_hl(0, "BatchCtermOnly", { ctermfg = 2 })
+        local names = {}
+        for name in pairs(vim.api.nvim_get_hl(0, {})) do
+            table.insert(names, name)
+        end
+        table.sort(names)
+        return names
+        "#,
+    )
+    .await;
+    let names = [
+        "BatchAlias",
+        "BatchTarget",
+        "BatchMissing",
+        "BatchSelf",
+        "BatchDeep0",
+        "BatchTransparent",
+        "BatchCtermOnly",
+    ];
+    let result = call(
+        &live.service,
+        "theme_get_highlight",
+        json!({ "connection_id": live.id, "names": names }),
+    )
+    .await?;
+    let groups = array(&result["data"]["groups"]);
+    assert_eq!(groups.len(), names.len());
+
+    let alias = find(groups, |item| item["group"] == json!("BatchAlias"));
+    assert_eq!(alias["known"], json!(true));
+    assert_eq!(alias["chain"], json!(["BatchAlias", "BatchTarget"]));
+    assert_eq!(alias["link"], json!("BatchTarget"));
+    assert_eq!(alias["definition"]["fg"], json!("#000000"));
+    assert_eq!(alias["definition"]["bold"], json!(true));
+    assert_eq!(alias["definition"]["bg"], Value::Null);
+    assert_eq!(alias["raw"]["fg"], json!(0));
+    assert_eq!(alias["raw"]["bold"], json!(true));
+    assert_eq!(alias["display"]["foreground"]["color"], json!("#000000"));
+    assert_eq!(alias["display"]["foreground"]["source"], json!("observed"));
+
+    let missing = find(groups, |item| item["group"] == json!("BatchMissing"));
+    assert_eq!(missing["known"], json!(false));
+    assert_eq!(missing["exists"], json!(false));
+    assert!(
+        missing["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not defined"),
+        "{missing}"
+    );
+
+    let cycle = find(groups, |item| item["group"] == json!("BatchSelf"));
+    assert_eq!(cycle["known"], json!(false));
+    assert_eq!(cycle["cycle"], json!(true));
+    assert_eq!(cycle["chain"], json!(["BatchSelf", "BatchSelf"]));
+    assert!(
+        cycle["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cycle"),
+        "{cycle}"
+    );
+
+    let deep = find(groups, |item| item["group"] == json!("BatchDeep0"));
+    assert_eq!(deep["known"], json!(false));
+    assert_eq!(deep["truncated"], json!(true));
+    assert_eq!(deep["cycle"], json!(false));
+    assert!(
+        deep["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeds 16 levels"),
+        "{deep}"
+    );
+
+    let transparent = find(groups, |item| item["group"] == json!("BatchTransparent"));
+    assert_eq!(transparent["known"], json!(true));
+    assert_eq!(transparent["definition"]["fg"], json!("#112233"));
+    assert_eq!(transparent["definition"]["bg"], Value::Null);
+    assert_eq!(
+        transparent["display"]["background"]["source"],
+        json!("default")
+    );
+    assert!(
+        transparent["display"]["background"]["basis"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Normal"),
+        "{transparent}"
+    );
+
+    let cterm = find(groups, |item| item["group"] == json!("BatchCtermOnly"));
+    assert_eq!(cterm["known"], json!(true));
+    assert_eq!(cterm["definition"]["fg"], Value::Null);
+    assert_eq!(cterm["definition"]["cterm_fg"], json!(2));
+    assert_eq!(cterm["raw"]["ctermfg"], json!(2));
+    assert_eq!(cterm["display"]["foreground"]["source"], json!("default"));
+
+    let after = lua(
+        &live,
+        r#"
+        local names = {}
+        for name in pairs(vim.api.nvim_get_hl(0, {})) do
+            table.insert(names, name)
+        end
+        table.sort(names)
+        return names
+        "#,
+    )
+    .await;
+    assert_eq!(before, after, "highlight queries must not create groups");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_palette_dedups_colors_and_distinguishes_links() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        r#"
+        vim.api.nvim_set_hl(0, "SharedRed", { fg = 0xff0000, bg = 0xff0000, sp = 0xff0000, bold = true })
+        vim.api.nvim_set_hl(0, "RedAlias", { link = "SharedRed" })
+        vim.api.nvim_set_hl(0, "SameRedIndependent", { fg = 0xff0000 })
+        vim.api.nvim_set_hl(0, "TransparentBgGroup", { fg = 0x112233, bg = "NONE" })
+        vim.api.nvim_set_hl(0, "CtermOnlyGroup", { ctermfg = 2 })
+        "#,
+    )
+    .await;
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let mut arguments = json!({ "connection_id": live.id, "limit": 200 });
+        if let Some(token) = &cursor {
+            arguments["cursor"] = json!(token);
+        }
+        let page = call(&live.service, "theme_get_palette", arguments).await?;
+        pages += 1;
+        assert!(pages < 100, "palette traversal did not terminate");
+        entries.extend(array(&page["data"]["palette"]).iter().cloned());
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let red = find(&entries, |entry| {
+        entry["kind"] == json!("rgb")
+            && entry["color"] == json!("#FF0000")
+            && entry["direct_groups"]
+                .as_array()
+                .is_some_and(|groups| groups.contains(&json!("SharedRed")))
+    });
+    for role in ["foreground", "background", "special"] {
+        let direct = red["usages"][role]["direct"].as_array().expect("direct");
+        assert!(
+            direct
+                .iter()
+                .any(|item| item["group"] == json!("SharedRed") && item["role"] == json!(role)),
+            "SharedRed must be listed under {role}: {red}"
+        );
+        let aliases = red["usages"][role]["aliases"].as_array().expect("aliases");
+        assert!(
+            aliases
+                .iter()
+                .any(|item| item["group"] == json!("RedAlias")),
+            "RedAlias must be a dependency under {role}: {red}"
+        );
+        assert!(
+            !aliases
+                .iter()
+                .any(|item| item["group"] == json!("SameRedIndependent")),
+            "same-color independent group must not appear as a link dependency: {red}"
+        );
+    }
+    let linked = red["linked_groups"]
+        .as_array()
+        .expect("linked groups")
+        .iter()
+        .filter_map(|item| item["group"].as_str())
+        .collect::<Vec<_>>();
+    assert!(linked.contains(&"RedAlias"), "{red}");
+    assert!(!linked.contains(&"SameRedIndependent"), "{red}");
+    let direct_groups = red["direct_groups"]
+        .as_array()
+        .expect("direct groups")
+        .iter()
+        .filter_map(|item| item.as_str())
+        .collect::<Vec<_>>();
+    assert!(direct_groups.contains(&"SharedRed"), "{red}");
+    assert!(direct_groups.contains(&"SameRedIndependent"), "{red}");
+    assert!(
+        direct_groups.windows(2).all(|pair| pair[0] <= pair[1]),
+        "direct groups must be sorted: {red}"
+    );
+
+    // Transparent background is explicit and never invents a background HEX.
+    let transparent = find(&entries, |entry| {
+        entry["kind"] == json!("rgb")
+            && entry["direct_groups"]
+                .as_array()
+                .is_some_and(|groups| groups.contains(&json!("TransparentBgGroup")))
+    });
+    assert_eq!(transparent["color"], json!("#112233"));
+    assert!(
+        !transparent["usages"]["background"]["direct"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["group"] == json!("TransparentBgGroup")),
+        "{transparent}"
+    );
+    let ref_item = find(
+        transparent["usages"]["foreground"]["direct"]
+            .as_array()
+            .unwrap(),
+        |item| item["group"] == json!("TransparentBgGroup"),
+    );
+    assert_eq!(ref_item["background_defined"], json!(false));
+    assert!(
+        ref_item["background_note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("transparent"),
+        "{ref_item}"
+    );
+
+    // Terminal-only colors stay in cterm index records with no invented RGB.
+    let cterm = find(&entries, |entry| {
+        entry["kind"] == json!("cterm_index") && entry["cterm_index"] == json!(2)
+    });
+    assert_eq!(cterm["color"], Value::Null);
+    assert!(
+        cterm["usages"]["foreground"]["direct"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["group"] == json!("CtermOnlyGroup")),
+        "{cterm}"
+    );
+    assert!(
+        !entries.iter().any(|entry| entry["kind"] == json!("rgb")
+            && entry["direct_groups"]
+                .as_array()
+                .is_some_and(|groups| groups.contains(&json!("CtermOnlyGroup")))),
+        "cterm-only group must not be assigned an RGB entry"
+    );
+
+    // RGB entries are sorted by color, followed by cterm indices and unresolved links.
+    let rgb_colors: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry["kind"] == json!("rgb"))
+        .filter_map(|entry| entry["color"].as_str())
+        .collect();
+    let mut sorted = rgb_colors.clone();
+    sorted.sort();
+    assert_eq!(rgb_colors, sorted);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn theme_get_palette_pages_large_set_and_invalidates_old_continuation() -> TestResult {
+    let live = live("NONE").await;
+    lua(
+        &live,
+        r#"
+        for index = 1, 60 do
+            vim.api.nvim_set_hl(0, string.format("PageColor%03d", index), {
+                fg = index * 0x010101,
+                bold = index % 2 == 0,
+            })
+        end
+        "#,
+    )
+    .await;
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut colors_in_order = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    let mut first_page_token: Option<String> = None;
+    let mut total_entries = 0usize;
+    loop {
+        let mut arguments = json!({ "connection_id": live.id, "limit": 5 });
+        if let Some(token) = &cursor {
+            arguments["cursor"] = json!(token);
+        }
+        let page = call(&live.service, "theme_get_palette", arguments).await?;
+        pages += 1;
+        assert!(pages < 100, "palette traversal did not terminate");
+        let page_total = page["page"]["total"].as_u64().expect("total") as usize;
+        if pages == 1 {
+            total_entries = page_total;
+        } else {
+            assert_eq!(
+                page_total, total_entries,
+                "total must stay stable across pages"
+            );
+        }
+        for entry in array(&page["data"]["palette"]) {
+            if entry["kind"] == json!("rgb") {
+                colors_in_order.push(entry["color"].as_str().unwrap().to_string());
+            }
+            if let Some(groups) = entry["direct_groups"].as_array() {
+                for group in groups {
+                    if let Some(name) = group.as_str().filter(|name| name.starts_with("PageColor"))
+                    {
+                        *seen.entry(name.to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let next = page["page"]["next_cursor"].as_str().map(str::to_string);
+        if pages == 1 {
+            first_page_token = next.clone();
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(pages > 1, "large palette must paginate");
+    for index in 1..=60 {
+        let name = format!("PageColor{index:03}");
+        assert_eq!(
+            seen.get(&name),
+            Some(&1),
+            "group {name} appears exactly once"
+        );
+    }
+    assert!(
+        colors_in_order.windows(2).all(|pair| pair[0] <= pair[1]),
+        "pages follow the global color order"
+    );
+
+    // Changing definitions invalidates a continuation from an earlier page.
+    let first = call(
+        &live.service,
+        "theme_get_palette",
+        json!({ "connection_id": live.id, "limit": 5 }),
+    )
+    .await?;
+    let token = first["page"]["next_cursor"]
+        .as_str()
+        .expect("first page token")
+        .to_string();
+    assert_eq!(Some(token.clone()), first_page_token);
+    lua(
+        &live,
+        "vim.api.nvim_set_hl(0, 'PageColor001', { fg = 0x123456 })",
+    )
+    .await;
+    let stale = call(
+        &live.service,
+        "theme_get_palette",
+        json!({ "connection_id": live.id, "limit": 5, "cursor": token }),
+    )
+    .await
+    .expect_err("changed definitions must invalidate the continuation");
+    assert_eq!(
+        stale.data.as_ref().and_then(|data| data.get("error_type")),
+        Some(&json!("continuation_invalidated")),
+        "{stale:?}"
+    );
+    assert_eq!(
+        stale.data.as_ref().and_then(|data| data.get("reason")),
+        Some(&json!("definitions_changed")),
+        "{stale:?}"
+    );
+    assert_eq!(
+        stale
+            .data
+            .as_ref()
+            .and_then(|data| data.get("reread_required")),
+        Some(&json!(true)),
+        "{stale:?}"
+    );
+
+    // Changing query parameters also rejects the old continuation.
+    let second = call(
+        &live.service,
+        "theme_get_palette",
+        json!({ "connection_id": live.id, "limit": 5 }),
+    )
+    .await?;
+    let token = second["page"]["next_cursor"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let changed_limit = call(
+        &live.service,
+        "theme_get_palette",
+        json!({ "connection_id": live.id, "limit": 6, "cursor": token }),
+    )
+    .await
+    .expect_err("changed query parameters must invalidate the continuation");
+    assert_eq!(
+        changed_limit
+            .data
+            .as_ref()
+            .and_then(|data| data.get("reason")),
+        Some(&json!("query_parameters_changed")),
+        "{changed_limit:?}"
+    );
+    assert!(total_entries > 60);
+    Ok(())
+}

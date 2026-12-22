@@ -1195,6 +1195,32 @@ index values; unknown colors keep a reason instead of inventing a value.
     unknown
   - Side effects: none; the cursor is never moved
 
+- **`theme_get_highlight`**: Resolve highlight group definitions in a batch
+  - Parameters: `connection_id`, `names` (array, maximum 256)
+  - Returns one record per requested name in request order: raw definition,
+    link chain, cycle or depth-limit reason, parsed `#RRGGBB` foreground,
+    background and special colors, separate terminal indices and text styles.
+    Missing groups, self-references and chains deeper than 16 links are
+    explained per item without creating groups
+  - Side effects: none
+
+- **`theme_get_palette`**: Enumerate the current global highlight table grouped
+  by color
+  - Parameters: `connection_id`, optional `cursor` (opaque continuation from
+    the previous page), optional `limit` (default 50, maximum 200)
+  - Returns RGB colors deduplicated by uppercase `#RRGGBB` and classified by
+    usage (`foreground`, `background`, `special`), each with direct groups and
+    real link aliases. Same-color independent definitions are listed as direct
+    groups, never as link dependencies. Terminal indices are separate
+    `cterm_index` entries and are never converted to RGB. Transparent or unset
+    backgrounds are flagged with a reason. Entries are sorted by color, usage
+    and group name, and oversized records split their reference lists across
+    pages with explicit part markers
+  - The continuation cursor is bound to the query parameters, connection
+    generation and canonical definition digest; a definition or parameter
+    change returns `continuation_invalidated` with `reread_required: true`
+  - Side effects: none
+
 ### Theme tools and tool groups
 
 Theme tools are read-only and require a subscribed connection. They follow
