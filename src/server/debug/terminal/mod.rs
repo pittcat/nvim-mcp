@@ -76,6 +76,7 @@ pub fn frame_from_snapshot(
         basis: basis.to_string(),
         cursor_available: cursor_known,
         columns_source: columns_source.to_string(),
+        colors: None,
     }
 }
 

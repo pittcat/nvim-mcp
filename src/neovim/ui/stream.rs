@@ -924,6 +924,7 @@ mod tests {
             basis: "test terminal frame".to_string(),
             cursor_available: true,
             columns_source: "vt".to_string(),
+            colors: None,
         }
     }
 
@@ -1044,5 +1045,93 @@ mod tests {
             }
             other => panic!("expected idle match, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn u4_prepare_attach_clears_attribute_state_and_color_only_publish_is_kept() {
+        use std::collections::BTreeMap;
+
+        use crate::neovim::ui::grid::{DefaultColors, FrameColors, HighlightAttr};
+
+        let runtime = UiRuntime::new("sess", "exp", 10, 2);
+        runtime.prepare_temporary_attach(10, 2);
+        let map = |fields: &[(&str, rmpv::Value)]| {
+            rmpv::Value::Map(
+                fields
+                    .iter()
+                    .map(|(key, value)| (rmpv::Value::from(*key), value.clone()))
+                    .collect(),
+            )
+        };
+        let cell_hl = |text: &str, hl: i64| rmpv::Value::Array(vec![s(text), i(hl)]);
+        let define = ev(
+            "hl_attr_define",
+            &[vec![
+                i(7),
+                map(&[("foreground", i(0xff0000))]),
+                map(&[]),
+                map(&[]),
+            ]],
+        );
+        let defaults = ev(
+            "default_colors_set",
+            &[vec![i(1), i(2), i(3), i(-1), i(-1)]],
+        );
+        let frames = runtime
+            .apply_notification(&redraw(vec![
+                defaults,
+                define,
+                grid_line(0, 0, vec![cell_hl("A", 7)]),
+                flush(),
+            ]))
+            .unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert_eq!(colors.attributes[&7].foreground, Some(0xff0000));
+
+        // Reattaching starts a fresh processor generation without old attrs.
+        runtime.prepare_temporary_attach(10, 2);
+        let frames = runtime
+            .apply_notification(&redraw(vec![
+                grid_line(0, 0, vec![cell_hl("A", 7)]),
+                flush(),
+            ]))
+            .unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert_eq!(colors.missing_ids, vec![7]);
+        assert!(colors.attributes.is_empty());
+        assert!(colors.default_colors.is_none());
+
+        // A color-only external change is published instead of reusing the
+        // latest text-identical terminal frame.
+        let runtime = UiRuntime::new("sess2", "exp2", 20, 2);
+        let mut first_frame = terminal_frame(&["static"], 0, "pty");
+        first_frame.colors = Some(FrameColors {
+            default_colors: Some(DefaultColors {
+                foreground: Some(0xffffff),
+                background: Some(0x000000),
+                ..Default::default()
+            }),
+            attributes: BTreeMap::new(),
+            group_to_attr: BTreeMap::new(),
+            complete: true,
+            missing_ids: Vec::new(),
+            reason: None,
+            warnings: Vec::new(),
+        });
+        let mut second_frame = first_frame.clone();
+        second_frame.colors.as_mut().unwrap().attributes.insert(
+            1,
+            HighlightAttr {
+                foreground: Some(0xff0000),
+                ..Default::default()
+            },
+        );
+        let (first, published) = runtime.publish_external(first_frame, false).unwrap();
+        assert!(published);
+        let (second, published) = runtime.publish_external(second_frame, false).unwrap();
+        assert!(published, "color-only change must publish a new frame");
+        assert_ne!(first.frame_id, second.frame_id);
+        assert_eq!(runtime.store.lock().unwrap().len(), 2);
     }
 }

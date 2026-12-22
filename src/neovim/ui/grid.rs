@@ -11,6 +11,8 @@
 //! continuation cell with empty text. Each continuation cell contributes no
 //! character to the reconstructed line, so column positions remain explicit.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -122,6 +124,94 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     input[..end].to_string()
 }
 
+/// Maximum highlight attribute definitions retained by one processor generation.
+pub const MAX_PROCESSOR_ATTRS: usize = 4096;
+/// Maximum `hl_group_set` hint entries retained by one processor generation.
+pub const MAX_PROCESSOR_GROUP_HINTS: usize = 4096;
+/// Maximum deduplicated color warnings kept per processor generation.
+const MAX_COLOR_WARNINGS: usize = 16;
+
+/// Default colors announced by `default_colors_set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultColors {
+    pub foreground: Option<u32>,
+    pub background: Option<u32>,
+    pub special: Option<u32>,
+    pub cterm_foreground: Option<u32>,
+    pub cterm_background: Option<u32>,
+}
+
+/// One RGB/cterm highlight attribute definition frozen into a frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightAttr {
+    pub foreground: Option<u32>,
+    pub background: Option<u32>,
+    pub special: Option<u32>,
+    pub cterm_foreground: Option<u32>,
+    pub cterm_background: Option<u32>,
+    pub reverse: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub undercurl: bool,
+    pub underdouble: bool,
+    pub underdotted: bool,
+    pub underdashed: bool,
+    pub strikethrough: bool,
+    pub standout: bool,
+    pub nocombine: bool,
+    pub blink: bool,
+    pub dim: bool,
+    pub altfont: bool,
+    pub blend: Option<u32>,
+    pub url: Option<String>,
+}
+
+impl HighlightAttr {
+    pub fn approx_bytes(&self) -> usize {
+        64 + self.url.as_ref().map(|url| url.len() + 8).unwrap_or(0)
+    }
+}
+
+/// Color data frozen with one frame at flush time.
+///
+/// Only definitions referenced by the frame are retained so later redefinitions
+/// can never change how an older frame is interpreted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameColors {
+    pub default_colors: Option<DefaultColors>,
+    pub attributes: BTreeMap<u64, HighlightAttr>,
+    pub group_to_attr: BTreeMap<String, u64>,
+    pub complete: bool,
+    pub missing_ids: Vec<u64>,
+    pub reason: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl FrameColors {
+    pub fn approx_bytes(&self) -> usize {
+        let defaults = self.default_colors.map(|_| 40).unwrap_or(0);
+        let attributes: usize = self
+            .attributes
+            .values()
+            .map(|attr| 16 + attr.approx_bytes())
+            .sum();
+        let groups: usize = self.group_to_attr.keys().map(|name| name.len() + 24).sum();
+        let missing = self.missing_ids.len() * 8;
+        let text = self
+            .reason
+            .as_ref()
+            .map(|reason| reason.len() + 8)
+            .unwrap_or(0)
+            + self
+                .warnings
+                .iter()
+                .map(|warning| warning.len() + 8)
+                .sum::<usize>();
+        defaults + attributes + groups + missing + text + 64
+    }
+}
+
 /// One cell of the text grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
@@ -198,6 +288,9 @@ pub struct Frame {
     pub cursor_available: bool,
     /// How screen columns were derived: `grid`, `vt` or `text_grapheme_width`.
     pub columns_source: String,
+    /// Highlight attribute table and default colors frozen at flush time.
+    /// `None` for terminal frames, which do not carry UI attribute definitions.
+    pub colors: Option<FrameColors>,
 }
 
 impl Frame {
@@ -216,7 +309,12 @@ impl Frame {
             .sum();
         let lines: usize = self.lines.iter().map(|line| line.len() + 8).sum();
         let raw: usize = self.raw_lines.iter().map(|line| line.len() + 8).sum();
-        cells + lines + raw + 256
+        let colors = self
+            .colors
+            .as_ref()
+            .map(FrameColors::approx_bytes)
+            .unwrap_or(0);
+        cells + lines + raw + colors + 256
     }
 
     pub fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
@@ -574,6 +672,7 @@ impl Frame {
             && self.mode == other.mode
             && self.cursor_available == other.cursor_available
             && self.columns_source == other.columns_source
+            && self.colors == other.colors
             && (!self.cursor_available || self.cursor == other.cursor)
     }
 
@@ -789,6 +888,18 @@ pub struct UiProcessor {
     pub notifications: usize,
     /// Number of flush events observed (including suppressed ones).
     pub flushes: usize,
+    /// Latest default colors announced for this generation.
+    pub default_colors: Option<DefaultColors>,
+    /// Latest highlight attribute definitions for this generation.
+    pub attrs: HashMap<u64, HighlightAttr>,
+    /// `hl_group_set` associations used only as correlation clues.
+    pub group_to_attr: BTreeMap<String, u64>,
+    /// Attribute ids whose latest definition was invalid and removed.
+    pub invalid_attr_ids: HashSet<u64>,
+    /// Set when color tracking is disabled for the rest of this generation.
+    pub color_disabled_reason: Option<String>,
+    /// Deduplicated color-tracking warnings for this generation.
+    pub color_warnings: Vec<String>,
 }
 
 impl UiProcessor {
@@ -809,6 +920,12 @@ impl UiProcessor {
             grid_line_events: 0,
             notifications: 0,
             flushes: 0,
+            default_colors: None,
+            attrs: HashMap::new(),
+            group_to_attr: BTreeMap::new(),
+            invalid_attr_ids: HashSet::new(),
+            color_disabled_reason: None,
+            color_warnings: Vec::new(),
         }
     }
 
@@ -1003,12 +1120,12 @@ impl UiProcessor {
                             }
                         }
                     }
+                    "default_colors_set" => self.apply_default_colors_set(rest),
+                    "hl_attr_define" => self.apply_hl_attr_define(rest),
+                    "hl_group_set" => self.apply_hl_group_set(rest),
                     // Events for other grids (floats, message, popupmenu) and
                     // informational events do not alter the primary text grid.
-                    "default_colors_set"
-                    | "hl_attr_define"
-                    | "hl_group_set"
-                    | "option_set"
+                    "option_set"
                     | "mode_info_set"
                     | "busy_start"
                     | "busy_stop"
@@ -1247,8 +1364,386 @@ impl UiProcessor {
             basis: "nvim_ui_attach ext_linegrid grid_line notifications".to_string(),
             cursor_available: true,
             columns_source: "grid".to_string(),
+            colors: Some(self.snapshot_colors()),
         }
     }
+
+    fn warn_color(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self
+            .color_warnings
+            .iter()
+            .any(|existing| existing == &message)
+        {
+            return;
+        }
+        if self.color_warnings.len() < MAX_COLOR_WARNINGS {
+            self.color_warnings.push(message);
+        }
+    }
+
+    fn disable_color_tracking(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if self.color_disabled_reason.is_none() {
+            self.color_disabled_reason = Some(reason.clone());
+            self.default_colors = None;
+            self.attrs.clear();
+            self.invalid_attr_ids.clear();
+            self.group_to_attr.clear();
+        }
+        self.warn_color(reason);
+    }
+
+    fn apply_default_colors_set(&mut self, rest: &[rmpv::Value]) {
+        if self.color_disabled_reason.is_some() {
+            return;
+        }
+        let payloads = color_event_payloads(rest);
+        if payloads.is_empty() {
+            self.default_colors = None;
+            self.warn_color("default_colors_set had no payload; default colors are unknown");
+            return;
+        }
+        for payload in payloads {
+            if payload.len() < 3 {
+                self.default_colors = None;
+                self.warn_color(
+                    "default_colors_set requires foreground, background and special values; default colors are unknown",
+                );
+                continue;
+            }
+            let parsed = (|| -> Result<DefaultColors, String> {
+                let foreground = parse_rgb_color(&payload[0], "default foreground")?;
+                let background = parse_rgb_color(&payload[1], "default background")?;
+                let special = parse_rgb_color(&payload[2], "default special")?;
+                let cterm_foreground = payload
+                    .get(3)
+                    .map(|value| parse_cterm_index(value, "default cterm foreground"))
+                    .transpose()?
+                    .flatten();
+                let cterm_background = payload
+                    .get(4)
+                    .map(|value| parse_cterm_index(value, "default cterm background"))
+                    .transpose()?
+                    .flatten();
+                Ok(DefaultColors {
+                    foreground,
+                    background,
+                    special,
+                    cterm_foreground,
+                    cterm_background,
+                })
+            })();
+            match parsed {
+                Ok(defaults) => self.default_colors = Some(defaults),
+                Err(reason) => {
+                    self.default_colors = None;
+                    self.warn_color(format!(
+                        "invalid default_colors_set event ({reason}); default colors are unknown"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn apply_hl_attr_define(&mut self, rest: &[rmpv::Value]) {
+        if self.color_disabled_reason.is_some() {
+            return;
+        }
+        for payload in color_event_payloads(rest) {
+            let Some(id) = payload.first().and_then(unsigned) else {
+                self.disable_color_tracking(
+                    "hl_attr_define lacked a numeric attribute id; color resolution disabled for this generation",
+                );
+                return;
+            };
+            if !self.attrs.contains_key(&id) && self.attrs.len() >= MAX_PROCESSOR_ATTRS {
+                self.disable_color_tracking(format!(
+                    "highlight attribute table limit of {MAX_PROCESSOR_ATTRS} exceeded; color resolution disabled for this generation"
+                ));
+                return;
+            }
+            match parse_hl_attr_payload(payload) {
+                Ok(attr) => {
+                    self.attrs.insert(id, attr);
+                    self.invalid_attr_ids.remove(&id);
+                }
+                Err(reason) => {
+                    // Drop both the previous definition for this id and the new
+                    // one so a later frame can never reuse stale colors.
+                    self.attrs.remove(&id);
+                    self.invalid_attr_ids.insert(id);
+                    self.warn_color(format!(
+                        "invalid highlight attribute definition for id {id}: {reason}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn apply_hl_group_set(&mut self, rest: &[rmpv::Value]) {
+        if self.color_disabled_reason.is_some() {
+            return;
+        }
+        for payload in color_event_payloads(rest) {
+            let Some(name) = payload.first().and_then(rmpv_string) else {
+                self.warn_color("hl_group_set lacked a string group name");
+                continue;
+            };
+            let Some(id) = payload.get(1).and_then(unsigned) else {
+                self.warn_color(format!(
+                    "hl_group_set for group '{name}' lacked a numeric attribute id"
+                ));
+                continue;
+            };
+            if !self.group_to_attr.contains_key(&name)
+                && self.group_to_attr.len() >= MAX_PROCESSOR_GROUP_HINTS
+            {
+                self.warn_color(format!(
+                    "hl_group_set hint table limit of {MAX_PROCESSOR_GROUP_HINTS} exceeded; further hints ignored"
+                ));
+                continue;
+            }
+            self.group_to_attr.insert(name, id);
+        }
+    }
+
+    fn snapshot_colors(&self) -> FrameColors {
+        if let Some(reason) = &self.color_disabled_reason {
+            return FrameColors {
+                default_colors: None,
+                attributes: BTreeMap::new(),
+                group_to_attr: BTreeMap::new(),
+                complete: false,
+                missing_ids: Vec::new(),
+                reason: Some(reason.clone()),
+                warnings: self.color_warnings.clone(),
+            };
+        }
+        let mut referenced: BTreeSet<u64> = self.cells.iter().map(|cell| cell.hl_id).collect();
+        referenced.insert(0);
+        let mut attributes = BTreeMap::new();
+        let mut missing_ids = Vec::new();
+        for id in referenced {
+            if id == 0 {
+                if let Some(attr) = self.attrs.get(&0) {
+                    attributes.insert(0, attr.clone());
+                }
+                continue;
+            }
+            match self.attrs.get(&id) {
+                Some(attr) => {
+                    attributes.insert(id, attr.clone());
+                }
+                None => missing_ids.push(id),
+            }
+        }
+        let known_ids: HashSet<u64> = attributes
+            .keys()
+            .copied()
+            .chain(missing_ids.iter().copied())
+            .collect();
+        let group_to_attr = self
+            .group_to_attr
+            .iter()
+            .filter(|(_, id)| known_ids.contains(id))
+            .map(|(name, id)| (name.clone(), *id))
+            .collect();
+        let complete = missing_ids.is_empty();
+        let reason = if complete {
+            None
+        } else {
+            Some(format!(
+                "frame references highlight attribute ids without definitions: {missing_ids:?}"
+            ))
+        };
+        FrameColors {
+            default_colors: self.default_colors,
+            attributes,
+            group_to_attr,
+            complete,
+            missing_ids,
+            reason,
+            warnings: self.color_warnings.clone(),
+        }
+    }
+}
+
+fn color_event_payloads(rest: &[rmpv::Value]) -> Vec<&[rmpv::Value]> {
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    if rest
+        .iter()
+        .all(|value| matches!(value, rmpv::Value::Array(_)))
+    {
+        return rest
+            .iter()
+            .filter_map(|value| match value {
+                rmpv::Value::Array(items) => Some(items.as_slice()),
+                _ => None,
+            })
+            .collect();
+    }
+    vec![rest]
+}
+
+fn parse_rgb_color(value: &rmpv::Value, field: &str) -> Result<Option<u32>, String> {
+    match value {
+        rmpv::Value::Nil => Ok(None),
+        rmpv::Value::Integer(integer) => {
+            let raw = if let Some(signed) = integer.as_i64() {
+                if signed < 0 {
+                    return Ok(None);
+                }
+                signed as u64
+            } else if let Some(unsigned) = integer.as_u64() {
+                unsigned
+            } else {
+                return Err(format!("{field} is not an integer"));
+            };
+            if raw > 0xFFFFFF {
+                return Err(format!("{field} is outside 24-bit RGB range"));
+            }
+            Ok(Some(raw as u32))
+        }
+        _ => Err(format!("{field} is not an integer")),
+    }
+}
+
+fn parse_cterm_index(value: &rmpv::Value, field: &str) -> Result<Option<u32>, String> {
+    match value {
+        rmpv::Value::Nil => Ok(None),
+        rmpv::Value::Integer(integer) => {
+            let raw = if let Some(signed) = integer.as_i64() {
+                if signed < 0 {
+                    return Ok(None);
+                }
+                signed as u64
+            } else if let Some(unsigned) = integer.as_u64() {
+                unsigned
+            } else {
+                return Err(format!("{field} is not an integer"));
+            };
+            if raw > u64::from(u32::MAX) {
+                return Err(format!("{field} index is out of range"));
+            }
+            Ok(Some(raw as u32))
+        }
+        _ => Err(format!("{field} is not an integer")),
+    }
+}
+
+fn parse_bool_field(value: &rmpv::Value, field: &str) -> Result<bool, String> {
+    match value {
+        rmpv::Value::Boolean(flag) => Ok(*flag),
+        rmpv::Value::Integer(integer) => match integer.as_i64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(format!("{field} is not a boolean")),
+        },
+        rmpv::Value::Nil => Ok(false),
+        _ => Err(format!("{field} is not a boolean")),
+    }
+}
+
+fn set_style_flag(attr: &mut HighlightAttr, key: &str, enabled: bool) -> bool {
+    let slot = match key {
+        "reverse" => &mut attr.reverse,
+        "bold" => &mut attr.bold,
+        "italic" => &mut attr.italic,
+        "underline" => &mut attr.underline,
+        "undercurl" => &mut attr.undercurl,
+        "underdouble" => &mut attr.underdouble,
+        "underdotted" => &mut attr.underdotted,
+        "underdashed" => &mut attr.underdashed,
+        "strikethrough" => &mut attr.strikethrough,
+        "standout" => &mut attr.standout,
+        "nocombine" => &mut attr.nocombine,
+        "blink" => &mut attr.blink,
+        "dim" => &mut attr.dim,
+        "altfont" => &mut attr.altfont,
+        _ => return false,
+    };
+    if enabled {
+        *slot = true;
+    }
+    true
+}
+
+fn parse_hl_attr_map(
+    value: &rmpv::Value,
+    attr: &mut HighlightAttr,
+    cterm: bool,
+) -> Result<(), String> {
+    let rmpv::Value::Map(entries) = value else {
+        return Err("attribute map is not a map".to_string());
+    };
+    for (key, value) in entries {
+        let Some(key) = key.as_str() else {
+            return Err("attribute map key is not a string".to_string());
+        };
+        match key {
+            "foreground" | "background" | "special" => {
+                if cterm {
+                    if key != "special" {
+                        let parsed = parse_cterm_index(value, key)?;
+                        if key == "foreground" {
+                            attr.cterm_foreground = parsed;
+                        } else {
+                            attr.cterm_background = parsed;
+                        }
+                    }
+                } else {
+                    let parsed = parse_rgb_color(value, key)?;
+                    match key {
+                        "foreground" => attr.foreground = parsed,
+                        "background" => attr.background = parsed,
+                        _ => attr.special = parsed,
+                    }
+                }
+            }
+            "blend" => {
+                if !cterm {
+                    attr.blend = parse_cterm_index(value, "blend")?;
+                }
+            }
+            "url" => {
+                if !cterm {
+                    if let Some(text) = value.as_str() {
+                        attr.url = Some(text.to_string());
+                    } else if value.is_nil() {
+                        attr.url = None;
+                    } else {
+                        return Err("url attribute is not a string".to_string());
+                    }
+                }
+            }
+            other => {
+                if set_style_flag(attr, other, false) {
+                    let enabled = parse_bool_field(value, other)?;
+                    if enabled {
+                        set_style_flag(attr, other, true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_hl_attr_payload(payload: &[rmpv::Value]) -> Result<HighlightAttr, String> {
+    if payload.len() < 2 {
+        return Err("hl_attr_define requires an id and rgb attributes".to_string());
+    }
+    let mut attr = HighlightAttr::default();
+    parse_hl_attr_map(&payload[1], &mut attr, false)?;
+    if let Some(cterm_attrs) = payload.get(2)
+        && !cterm_attrs.is_nil()
+    {
+        parse_hl_attr_map(cterm_attrs, &mut attr, true)?;
+    }
+    Ok(attr)
 }
 
 trait UnsignedExt {
@@ -1765,6 +2260,7 @@ mod tests {
             basis: "test".to_string(),
             cursor_available: true,
             columns_source: "grid".to_string(),
+            colors: None,
         }
     }
 
@@ -1893,5 +2389,359 @@ mod tests {
         let excerpt = sentinel_frame.excerpt(Some(region), 5, 4096);
         assert!(!excerpt.text().contains("SENTINEL"));
         assert!(excerpt.text().contains("visible"));
+    }
+
+    fn color_map(fields: &[(&str, rmpv::Value)]) -> rmpv::Value {
+        rmpv::Value::Map(
+            fields
+                .iter()
+                .map(|(key, value)| (rmpv::Value::from(*key), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn default_colors_event(fg: i64, bg: i64, sp: i64) -> rmpv::Value {
+        ev(
+            "default_colors_set",
+            &[vec![i(fg), i(bg), i(sp), i(-1), i(-1)]],
+        )
+    }
+
+    fn attr_define(
+        id: i64,
+        rgb: &[(&str, rmpv::Value)],
+        cterm: &[(&str, rmpv::Value)],
+    ) -> rmpv::Value {
+        ev(
+            "hl_attr_define",
+            &[vec![
+                i(id),
+                color_map(rgb),
+                color_map(cterm),
+                color_map(&[]),
+            ]],
+        )
+    }
+
+    fn attr_define_raw(id: i64, rgb: rmpv::Value, cterm: rmpv::Value) -> rmpv::Value {
+        ev("hl_attr_define", &[vec![i(id), rgb, cterm, color_map(&[])]])
+    }
+
+    fn group_set(name: &str, id: i64) -> rmpv::Value {
+        ev("hl_group_set", &[vec![s(name), i(id)]])
+    }
+
+    #[test]
+    fn u4_k5_frames_freeze_referenced_attributes_at_flush() {
+        let mut processor = UiProcessor::new(10, 3, 1);
+        let events = vec![
+            default_colors_event(0x111111, 0x222222, 0x333333),
+            attr_define(
+                1,
+                &[
+                    ("foreground", i(0xff0000)),
+                    ("background", i(0x000000)),
+                    ("bold", rmpv::Value::Boolean(true)),
+                ],
+                &[("foreground", i(2)), ("background", i(5))],
+            ),
+            attr_define(2, &[("foreground", i(0x00ff00))], &[]),
+            attr_define(
+                3,
+                &[
+                    ("foreground", i(0x0000ff)),
+                    ("reverse", rmpv::Value::Boolean(true)),
+                ],
+                &[],
+            ),
+            group_set("Comment", 1),
+            grid_line(0, 0, vec![cell_hl("A", 1), cell_hl("B", 3)]),
+            flush(),
+        ];
+        let frames = processor.apply_notification(&redraw(events)).unwrap();
+        assert_eq!(frames.len(), 1);
+        let first = &frames[0];
+        let colors = first.colors.as_ref().unwrap();
+        assert!(colors.complete);
+        assert!(colors.missing_ids.is_empty());
+        let defaults = colors.default_colors.unwrap();
+        assert_eq!(defaults.foreground, Some(0x111111));
+        assert_eq!(defaults.background, Some(0x222222));
+        assert_eq!(defaults.special, Some(0x333333));
+        assert_eq!(defaults.cterm_foreground, None);
+        assert_eq!(
+            colors.attributes.len(),
+            2,
+            "only referenced attrs are frozen"
+        );
+        let first_attr = &colors.attributes[&1];
+        assert_eq!(first_attr.foreground, Some(0xff0000));
+        assert_eq!(first_attr.background, Some(0x000000));
+        assert!(first_attr.bold);
+        assert_eq!(first_attr.cterm_foreground, Some(2));
+        assert_eq!(first_attr.cterm_background, Some(5));
+        let reversed = &colors.attributes[&3];
+        assert!(reversed.reverse);
+        assert_eq!(reversed.foreground, Some(0x0000ff));
+        assert_eq!(colors.group_to_attr.get("Comment"), Some(&1));
+
+        // Redefinition between flushes produces no partial frame.
+        let redefinition = redraw(vec![
+            default_colors_event(0x444444, 0x555555, 0x666666),
+            attr_define(1, &[("foreground", i(0x00ff00))], &[]),
+        ]);
+        assert!(
+            processor
+                .apply_notification(&redefinition)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(processor.attrs[&1].foreground, Some(0x00ff00));
+
+        let frames = processor
+            .apply_notification(&redraw(vec![flush()]))
+            .unwrap();
+        let second = &frames[0];
+        let second_colors = second.colors.as_ref().unwrap();
+        assert_eq!(
+            second_colors.attributes[&1].foreground,
+            Some(0x00ff00),
+            "new frame uses the redefined attribute"
+        );
+        assert_eq!(
+            second_colors.default_colors.unwrap().background,
+            Some(0x555555)
+        );
+        assert_eq!(
+            first.colors.as_ref().unwrap().attributes[&1].foreground,
+            Some(0xff0000),
+            "older frame keeps its frozen definition"
+        );
+        assert_eq!(
+            first
+                .colors
+                .as_ref()
+                .unwrap()
+                .default_colors
+                .unwrap()
+                .background,
+            Some(0x222222)
+        );
+    }
+
+    #[test]
+    fn u4_attributes_follow_scroll_clear_resize_repeat_and_wide_cells() {
+        let mut processor = UiProcessor::new(8, 4, 1);
+        let events = vec![
+            default_colors_event(0x010101, 0x020202, 0x030303),
+            attr_define(1, &[("foreground", i(0xff0000))], &[]),
+            attr_define(2, &[("background", i(0x00ff00))], &[]),
+            grid_line(
+                0,
+                0,
+                vec![
+                    cell_hl("中", 1),
+                    cell_hl("", 1),
+                    cell_hl("x", 2),
+                    cell_repeat("y", 2, 2),
+                ],
+            ),
+            grid_line(1, 0, vec![cell_hl("a", 1), cell("b")]),
+            flush(),
+        ];
+        let frames = processor.apply_notification(&redraw(events)).unwrap();
+        let frame = &frames[0];
+        assert!(frame.cell_at(0, 1).unwrap().continuation);
+        assert_eq!(frame.cell_at(0, 1).unwrap().hl_id, 1);
+        assert_eq!(frame.cell_at(0, 4).unwrap().hl_id, 2);
+        assert_eq!(
+            frame.cell_at(1, 1).unwrap().hl_id,
+            1,
+            "a cell without an explicit id inherits the previous cell id"
+        );
+        let colors = frame.colors.as_ref().unwrap();
+        assert_eq!(
+            colors.attributes.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // Scroll row 1 up to row 0: color attributes follow the moved cells.
+        let frames = processor
+            .apply_notification(&redraw(vec![
+                ev(
+                    "grid_scroll",
+                    &[vec![i(1), i(0), i(2), i(0), i(8), i(1), i(0)]],
+                ),
+                flush(),
+            ]))
+            .unwrap();
+        let scrolled = &frames[0];
+        assert_eq!(scrolled.lines[0], "ab");
+        assert_eq!(scrolled.cell_at(0, 0).unwrap().hl_id, 1);
+        assert_eq!(scrolled.cell_at(0, 1).unwrap().hl_id, 1);
+        let scrolled_colors = scrolled.colors.as_ref().unwrap();
+        assert!(scrolled_colors.attributes.contains_key(&1));
+        assert!(
+            !scrolled_colors.attributes.contains_key(&2),
+            "unreferenced definitions are not copied into the frame"
+        );
+
+        // Clear resets cells to attribute 0 and drops all attribute references.
+        let frames = processor
+            .apply_notification(&redraw(vec![ev("grid_clear", &[vec![i(1)]]), flush()]))
+            .unwrap();
+        let cleared = &frames[0];
+        assert!(cleared.colors.as_ref().unwrap().attributes.is_empty());
+        assert!(cleared.cell_at(0, 0).unwrap().hl_id == 0);
+
+        // Resize copies cells and continuation cells with their ids.
+        let frames = processor
+            .apply_notification(&redraw(vec![
+                grid_line(
+                    0,
+                    0,
+                    vec![cell_hl("中", 1), cell_hl("", 1), cell_hl("x", 2)],
+                ),
+                flush(),
+            ]))
+            .unwrap();
+        assert_eq!(frames[0].colors.as_ref().unwrap().attributes.len(), 2);
+        let frames = processor
+            .apply_notification(&redraw(vec![resize(5, 2), flush()]))
+            .unwrap();
+        let resized = &frames[0];
+        assert_eq!(resized.cell_at(0, 0).unwrap().text, "中");
+        assert_eq!(resized.cell_at(0, 0).unwrap().hl_id, 1);
+        assert!(resized.cell_at(0, 1).unwrap().continuation);
+        assert_eq!(resized.cell_at(0, 1).unwrap().hl_id, 1);
+        assert_eq!(resized.cell_at(0, 2).unwrap().hl_id, 2);
+        let resized_colors = resized.colors.as_ref().unwrap();
+        assert_eq!(
+            resized_colors
+                .attributes
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn u4_unknown_invalid_overflow_and_new_generation_never_reuse_colors() {
+        // Unknown attribute id is reported, not invented.
+        let mut processor = UiProcessor::new(4, 2, 1);
+        let frames = processor
+            .apply_notification(&redraw(vec![
+                grid_line(0, 0, vec![cell_hl("z", 99)]),
+                flush(),
+            ]))
+            .unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert_eq!(colors.missing_ids, vec![99]);
+        assert!(colors.attributes.is_empty());
+        assert!(colors.reason.as_deref().unwrap_or_default().contains("99"));
+
+        // Invalid redefinition removes the old definition for that id.
+        let valid = redraw(vec![
+            default_colors_event(0x111111, 0x222222, 0x333333),
+            attr_define(1, &[("foreground", i(0xff0000))], &[]),
+            grid_line(0, 0, vec![cell_hl("A", 1)]),
+            flush(),
+        ]);
+        let frames = processor.apply_notification(&valid).unwrap();
+        assert_eq!(
+            frames[0].colors.as_ref().unwrap().attributes[&1].foreground,
+            Some(0xff0000)
+        );
+        let invalid = redraw(vec![
+            attr_define_raw(1, s("not-a-map"), color_map(&[])),
+            flush(),
+        ]);
+        let frames = processor.apply_notification(&invalid).unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert_eq!(colors.missing_ids, vec![1]);
+        assert!(!colors.attributes.contains_key(&1));
+        assert!(
+            colors
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("invalid"))
+        );
+
+        // A malformed definition without an id disables color tracking.
+        let malformed = redraw(vec![ev("hl_attr_define", &[vec![s("bad")]])]);
+        processor.apply_notification(&malformed).unwrap();
+        assert!(processor.color_disabled_reason.is_some());
+        let frames = processor
+            .apply_notification(&redraw(vec![flush()]))
+            .unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert!(colors.attributes.is_empty());
+        assert!(colors.reason.as_deref().unwrap_or_default().contains("id"));
+
+        // Invalid default_colors_set clears the previous defaults instead of
+        // retaining stale values.
+        let mut defaults_processor = UiProcessor::new(4, 2, 2);
+        let ok = redraw(vec![default_colors_event(1, 2, 3), flush()]);
+        let frames = defaults_processor.apply_notification(&ok).unwrap();
+        assert!(frames[0].colors.as_ref().unwrap().default_colors.is_some());
+        let bad = redraw(vec![
+            ev(
+                "default_colors_set",
+                &[vec![s("bad"), i(0), i(0), i(-1), i(-1)]],
+            ),
+            flush(),
+        ]);
+        let frames = defaults_processor.apply_notification(&bad).unwrap();
+        assert!(frames[0].colors.as_ref().unwrap().default_colors.is_none());
+
+        // Attribute table overflow disables color resolution without old values.
+        let mut overflow = UiProcessor::new(4, 2, 3);
+        let mut events = vec![default_colors_event(1, 2, 3)];
+        for id in 1..=(MAX_PROCESSOR_ATTRS as i64 + 1) {
+            events.push(attr_define(id, &[("foreground", i(id))], &[]));
+        }
+        events.push(grid_line(0, 0, vec![cell_hl("z", 1)]));
+        events.push(flush());
+        let frames = overflow.apply_notification(&redraw(events)).unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert!(colors.attributes.is_empty());
+        assert!(colors.default_colors.is_none());
+        assert!(overflow.attrs.is_empty());
+        assert!(
+            colors
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("limit"),
+            "{:?}",
+            colors.reason
+        );
+        assert_eq!(frames[0].lines[0], "z", "text remains readable");
+
+        // A new generation starts with an empty attribute table (reconnect).
+        let mut generation = UiProcessor::new(4, 2, 4);
+        let defined = redraw(vec![
+            attr_define(1, &[("foreground", i(0xff0000))], &[]),
+            grid_line(0, 0, vec![cell_hl("q", 1)]),
+            flush(),
+        ]);
+        generation.apply_notification(&defined).unwrap();
+        let next_seq = generation.seq + 1;
+        let mut reconnected = UiProcessor::with_start_seq(4, 2, 5, next_seq);
+        let frames = reconnected
+            .apply_notification(&redraw(vec![
+                grid_line(0, 0, vec![cell_hl("q", 1)]),
+                flush(),
+            ]))
+            .unwrap();
+        let colors = frames[0].colors.as_ref().unwrap();
+        assert!(!colors.complete);
+        assert_eq!(colors.missing_ids, vec![1]);
+        assert!(colors.attributes.is_empty());
     }
 }

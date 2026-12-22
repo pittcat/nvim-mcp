@@ -944,6 +944,7 @@ mod tests {
             basis: "test".to_string(),
             cursor_available: true,
             columns_source: "grid".to_string(),
+            colors: None,
         }
     }
 
@@ -1384,5 +1385,69 @@ mod tests {
             .page(Some(&recovered.frame_id), 0, Some(1), None)
             .unwrap();
         assert_eq!(page_a, page_b);
+    }
+
+    #[test]
+    fn u4_history_budget_includes_colors_and_keeps_color_only_frames() {
+        use std::collections::BTreeMap;
+
+        use crate::neovim::ui::grid::{DefaultColors, FrameColors, HighlightAttr};
+
+        let mut attributes = BTreeMap::new();
+        for id in 1..=40u64 {
+            attributes.insert(
+                id,
+                HighlightAttr {
+                    foreground: Some(0xff0000 + id as u32),
+                    url: Some("x".repeat(64)),
+                    ..Default::default()
+                },
+            );
+        }
+        let colors = FrameColors {
+            default_colors: Some(DefaultColors {
+                foreground: Some(0xffffff),
+                background: Some(0x000000),
+                ..Default::default()
+            }),
+            attributes,
+            group_to_attr: BTreeMap::new(),
+            complete: true,
+            missing_ids: Vec::new(),
+            reason: None,
+            warnings: Vec::new(),
+        };
+        let mut colored = frame(1, &["same"], 8, 2);
+        colored.colors = Some(colors.clone());
+        let mut recolored = frame(2, &["same"], 8, 2);
+        let mut changed_colors = colors.clone();
+        changed_colors.attributes.get_mut(&1).unwrap().foreground = Some(0x00ff00);
+        recolored.colors = Some(changed_colors);
+        assert!(
+            !colored.content_eq(&recolored),
+            "color-only changes must not compare as identical frames"
+        );
+        let plain = frame(1, &["same"], 8, 2);
+        assert!(
+            colored.approx_bytes() >= plain.approx_bytes() + colors.approx_bytes(),
+            "frame byte accounting must include color data"
+        );
+
+        let budget = colored.approx_bytes() + 64;
+        let mut store = FrameStore::new("sess", "exp").with_limits(8, budget);
+        let first = store.publish(colored).unwrap();
+        let second = store.publish(recolored).unwrap();
+        assert_ne!(first.frame_id, second.frame_id);
+        assert!(
+            store.bytes() <= budget,
+            "history bytes {} exceed budget {}",
+            store.bytes(),
+            budget
+        );
+        assert!(matches!(
+            store.get(&first.frame_id),
+            Err(HistoryError::Evicted(_))
+        ));
+        assert!(store.get(&second.frame_id).is_ok());
     }
 }

@@ -332,6 +332,7 @@ pub fn frame_from_kitty_screen(screen: &ParsedKittyScreen) -> Frame {
         basis: basis.to_string(),
         cursor_available: screen.cursor.is_some() && screen.columns_trustworthy,
         columns_source: screen.columns_source.to_string(),
+        colors: None,
     }
 }
 
